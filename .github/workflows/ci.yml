@@ -1,0 +1,62 @@
+name: PR Auto-merge
+
+on:
+  pull_request:
+
+  push:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: arc-runner-eht
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Restore dependency cache
+        uses: runs-on/cache@3c223729b4fda74ee12f4976048dd69b420fdd26 # v5
+        env:
+          AWS_ACCESS_KEY_ID: ${{ secrets.R2_CACHE_ACCESS_KEY_ID }}
+          AWS_SECRET_ACCESS_KEY: ${{ secrets.R2_CACHE_SECRET_ACCESS_KEY }}
+          AWS_REGION: auto
+          RUNS_ON_S3_BUCKET_CACHE: github-actions-cache
+          RUNS_ON_S3_BUCKET_ENDPOINT: https://redacted.invalid
+          RUNS_ON_S3_FORCE_PATH_STYLE: "true"
+        with:
+          path: |
+            ~/.cache/deno
+          key: ${{ runner.os }}-deno-${{ github.event.pull_request.number || github.ref_name }}-${{ hashFiles('**/deno.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-deno-${{ github.event.pull_request.number || github.ref_name }}-
+            ${{ runner.os }}-deno-main-
+
+      - name: Setup Deno
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Check format
+        shell: bash
+        run: deno fmt --check
+
+      - name: Run lint
+        shell: bash
+        run: deno lint
+
+      - name: Run tests
+        shell: bash
+        run: deno task test
+
+  automerge:
+    runs-on: arc-runner-eht
+    needs: test
+    if: github.event.pull_request.user.login == 'renovate[bot]'
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: automerge
+        uses: pascalgn/automerge-action@v0.16.4
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MERGE_LABELS: ""

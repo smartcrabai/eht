@@ -1,0 +1,3 @@
+# Provider Session は変換せずネイティブ形式のまま扱う
+
+EHTのSessionは各Providerがディスクに保存するネイティブ形式(jsonl/SQLite/agentIdベース等)をそのまま使い、EHT独自の統一Session形式への変換・移行レイヤーは作らない。Provider間でSession形式が大きく異なり、変換層を作ってもProviderのバージョンアップで容易に壊れるため、CLIとEHT間の相互運用を最も確実に保証できる方法として、「Adapterがresumeをネイティブに呼ぶだけ」の薄いpassthroughを選んだ。ネイティブの共有store仕様が未確認のProvider(Cursor/Cline/Mastra/Pi/OMP)は、実装前に実機検証してから対応表を確定する。

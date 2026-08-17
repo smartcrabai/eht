@@ -1,0 +1,110 @@
+# ADR-0005: closed-source binary distribution for macOS (signed + notarized)
+# and Linux.
+# ADR-0008 (distribution REQUIREMENTS, enforced as provider support lands):
+# `deno compile` embeds every dependency, so Provider SDKs bundle
+# automatically once their deps exist; the GitHub Copilot CLI must ship
+# unmodified with its LICENSE.md kept; Adapter Host adapter modules plus a
+# deno/node runtime are spawned as separate processes and must be packaged
+# alongside this binary.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    # Signing + notarization require a macOS runner with the Apple
+    # Developer Program credentials available as secrets.
+    runs-on: macos-14
+    strategy:
+      matrix:
+        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Deno
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Run tests
+        run: deno test -A
+
+      - name: Compile binary
+        run: |
+          deno compile -A --target ${{ matrix.target }} --output eht-${{ matrix.target }} main.ts
+
+      - name: Sign binary
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          codesign --sign "$APPLE_SIGNING_IDENTITY" --options runtime --timestamp eht-${{ matrix.target }}
+
+      - name: Notarize binary
+        # Bare executables cannot be stapled (stapler works on .app/.dmg/.pkg);
+        # Gatekeeper validates notarized bare binaries via online lookup. Do
+        # not add `xcrun stapler staple` here — it would fail by design.
+        env:
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          zip eht-${{ matrix.target }}.zip eht-${{ matrix.target }}
+          xcrun notarytool submit eht-${{ matrix.target }}.zip \
+            --apple-id "$APPLE_ID" --password "$APPLE_APP_PASSWORD" \
+            --team-id "$APPLE_TEAM_ID" --wait
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: eht-${{ matrix.target }}
+          path: eht-${{ matrix.target }}.zip
+
+  build-linux:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        target: [x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Deno
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Run tests
+        run: deno test -A
+
+      - name: Compile binary
+        run: |
+          deno compile -A --target ${{ matrix.target }} --output eht-${{ matrix.target }} main.ts
+          tar czf eht-${{ matrix.target }}.tar.gz eht-${{ matrix.target }}
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: eht-${{ matrix.target }}
+          path: eht-${{ matrix.target }}.tar.gz
+
+  release:
+    needs: [build-macos, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Via env, never ${{ }} in run: — tag names are attacker-controlled
+          # input and would be a script-injection vector.
+          TAG: ${{ github.ref_name }}
+        run: gh release create "$TAG" dist/* --generate-notes

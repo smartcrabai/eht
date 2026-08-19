@@ -10,10 +10,11 @@ export interface AdapterHostOptions {
   /** Extra args appended after the module path. */
   args?: string[];
   /**
-   * Child runtime. Defaults to "deno"; "node" is the escape hatch for SDKs
-   * that fail under Deno node-compat (ADR-0006 rationale 3).
+   * Child runtime. Defaults to "deno". "bun" is used for Oh My Pi, whose
+   * published package requires Bun and its native addon; "node" remains the
+   * escape hatch for SDKs that fail under Deno node-compat (ADR-0006).
    */
-  runtime?: "deno" | "node";
+  runtime?: "deno" | "node" | "bun";
 }
 
 /** Raised when the Adapter Host child exits unexpectedly or is not running. */
@@ -23,6 +24,11 @@ export class AdapterHostError extends Error {
     this.name = "AdapterHostError";
   }
 }
+
+/** stop() waits this long for the "die" notification to exit the child. */
+const GRACEFUL_DIE_MS = 5_000;
+/** stop() waits this long for SIGTERM before escalating to SIGKILL. */
+const SIGTERM_MS = 2_000;
 
 /**
  * ADR-0006: owns one Adapter Host child process and its NDJSON-RPC channel.
@@ -35,6 +41,10 @@ export class AdapterHost {
   private readonly options: AdapterHostOptions;
   private child: Deno.ChildProcess | null = null;
   private peer: NdjsonRpcPeer | null = null;
+  // Retained for the child's lifetime: an unreferenced stdin writer is
+  // GC-collected, which closes the pipe and kills the adapter with a
+  // clean-but-fake "crash" (exit 0).
+  private stdinWriter: WritableStreamDefaultWriter<Uint8Array> | null = null;
   private crashed = false;
   private stopping = false;
   private readonly encoder = new TextEncoder();
@@ -43,6 +53,10 @@ export class AdapterHost {
     Set<(params: unknown) => void>
   >();
   private readonly registeredMethods = new Set<string>();
+  private readonly requestHandlers = new Map<
+    string,
+    (params: unknown) => unknown
+  >();
   private readonly crashHandlers = new Set<() => void>();
   private readonly pendingRejects = new Set<(err: unknown) => void>();
   private stdoutDone: Promise<void> = Promise.resolve();
@@ -74,6 +88,16 @@ export class AdapterHost {
     this.crashHandlers.add(handler);
   }
 
+  /**
+   * Serve a child-initiated request (e.g. "tool.execute" asking the main
+   * process to run an EHT tool against the UI). Registrations made before
+   * start() are replayed on every (re)start, like onEvent.
+   */
+  onRequest(method: string, handler: (params: unknown) => unknown): void {
+    this.requestHandlers.set(method, handler);
+    this.peer?.onRequest(method, handler);
+  }
+
   /** Spawn the adapter child and wire the NDJSON-RPC channel over its stdio. */
   async start(): Promise<void> {
     if (this.child) {
@@ -83,9 +107,9 @@ export class AdapterHost {
     this.crashed = false;
     this.stopping = false;
     const { runtime = "deno", adapterModule, args: extra = [] } = this.options;
-    const args = runtime === "node"
-      ? [adapterModule, ...extra]
-      : ["run", "-A", adapterModule, ...extra];
+    const args = runtime === "deno"
+      ? ["run", "-A", adapterModule, ...extra]
+      : [adapterModule, ...extra];
     const child = new Deno.Command(runtime, {
       args,
       stdin: "piped",
@@ -95,6 +119,7 @@ export class AdapterHost {
     this.child = child;
 
     const stdinWriter = child.stdin.getWriter();
+    this.stdinWriter = stdinWriter;
     this.peer = new NdjsonRpcPeer({
       send: (line) => this.writeLine(stdinWriter, line),
     });
@@ -103,6 +128,9 @@ export class AdapterHost {
         method,
         (params) => this.dispatchEvent(method, params),
       );
+    }
+    for (const [method, handler] of this.requestHandlers) {
+      this.peer.onRequest(method, handler);
     }
 
     this.stdoutDone = this.pumpStdout(child);
@@ -142,29 +170,60 @@ export class AdapterHost {
     this.peer?.notify(method, params);
   }
 
-  /** Kill the child; in-flight calls reject with AdapterHostError. */
+  /**
+   * Stop the child: ask it to die gracefully first (the "die" notification
+   * lets the driver dispose SDK resources — e.g. Cline restores the user's
+   * MCP settings), escalate to SIGTERM, then SIGKILL. Bounded at every step:
+   * one wedged child must not hang the whole app's shutdown.
+   */
   async stop(): Promise<void> {
     const child = this.child;
     if (!child) {
       return;
     }
     this.stopping = true;
-    try {
-      child.kill("SIGTERM");
-    } catch {
-      // Already exited.
-    }
     // In-flight calls must not dangle after a graceful stop.
     const err = new AdapterHostError("adapter host stopped");
     for (const reject of this.pendingRejects) {
       reject(err);
     }
     this.pendingRejects.clear();
-    await Promise.all([child.status, this.stdoutDone, this.stderrDone]).catch(
-      () => {},
-    );
+    const exited = Promise.all([child.status, this.stdoutDone, this.stderrDone])
+      .then(() => true)
+      .catch(() => true);
+    const within = (ms: number) =>
+      Promise.race([
+        exited,
+        new Promise<false>((resolve) => setTimeout(() => resolve(false), ms)),
+      ]);
+    try {
+      this.peer?.notify("die");
+    } catch {
+      // Channel already broken; escalate below.
+    }
+    if (!(await within(GRACEFUL_DIE_MS))) {
+      try {
+        child.kill("SIGTERM");
+      } catch {
+        // Already exited.
+      }
+      if (!(await within(SIGTERM_MS))) {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // Already exited.
+        }
+        await exited;
+      }
+    }
     this.child = null;
     this.peer = null;
+    try {
+      this.stdinWriter?.releaseLock();
+    } catch {
+      // Writer already errored/closed with the child.
+    }
+    this.stdinWriter = null;
   }
 
   private handleCrash(exit: number | Deno.Signal | null): void {

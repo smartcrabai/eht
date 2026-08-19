@@ -1,18 +1,44 @@
 {
+  "name": "eht",
+  "exports": "./main.ts",
   "tasks": {
-    "dev": "deno run --watch -A main.ts",
+    "dev": "deno desktop --hmr -A main.ts",
+    "desktop": "deno desktop -A main.ts",
     "test": "deno test -A",
-    "check": "deno fmt --check && deno lint && deno check **/*.ts && deno test -A",
-    "compile": "deno compile -A --output eht main.ts"
+    "check": "deno fmt --check && deno lint && deno check main.ts src/**/*.ts src/*/**/*.ts scripts/*.ts && deno test -A",
+    "bundle:sdks": "deno run -A scripts/bundle_sdks.ts",
+    "build:mac": "bash scripts/build.sh macos",
+    "build:linux": "bash scripts/build.sh linux"
+  },
+  "desktop": {
+    "app": {
+      "name": "EHT",
+      "identifier": "com.eht.desktop"
+    },
+    "backend": "webview"
   },
   "imports": {
     "@std/assert": "jsr:@std/assert@1",
-    "@std/path": "jsr:@std/path@1"
+    "@std/path": "jsr:@std/path@1",
+    "@anthropic-ai/claude-agent-sdk": "npm:@anthropic-ai/claude-agent-sdk@^0.3.233",
+    "@cursor/sdk": "npm:@cursor/sdk@^1.0.28",
+    "@github/copilot-sdk": "npm:@github/copilot-sdk@^1.0.11",
+    "@mastra/core": "npm:@mastra/core@^1.59.0",
+    "@mastra/core/agent": "npm:@mastra/core@^1.59.0/agent",
+    "@mastra/core/agent/message-list": "npm:@mastra/core@^1.59.0/agent/message-list",
+    "@mastra/core/coding-agent": "npm:@mastra/core@^1.59.0/coding-agent",
+    "@mastra/core/tools": "npm:@mastra/core@^1.59.0/tools",
+    "@mariozechner/pi-coding-agent": "npm:@mariozechner/pi-coding-agent@^0.73.1",
+    "@modelcontextprotocol/sdk": "npm:@modelcontextprotocol/sdk@^1.30.0",
+    "@moonshot-ai/kimi-agent-sdk": "npm:@moonshot-ai/kimi-agent-sdk@^0.1.8",
+    "@cline/sdk": "npm:@cline/sdk@^0.0.75",
+    "@oh-my-pi/pi-coding-agent": "npm:@oh-my-pi/pi-coding-agent@^17.3.5"
   },
   "fmt": {
-    "exclude": ["docs/", "coverage/"]
+    "exclude": ["docs/", "coverage/", "vendor/", "dist/"]
   },
   "lint": {
+    "exclude": ["vendor/", "dist/"],
     "rules": {
       "exclude": ["no-explicit-any", "require-await"]
     }

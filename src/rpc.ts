@@ -2,7 +2,12 @@
 // One JSON value per line, newline-terminated. Message shapes come from the
 // shared contract (src/types.ts: RpcRequest | RpcResult | RpcError |
 // RpcNotification). Dependency-free: feed() does its own line buffering.
-import type { RpcMessage, RpcNotification, RpcRequest } from "./types.ts";
+import type {
+  RpcId,
+  RpcMessage,
+  RpcNotification,
+  RpcRequest,
+} from "./types.ts";
 
 /** JSON-RPC 2.0 error codes used by this layer. */
 const METHOD_NOT_FOUND = -32601;
@@ -48,7 +53,7 @@ export class NdjsonRpcPeer {
   readonly #sink: (line: string) => void;
   #buffer = "";
   #nextId = 1;
-  #pending = new Map<number, PendingRequest>();
+  #pending = new Map<RpcId, PendingRequest>();
   #requestHandlers = new Map<string, RequestHandler>();
   #notificationHandlers = new Map<string, NotificationHandler>();
 
@@ -170,14 +175,17 @@ export class NdjsonRpcPeer {
       if (msg.id === undefined) {
         return { method: msg.method, params: msg.params }; // notification
       }
-      if (typeof msg.id === "number") {
+      if (typeof msg.id === "number" || typeof msg.id === "string") {
         return { id: msg.id, method: msg.method, params: msg.params };
       }
-      throw new RpcProtocolError(`RPC request id must be a number: ${line}`);
+      throw new RpcProtocolError(
+        `RPC request id must be a number or string: ${line}`,
+      );
     }
-    if (typeof msg.id === "number") {
+    if (typeof msg.id === "number" || typeof msg.id === "string") {
+      const id = msg.id; // narrowed above
       if ("result" in msg) {
-        return { id: msg.id, result: msg.result };
+        return { id, result: msg.result };
       }
       if ("error" in msg) {
         const error = msg.error;
@@ -187,7 +195,7 @@ export class NdjsonRpcPeer {
           "message" in error && typeof error.message === "string"
         ) {
           return {
-            id: msg.id,
+            id,
             error: { code: error.code, message: error.message },
           };
         }
@@ -213,7 +221,7 @@ export class NdjsonRpcPeer {
     }
   }
 
-  #handleRequest(id: number, method: string, params: unknown): void {
+  #handleRequest(id: RpcId, method: string, params: unknown): void {
     const handler = this.#requestHandlers.get(method);
     if (handler === undefined) {
       this.#send({
@@ -272,14 +280,14 @@ export class NdjsonRpcPeer {
     }
   }
 
-  #settleResult(id: number, result: unknown): void {
+  #settleResult(id: RpcId, result: unknown): void {
     const pending = this.#pending.get(id);
     if (pending === undefined) return; // late or duplicate response: ignore
     this.#pending.delete(id);
     pending.resolve(result);
   }
 
-  #settleError(id: number, error: { code: number; message: string }): void {
+  #settleError(id: RpcId, error: { code: number; message: string }): void {
     const pending = this.#pending.get(id);
     if (pending === undefined) return;
     this.#pending.delete(id);

@@ -251,12 +251,24 @@ Deno.test("feed throws RpcProtocolError past the 1 MiB buffer cap", () => {
   );
 });
 
-Deno.test("feed rejects a request with a non-numeric id", () => {
+Deno.test("feed rejects a request with a non-string, non-numeric id", () => {
   const peer = new NdjsonRpcPeer({ send: () => {} });
   assertThrows(
-    () => peer.feed('{"method":"x","id":"abc"}\n'),
+    () => peer.feed('{"method":"x","id":true}\n'),
     RpcProtocolError,
   );
+  assertThrows(
+    () => peer.feed('{"method":"x","id":{}}\n'),
+    RpcProtocolError,
+  );
+});
+
+Deno.test("feed accepts string request ids (JSON-RPC 2.0, MCP clients)", () => {
+  const sent: string[] = [];
+  const peer = new NdjsonRpcPeer({ send: (line) => sent.push(line) });
+  peer.onRequest("ping", () => "pong");
+  peer.feed('{"method":"ping","id":"abc-1"}\n');
+  assertEquals(sent, ['{"id":"abc-1","result":"pong"}\n']);
 });
 
 Deno.test("feed rejects malformed error responses without settling", () => {

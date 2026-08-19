@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   update-skills:
-    runs-on: arc-runner-eht
+    runs-on: arc-runner-smartcrabai
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7

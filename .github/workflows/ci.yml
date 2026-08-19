@@ -8,7 +8,7 @@ on:
 
 jobs:
   test:
-    runs-on: arc-runner-eht
+    runs-on: arc-runner-smartcrabai
     steps:
       - name: Checkout repository
         uses: actions/checkout@v7
@@ -48,7 +48,7 @@ jobs:
         run: deno task test
 
   automerge:
-    runs-on: arc-runner-eht
+    runs-on: arc-runner-smartcrabai
     needs: test
     if: github.event.pull_request.user.login == 'renovate[bot]'
     permissions:

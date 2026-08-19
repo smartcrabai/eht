@@ -1,7 +1,31 @@
 import { assertEquals, assertThrows } from "@std/assert";
 import { buildShell, isDenoDesktopAvailable, type ShellDeps } from "./main.ts";
-import { WorkspaceStore } from "./src/session.ts";
+import { MAGIC_WORDS } from "./src/domain/magic_words.ts";
 import type { Session, VisibilitySettings } from "./src/types.ts";
+
+function fakeApp(sessions: () => Session[]): ShellDeps["app"] {
+  return {
+    listProviders: () => [{
+      id: "claude",
+      capabilities: null,
+      available: true,
+    }],
+    listWorkspaces: () => ["/tmp/ws"],
+    openWorkspace: (path: string) => {
+      if (!path.startsWith("/")) throw new Error("must be absolute");
+      return { ok: true as const, path };
+    },
+    listSessions: sessions,
+    createSession: () => Promise.reject(new Error("unused in shell tests")),
+    resumeSession: () => Promise.resolve({ ok: true as const }),
+    sendPrompt: () => ({ ok: true as const }),
+    interrupt: () => Promise.resolve({ ok: true as const }),
+    setPlanMode: () =>
+      Promise.resolve({ enforced: true, deniedTools: [] as string[] }),
+    setModel: () => Promise.resolve({ ok: true as const }),
+    answerQuestion: () => ({ ok: true as const }),
+  };
+}
 
 function shellDeps(
   list: () => Session[],
@@ -13,8 +37,7 @@ function shellDeps(
     rollingMaxLines: 50,
   };
   return {
-    sessions: { list },
-    workspaces: new WorkspaceStore(),
+    app: fakeApp(list),
     visibility,
     stream: () => ({ port: 1234, token: "t" }),
   };
@@ -45,10 +68,31 @@ Deno.test("buildShell listSessions maps sessions to sidebar shape", () => {
     }),
   );
   assertEquals(shell.bindings.listSessions(), [
-    { id: "s1", provider: "claude", status: "running" },
-    { id: "s2", provider: "claude", status: "running" },
+    {
+      id: "s1",
+      provider: "claude",
+      status: "running",
+      nativeRef: "ref",
+      createdAt: "2026-08-17T00:00:00.000Z",
+      workspace: { path: "/tmp/ws" },
+    },
+    {
+      id: "s2",
+      provider: "claude",
+      status: "running",
+      nativeRef: "ref",
+      createdAt: "2026-08-17T00:00:00.000Z",
+      workspace: { path: "/tmp/ws" },
+    },
   ]);
   assertEquals(calls, 1);
+});
+
+Deno.test("buildShell listProviders delegates to the app", () => {
+  const shell = buildShell(shellDeps(() => []));
+  assertEquals(shell.bindings.listProviders(), [
+    { id: "claude", capabilities: null, available: true },
+  ]);
 });
 
 Deno.test("buildShell openWorkspace echoes the given path", () => {
@@ -63,6 +107,35 @@ Deno.test("buildShell openWorkspace rejects non-absolute paths", () => {
   const shell = buildShell(shellDeps(() => []));
   assertThrows(() => shell.bindings.openWorkspace("relative/path"));
   assertThrows(() => shell.bindings.openWorkspace(42));
+});
+
+Deno.test("buildShell createSession rejects unknown providers", () => {
+  const shell = buildShell(shellDeps(() => []));
+  assertThrows(() => shell.bindings.createSession("banana", "/tmp/ws"));
+  assertThrows(() => shell.bindings.createSession("claude", 42));
+});
+
+Deno.test("buildShell sendPrompt validates its arguments", () => {
+  const shell = buildShell(shellDeps(() => []));
+  assertThrows(() => shell.bindings.sendPrompt("", "hello"));
+  assertThrows(() => shell.bindings.sendPrompt("s1", 42));
+  assertEquals(shell.bindings.sendPrompt("s1", "hello"), { ok: true });
+});
+
+Deno.test("buildShell setPlanMode requires a boolean active flag", () => {
+  const shell = buildShell(shellDeps(() => []));
+  assertThrows(() => shell.bindings.setPlanMode("s1", "yes"));
+});
+
+Deno.test("buildShell answerQuestion validates its arguments", () => {
+  const shell = buildShell(shellDeps(() => []));
+  assertThrows(() => shell.bindings.answerQuestion(1, "a"));
+  assertEquals(shell.bindings.answerQuestion("req-1", "answer"), { ok: true });
+});
+
+Deno.test("buildShell magicWords returns the hardcoded list", () => {
+  const shell = buildShell(shellDeps(() => []));
+  assertEquals(shell.bindings.magicWords(), MAGIC_WORDS);
 });
 
 Deno.test("buildShell setVisibility accepts every valid category/mode", () => {
@@ -99,12 +172,28 @@ Deno.test("buildShell setVisibility mutates the shared settings", () => {
   assertEquals(deps.visibility.toolCall, "hidden");
 });
 
+Deno.test("buildShell getVisibility returns a copy of the settings", () => {
+  const deps = shellDeps(() => []);
+  const shell = buildShell(deps);
+  const view = shell.bindings.getVisibility() as VisibilitySettings;
+  assertEquals(view.thought, "hidden");
+  view.thought = "full";
+  assertEquals(deps.visibility.thought, "hidden"); // mutation must not leak
+});
+
 Deno.test("buildShell streamInfo returns the stream coordinates", () => {
   const shell = buildShell(shellDeps(() => []));
   assertEquals(shell.bindings.streamInfo(), { port: 1234, token: "t" });
 });
 
-Deno.test("isDenoDesktopAvailable returns a boolean", () => {
-  const result = isDenoDesktopAvailable();
-  assertEquals(typeof result, "boolean");
+Deno.test("isDenoDesktopAvailable mirrors the BrowserWindow global", () => {
+  // `deno test` runs outside Deno Desktop: no BrowserWindow → false.
+  assertEquals(isDenoDesktopAvailable(), false);
+  const desktop = Deno as { BrowserWindow?: unknown };
+  desktop.BrowserWindow = class {};
+  try {
+    assertEquals(isDenoDesktopAvailable(), true);
+  } finally {
+    delete desktop.BrowserWindow;
+  }
 });

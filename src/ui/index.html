@@ -1,0 +1,202 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>EHT</title>
+    <!-- ADR-0003: static files served by the main process; no CDN, no build step. -->
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <!-- Shown when opened outside the Deno Desktop webview (no globalThis.bindings). -->
+    <div id="shell-missing" class="shell-missing" hidden>
+      <div class="shell-missing-card">
+        <h1>This page requires the EHT shell</h1>
+        <p>
+          The EHT interface talks to the main process through the webview
+          bindings (<code>bindings.listSessions()</code> and friends). They are
+          only available inside the EHT desktop window.
+        </p>
+        <p class="muted">
+          Launch EHT with <code>deno task dev</code> and use the window it
+          opens.
+        </p>
+      </div>
+    </div>
+
+    <div id="app" class="app" hidden>
+      <!-- 1. Workspace bar -->
+      <header class="topbar">
+        <span class="brand">EHT</span>
+        <form id="workspace-form" class="workspace-form" autocomplete="off">
+          <input
+            id="workspace-path"
+            class="input mono"
+            type="text"
+            spellcheck="false"
+            placeholder="/absolute/path/to/Workspace"
+            aria-label="Workspace path"
+          />
+          <button type="submit" class="btn">Open Workspace</button>
+        </form>
+        <div
+          id="workspace-chips"
+          class="chips"
+          role="group"
+          aria-label="Open Workspaces"
+        ></div>
+        <div id="conn" class="conn" data-state="connecting">
+          <span class="dot"></span><span id="conn-label">connecting</span>
+        </div>
+      </header>
+
+      <!-- 2. Sidebar -->
+      <aside class="sidebar">
+        <div class="sidebar-head">
+          <h2>Sessions</h2>
+          <button id="new-session" class="btn btn-accent" aria-expanded="false">
+            New Session
+          </button>
+        </div>
+        <div id="provider-picker" class="picker" hidden>
+          <div class="picker-head">Provider</div>
+          <div id="provider-list" class="picker-list"></div>
+          <div class="picker-foot muted">
+            A Session is bound to its Provider for life.
+          </div>
+        </div>
+        <ul id="session-list" class="session-list"></ul>
+      </aside>
+
+      <!-- 3. Session view -->
+      <main class="main">
+        <div id="session-empty" class="empty">
+          <p>No Session selected.</p>
+          <p class="muted">
+            Open a Workspace, then start a New Session with a Provider.
+          </p>
+        </div>
+
+        <div id="session-body" class="session-body" hidden>
+          <header class="session-head">
+            <div class="session-ident">
+              <span id="sv-provider" class="badge badge-provider"></span>
+              <span id="sv-status" class="status"
+              ><span class="dot"></span><span class="status-label"></span
+              ></span>
+              <span id="sv-plan-badge" class="badge badge-plan" hidden
+              >Plan Mode</span>
+              <span id="sv-ref" class="mono faint" title="native session ref"
+              ></span>
+            </div>
+            <div class="session-actions">
+              <label class="toggle">
+                <input type="checkbox" id="sv-plan-toggle" />
+                <span>Plan Mode</span>
+              </label>
+              <form id="sv-model-form" class="model-form" hidden>
+                <input
+                  id="sv-model"
+                  class="input mono"
+                  type="text"
+                  spellcheck="false"
+                  placeholder="model"
+                  aria-label="Model"
+                />
+                <button type="submit" class="btn">Switch</button>
+              </form>
+              <button id="sv-resume" class="btn">Resume</button>
+              <button id="sv-interrupt" class="btn btn-danger">
+                Interrupt
+              </button>
+            </div>
+          </header>
+
+          <div class="scroller" id="scroller">
+            <!-- Visibility Mode sections (one per output category) are
+                 generated from CATEGORY_LABELS by renderOutputSections(). -->
+
+            <!-- Grid Block layout from the eht_html tool. -->
+            <section id="grid-panel" class="panel" hidden>
+              <header class="panel-head">
+                <h3>Grid Blocks</h3>
+                <span id="grid-meta" class="faint mono"></span>
+              </header>
+              <div id="grid-host" class="grid-host"></div>
+            </section>
+
+            <!-- Plan card from the eht_plan tool (ADR-0004). -->
+            <section id="plan-panel" class="panel" hidden>
+              <header class="panel-head">
+                <h3 id="plan-title">Plan</h3>
+                <span id="plan-chosen" class="badge badge-plan"></span>
+              </header>
+              <iframe
+                id="plan-frame"
+                class="plan-frame"
+                sandbox=""
+                title="Plan"
+              ></iframe>
+              <ol id="plan-options" class="plan-options"></ol>
+            </section>
+          </div>
+
+          <!-- 4. Composer with live Magic Word highlighting -->
+          <footer class="composer">
+            <div class="composer-input">
+              <div id="composer-backdrop" class="backdrop mono"
+                aria-hidden="true"></div>
+              <textarea
+                id="composer"
+                class="mono"
+                rows="3"
+                spellcheck="false"
+                placeholder="Prompt this Session — Enter to send, Shift+Enter for a newline"
+                aria-label="Prompt"
+              ></textarea>
+            </div>
+            <div class="composer-foot">
+              <span id="magic-hint" class="hint"></span>
+              <button id="send" class="btn btn-accent">Send</button>
+            </div>
+          </footer>
+        </div>
+      </main>
+    </div>
+
+    <div id="toasts" class="toasts" role="status" aria-live="polite"></div>
+
+    <!-- tool.question modal: the Session shows WaitingForInput while it is open. -->
+    <dialog
+      id="modal-layer"
+      class="modal-layer"
+      aria-labelledby="modal-question"
+    >
+      <div class="modal">
+        <div class="modal-head">
+          <span class="status" data-status="waitingForInput"
+          ><span class="dot"></span
+            ><span class="status-label">WaitingForInput</span></span>
+          <span id="modal-session" class="mono faint"></span>
+          <span id="modal-queue" class="faint"></span>
+        </div>
+        <p id="modal-question" class="modal-question"></p>
+        <div id="modal-options" class="modal-options" hidden></div>
+        <form id="modal-form" class="modal-form" hidden>
+          <textarea
+            id="modal-answer"
+            class="mono"
+            rows="4"
+            spellcheck="false"
+            aria-label="Answer"
+          ></textarea>
+          <div class="modal-foot">
+            <button type="submit" class="btn btn-accent">Answer</button>
+          </div>
+        </form>
+      </div>
+    </dialog>
+
+    <script type="module" src="app.js"></script>
+  </body>
+</html>

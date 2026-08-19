@@ -20,3 +20,12 @@ Thumbs.db
 # Temporary files
 *.tmp
 *.temp
+
+# ADR-0008: npm-installed Provider SDKs (rebuilt via deno task bundle:sdks)
+vendor/
+
+# ADR-0005: compiled distribution artifacts (deno task build:mac / build:linux)
+dist/
+
+# Local ad-hoc compiled binary (stale deno task compile output)
+/eht

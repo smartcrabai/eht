@@ -122,11 +122,14 @@ export interface VisibilitySettings {
 
 /**
  * ADR-0006: NDJSON-RPC message shapes between main process and Adapter Host.
+ * JSON-RPC 2.0 allows string request ids (MCP clients use them), so ids are
+ * `number | string` on the wire; this codebase only ever SENDS numeric ids.
  */
-export type RpcRequest = { id: number; method: string; params?: unknown };
-export type RpcResult = { id: number; result: unknown };
+export type RpcId = number | string;
+export type RpcRequest = { id: RpcId; method: string; params?: unknown };
+export type RpcResult = { id: RpcId; result: unknown };
 export type RpcError = {
-  id: number;
+  id: RpcId;
   error: { code: number; message: string };
 };
 export type RpcNotification = { method: string; params?: unknown };

@@ -5,6 +5,7 @@
     "dev": "deno desktop --hmr --include src/ui -A main.ts",
     "desktop": "deno desktop --include src/ui -A main.ts",
     "test": "deno test -A",
+    "test:e2e": "deno run -A scripts/desktop_e2e.ts",
     "check": "deno fmt --check && deno lint && deno check main.ts src/**/*.ts src/*/**/*.ts scripts/*.ts && deno test -A",
     "bundle:sdks": "deno run -A scripts/bundle_sdks.ts",
     "build:mac": "bash scripts/build.sh macos",

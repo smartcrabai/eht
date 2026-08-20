@@ -1,4 +1,5 @@
 import { fromFileUrl } from "@std/path";
+import { runDesktopE2e } from "./scripts/desktop_e2e.ts";
 import { EhtApp } from "./src/app.ts";
 import { MAGIC_WORDS } from "./src/domain/magic_words.ts";
 import { SessionStore, WorkspaceStore } from "./src/session.ts";
@@ -244,6 +245,7 @@ if (import.meta.main) {
         name: string,
         handler: (...args: unknown[]) => unknown,
       ): void;
+      executeJs(script: string): Promise<unknown>;
       addEventListener(type: "close", listener: () => void): void;
     };
   };
@@ -252,4 +254,17 @@ if (import.meta.main) {
     win.bind(name, handler);
   }
   win.addEventListener("close", shutdown);
+  if (Deno.args.includes("--e2e")) {
+    let exitCode = 0;
+    try {
+      await runDesktopE2e(win);
+      console.log("desktop e2e passed");
+    } catch (error) {
+      console.error("desktop e2e failed:", error);
+      exitCode = 1;
+    }
+    await app.shutdown();
+    await ui.close();
+    Deno.exit(exitCode);
+  }
 }

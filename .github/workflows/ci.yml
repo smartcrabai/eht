@@ -47,9 +47,25 @@ jobs:
         shell: bash
         run: deno task test
 
+  desktop-e2e:
+    runs-on: macos-14
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Setup Deno
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: v2.x
+
+      - name: Run Desktop E2E
+        shell: bash
+        run: deno task test:e2e
+
   automerge:
     runs-on: arc-runner-smartcrabai
-    needs: test
+    needs: [test, desktop-e2e]
     if: github.event.pull_request.user.login == 'renovate[bot]'
     permissions:
       contents: write

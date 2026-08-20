@@ -412,9 +412,12 @@ export class ClaudeDriver implements AdapterDriver {
               new Error(`claude: eht tool not registered: ${spec.name}`),
             );
           }
-          // EHT ToolSpec.execute resolves to unknown; the MCP CallToolResult
-          // is a passthrough record, so the value is compatible at runtime.
-          return bound.execute(input) as Promise<CallToolResult>;
+          return bound.execute(input).then((result): CallToolResult => ({
+            content: [{
+              type: "text",
+              text: JSON.stringify(result ?? null),
+            }],
+          }));
         },
       )
     );

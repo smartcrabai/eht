@@ -1069,8 +1069,10 @@ function handleEvent(name, payload) {
     }
     case "tool.question": {
       if (!payload.requestId) return;
+      const requestId = String(payload.requestId);
+      if (state.questions.some((q) => q.requestId === requestId)) return;
       state.questions.push({
-        requestId: String(payload.requestId),
+        requestId,
         sessionRef: String(payload.sessionRef),
         question: String(payload.question ?? ""),
         options: Array.isArray(payload.options)
@@ -1109,8 +1111,12 @@ function wireWorkspaceBar() {
   byId("workspace-form").addEventListener("submit", async (event) => {
     event.preventDefault();
     const input = byId("workspace-path");
-    const path = input.value.trim();
-    if (path === "") return;
+    let path = input.value.trim();
+    if (path === "") {
+      const selected = await attempt(() => call("pickWorkspace"));
+      if (typeof selected !== "string" || selected === "") return;
+      path = selected;
+    }
     const result = await attempt(() => call("openWorkspace", path));
     if (!result) return;
     input.value = "";
@@ -1179,16 +1185,20 @@ function wireSessionActions() {
       toggle.checked = false;
       return;
     }
-    const active = toggle.checked;
-    const result = await attempt(() => call("setPlanMode", session.id, active));
+    const requested = toggle.checked;
+    const result = await attempt(() =>
+      call("setPlanMode", session.id, requested)
+    );
     if (!result) {
-      toggle.checked = !active;
+      toggle.checked = !requested;
       return;
     }
     const enforced = result.enforced !== false;
+    const active = requested && enforced;
     if (!enforced) {
       toast("Plan Mode not offered on this Provider", "warn");
     }
+    toggle.checked = active;
     state.planMode.set(session.nativeRef, { active, enforced });
     renderSidebar();
     renderSessionView();

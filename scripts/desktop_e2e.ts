@@ -12,7 +12,18 @@ async function waitFor(
   let lastError: unknown;
   while (Date.now() < deadline) {
     try {
-      if (await win.executeJs(`Boolean(${expression})`)) return;
+      const result = await win.executeJs(`Boolean(${expression})`);
+      if (
+        result === true ||
+        result === "true" ||
+        (typeof result === "object" &&
+          result !== null &&
+          "ok" in result &&
+          result.ok === true &&
+          "value" in result &&
+          result.value === true)
+      ) return;
+      lastError = `condition returned ${JSON.stringify(result)}`;
     } catch (error) {
       lastError = error;
     }
@@ -26,6 +37,10 @@ async function waitFor(
 export async function runDesktopE2e(
   win: { executeJs(script: string): Promise<unknown> },
 ): Promise<void> {
+  const selectedWorkspace = Deno.env.get("EHT_E2E_WORKSPACE");
+  if (!selectedWorkspace) {
+    throw new Error("EHT_E2E_WORKSPACE is required");
+  }
   const workspace = await Deno.makeTempDir({ prefix: "eht-desktop-e2e-" });
   try {
     await waitFor(
@@ -59,6 +74,28 @@ export async function runDesktopE2e(
       })()`,
       "the Workspace binding round-trip",
     );
+
+    await win.executeJs(`(() => {
+      const input = document.querySelector("#workspace-path");
+      const form = document.querySelector("#workspace-form");
+      if (!(input instanceof HTMLInputElement) || !(form instanceof HTMLFormElement)) {
+        throw new Error("workspace form is missing");
+      }
+      if (input.value !== "") throw new Error("workspace input is not empty");
+      form.requestSubmit();
+    })()`);
+
+    await waitFor(
+      win,
+      `(() => {
+        const path = ${JSON.stringify(selectedWorkspace)};
+        const chip = [...document.querySelectorAll("#workspace-chips .chip")]
+          .find((element) => element.getAttribute("title") === path);
+        return chip?.getAttribute("aria-pressed") === "true" &&
+          document.querySelectorAll("#toasts .toast-error").length === 0;
+      })()`,
+      "the native Workspace picker round-trip",
+    );
   } finally {
     await Deno.remove(workspace, { recursive: true });
   }
@@ -80,6 +117,9 @@ async function run(): Promise<void> {
   }
   const root = resolve(fromFileUrl(import.meta.url), "..", "..");
   const tempDir = await Deno.makeTempDir({ prefix: "eht-desktop-bundle-" });
+  const selectedWorkspace = await Deno.makeTempDir({
+    prefix: "eht-desktop-selected-",
+  });
   const output = join(
     tempDir,
     Deno.build.os === "darwin" ? "EHT.app" : "EHT.AppImage",
@@ -109,6 +149,7 @@ async function run(): Promise<void> {
       : output;
     const result = await new Deno.Command(executable, {
       cwd: root,
+      env: { ...Deno.env.toObject(), EHT_E2E_WORKSPACE: selectedWorkspace },
       stdout: "inherit",
       stderr: "inherit",
     }).output();
@@ -117,6 +158,7 @@ async function run(): Promise<void> {
     }
   } finally {
     await Deno.remove(tempDir, { recursive: true });
+    await Deno.remove(selectedWorkspace, { recursive: true });
   }
 }
 

@@ -28,7 +28,7 @@ import type {
   Session,
   SessionStatus,
 } from "./types.ts";
-import { PROVIDER_IDS } from "./types.ts";
+import { PROVIDER_IDS, SESSION_STATUSES } from "./types.ts";
 
 /** The slice of UiServer EhtApp uses; structural for tests. */
 export interface StreamSink {
@@ -427,6 +427,9 @@ export class EhtApp {
   #onStatusEvent(params: unknown): void {
     const p = params as { sessionRef?: unknown; status?: unknown };
     if (typeof p.sessionRef !== "string") return;
+    if (!(SESSION_STATUSES as readonly string[]).includes(String(p.status))) {
+      return;
+    }
     const session = this.#byNativeRef(p.sessionRef);
     if (!session) return;
     this.#setStatus(session.id, p.status as SessionStatus);
@@ -498,6 +501,7 @@ export class EhtApp {
    * The nativeRef of the only session currently mid-turn, or undefined when
    * zero or several sessions are active (attribution would be a guess).
    */
+  // ponytail: shared MCP calls are ambiguous with >1 active Session; add per-session bridge routing when the Provider exposes a session id.
   #soleActiveSessionRef(): string | undefined {
     const active = this.#sessions.list().filter(
       (s) => s.status === "running" || s.status === "waitingForInput",

@@ -124,7 +124,8 @@ export class ClineDriver implements AdapterDriver {
    * createSession calls could both see "not installed" and the second would
    * record the first's just-installed eht entry as previousMcp, so
    * restoreMcpServer would resurrect a stale "eht" server in the user's
-   * global Cline settings. The chain itself never rejects.
+   * global Cline settings. It also serializes process-wide core creation.
+   * The chain itself never rejects.
    */
   private mcpChain: Promise<void> = Promise.resolve();
 
@@ -148,8 +149,10 @@ export class ClineDriver implements AdapterDriver {
     }
     const mcp = opts.mcp;
     await this.enqueueMcp(() => this.installMcpServer(mcp));
-    const core = await this.ensureCore();
     try {
+      // Serialize core creation with MCP settings updates: ClineCore is
+      // process-wide, so concurrent sessions must share one instance.
+      const core = await this.enqueueMcp(() => this.ensureCore());
       const model = parseModel(opts.model, this.ctx.env);
       const result = await core.start({
         config: {

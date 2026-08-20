@@ -2,7 +2,7 @@ import { assert, assertEquals, assertRejects } from "@std/assert";
 import { createEhtPlanTool } from "../plan_mode.ts";
 import { createHtmlTool, createQuestionTool } from "./eht_tools.ts";
 import { EhtMcpServer, serveMcpStdio } from "./mcp_server.ts";
-import { bridgeSynced, callBridge } from "./mcp_stdio.ts";
+import { bridgeSynced, bridgeTools, callBridge } from "./mcp_stdio.ts";
 
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
@@ -303,6 +303,31 @@ Deno.test("callBridge falls back to the HTTP status on a non-JSON error body", a
     assertEquals(err.message, "tool bridge HTTP 502");
   } finally {
     restore();
+  }
+});
+
+Deno.test("bridgeTools forwards the full plan input to the bridge", async () => {
+  const original = globalThis.fetch;
+  let sent: unknown;
+  globalThis.fetch = ((_input, init) => {
+    sent = JSON.parse(String(init?.body));
+    return Promise.resolve(
+      new Response(JSON.stringify({ result: { choice: 2, label: "ship" } })),
+    );
+  }) as typeof fetch;
+  try {
+    const input = {
+      title: "Plan",
+      html: "<p>Plan</p>",
+      options: ["one", "ship", "three", "four", "five"],
+      choice: 2,
+    };
+    const tool = bridgeTools({ url: "http://bridge.test/tool", token: "t" })
+      .find((spec) => spec.name === "eht_plan")!;
+    assertEquals(await tool.execute(input), { choice: 2, label: "ship" });
+    assertEquals((sent as { input: unknown }).input, input);
+  } finally {
+    globalThis.fetch = original;
   }
 });
 

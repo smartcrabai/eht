@@ -39,6 +39,7 @@ function shellDeps(
   return {
     app: fakeApp(list),
     visibility,
+    pickWorkspace: () => null,
     stream: () => ({ port: 1234, token: "t" }),
   };
 }
@@ -130,7 +131,9 @@ Deno.test("buildShell setPlanMode requires a boolean active flag", () => {
 Deno.test("buildShell answerQuestion validates its arguments", () => {
   const shell = buildShell(shellDeps(() => []));
   assertThrows(() => shell.bindings.answerQuestion(1, "a"));
-  assertEquals(shell.bindings.answerQuestion("req-1", "answer"), { ok: true });
+  assertThrows(() => shell.bindings.answerQuestion("req-1", 1));
+  assertEquals(shell.bindings.answerQuestion("req-1", ""), { ok: true });
+  assertEquals(shell.bindings.answerQuestion("req-2", "answer"), { ok: true });
 });
 
 Deno.test("buildShell magicWords returns the hardcoded list", () => {

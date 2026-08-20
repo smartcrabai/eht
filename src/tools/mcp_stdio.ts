@@ -59,7 +59,7 @@ export async function callBridge(
  */
 export function bridgeSynced<T>(
   createTool: (fire: (value: T) => void) => ToolSpec,
-  invoke: (value: T) => Promise<unknown>,
+  invoke: (value: T, input: unknown) => Promise<unknown>,
 ): ToolSpec {
   const meta = createTool(() => {}); // name/description/inputSchema only
   return {
@@ -69,7 +69,7 @@ export function bridgeSynced<T>(
     async execute(input: unknown): Promise<unknown> {
       let call: Promise<unknown> | undefined;
       const spec = createTool((value) => {
-        call = invoke(value);
+        call = invoke(value, input);
       });
       await spec.execute(input); // validates input, then fires the callback
       if (!call) {
@@ -92,7 +92,7 @@ export function bridgeTools(bridge: ToolBridge): ToolSpec[] {
     ),
     bridgeSynced(
       createEhtPlanTool,
-      (decision) => callBridge(bridge, "eht_plan", decision),
+      (_decision, input) => callBridge(bridge, "eht_plan", input),
     ),
   ];
 }

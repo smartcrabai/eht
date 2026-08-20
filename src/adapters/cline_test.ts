@@ -47,6 +47,7 @@ function fakeSdk(events: unknown[] = []) {
     sends: [] as Array<Record<string, unknown>>,
     aborts: [] as string[],
     updates: [] as unknown[],
+    coreCreates: 0,
   };
   const listeners: Array<(event: unknown) => void> = [];
   let settings: ClineSdk.McpSettingsFile = { mcpServers: {} };
@@ -74,6 +75,7 @@ function fakeSdk(events: unknown[] = []) {
   } as unknown as ClineSdk.ClineCore;
   const ClineCore = {
     create: async (options: unknown) => {
+      calls.coreCreates++;
       calls.coreOptions = options as Record<string, unknown>;
       return core;
     },
@@ -160,7 +162,7 @@ Deno.test("createSession installs shared MCP settings and starts ClineCore", asy
 
 Deno.test("concurrent createSession calls do not resurrect a stale eht entry", async () => {
   const { ctx } = makeCtx();
-  const { sdk, settings } = fakeSdk();
+  const { sdk, calls, settings } = fakeSdk();
   const driver = new ClineDriver(ctx, sdk);
 
   // Two concurrent installs race on the shared settings file; the latch
@@ -170,6 +172,7 @@ Deno.test("concurrent createSession calls do not resurrect a stale eht entry", a
     driver.createSession({ workspacePath: "/tmp/ws", mcp: MCP }),
     driver.createSession({ workspacePath: "/tmp/ws", mcp: MCP }),
   ]);
+  assertEquals(calls.coreCreates, 1);
   assertEquals(settings().mcpServers, {
     eht: { transport: { type: "stdio", ...MCP } },
   });

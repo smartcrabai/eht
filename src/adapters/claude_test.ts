@@ -162,6 +162,13 @@ Deno.test("createSession registers ehtTools natively and returns the native sess
     ANTHROPIC_API_KEY: "sk-ant-test",
   });
   assertEquals(typeof queries[0].options.mcpServers!.eht, "object");
+
+  const handler = mcpServerConfigs[0].tools[0].handler as (
+    input: unknown,
+  ) => Promise<unknown>;
+  assertEquals(await handler({}), {
+    content: [{ type: "text", text: JSON.stringify({ ok: true }) }],
+  });
 });
 
 Deno.test("prompt streams categorized chunks and transitions running→idle", async () => {

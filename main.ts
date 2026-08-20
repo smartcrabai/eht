@@ -35,6 +35,8 @@ export interface ShellDeps {
   >;
   /** Live Visibility Mode state; setVisibility mutates it (CONTEXT.md). */
   visibility: VisibilitySettings;
+  /** Opens the platform folder picker; null means the user cancelled. */
+  pickWorkspace: () => string | null | Promise<string | null>;
   /** ADR-0006 stream coordinates for the webview (ephemeral port + token). */
   stream: () => { port: number; token: string };
 }
@@ -69,6 +71,46 @@ function sessionView(s: Session) {
   };
 }
 
+async function pickWorkspaceFolder(): Promise<string | null> {
+  const command = Deno.build.os === "darwin"
+    ? {
+      executable: "/usr/bin/osascript",
+      args: [
+        "-e",
+        `try
+POSIX path of (choose folder with prompt "Open Workspace")
+on error number -128
+return ""
+end try`,
+      ],
+    }
+    : Deno.build.os === "linux"
+    ? {
+      // Do not resolve zenity through PATH: the desktop app must not run an
+      // attacker-controlled executable from the environment.
+      executable: "/usr/bin/zenity",
+      args: ["--file-selection", "--directory", "--title=Open Workspace"],
+    }
+    : null;
+  if (!command) {
+    throw new Error(`Workspace picker is unsupported on ${Deno.build.os}`);
+  }
+
+  const output = await new Deno.Command(command.executable, {
+    args: command.args,
+    stdout: "piped",
+    stderr: "piped",
+  }).output();
+  if (!output.success) {
+    if (Deno.build.os === "linux" && output.code === 1) return null;
+    const detail = new TextDecoder().decode(output.stderr).trim();
+    throw new Error(detail || `Workspace picker exited with ${output.code}`);
+  }
+  // Both pickers terminate their output with a newline. Remove only that
+  // delimiter so trailing spaces in a valid directory name are preserved.
+  return new TextDecoder().decode(output.stdout).replace(/\r?\n$/, "") || null;
+}
+
 /**
  * ADR-0003: the Deno Desktop shell. Pure function returning the window
  * title and the binding map exposed to the webview as `bindings.<name>()`.
@@ -85,6 +127,8 @@ export function buildShell(deps: ShellDeps): {
       listProviders: () => app.listProviders(),
 
       listWorkspaces: () => app.listWorkspaces(),
+
+      pickWorkspace: () => deps.pickWorkspace(),
 
       /** Opens a Workspace folder (CONTEXT.md); rejects non-absolute paths. */
       openWorkspace: (path: unknown) =>
@@ -137,11 +181,17 @@ export function buildShell(deps: ShellDeps): {
         ),
 
       /** Answers a pending eht_question modal in the UI. */
-      answerQuestion: (requestId: unknown, answer: unknown) =>
-        app.answerQuestion(
+      answerQuestion: (requestId: unknown, answer: unknown) => {
+        if (typeof answer !== "string") {
+          throw new TypeError(
+            "answerQuestion answer: argument must be a string",
+          );
+        }
+        return app.answerQuestion(
           requireStringArg("answerQuestion requestId", requestId),
-          requireStringArg("answerQuestion answer", answer),
-        ),
+          answer,
+        );
+      },
 
       /** CONTEXT.md: Magic Words — hardcoded, not configurable. */
       magicWords: () => MAGIC_WORDS,
@@ -223,6 +273,9 @@ if (import.meta.main) {
       rollingMaxLines: 50,
     },
     stream: () => ({ port, token }),
+    pickWorkspace: Deno.args.includes("--e2e")
+      ? () => Deno.env.get("EHT_E2E_WORKSPACE") ?? null
+      : pickWorkspaceFolder,
   });
 
   let shuttingDown = false;

@@ -113,12 +113,3 @@ Deno.test("withProgressKeepalive stops pinging after execute rejects", async () 
   await new Promise((resolve) => setTimeout(resolve, 25));
   assertEquals(pings, settled); // timer cleared on rejection too
 });
-
-Deno.test("EhtMcpServer notifyProgress fires the emitProgress hook", () => {
-  const seen: string[] = [];
-  const server = new EhtMcpServer({ emitProgress: (name) => seen.push(name) });
-  server.notifyProgress("eht_question");
-  assertEquals(seen, ["eht_question"]);
-  // No hook: no-op, no throw.
-  new EhtMcpServer().notifyProgress("x");
-});

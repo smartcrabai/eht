@@ -364,7 +364,14 @@ export class EhtApp {
       });
     host.onRequest(
       "tool.execute",
-      (params) => this.executeTool(params as { name: string; input: unknown }),
+      (params) =>
+        this.executeTool(
+          params as {
+            name: string;
+            input: unknown;
+            sessionRef?: string;
+          },
+        ),
     );
     host.onEvent(
       "stream",

@@ -51,14 +51,14 @@ export class UiServer {
     const { promise, resolve } = Promise.withResolvers<
       { port: number; token: string }
     >();
-    this.#server = Deno.serve(
-      {
-        hostname: "127.0.0.1",
-        port: 0,
-        onListen: ({ port }) => resolve({ port, token: this.#token }),
-      },
-      (req) => this.#handle(req, onTool),
-    );
+    const onListen = ({ port }: { port: number }) =>
+      resolve({ port, token: this.#token });
+    const options =
+      typeof (Deno as { BrowserWindow?: unknown }).BrowserWindow !==
+          "undefined"
+        ? { onListen }
+        : { hostname: "127.0.0.1", port: 0, onListen };
+    this.#server = Deno.serve(options, (req) => this.#handle(req, onTool));
     return promise;
   }
 

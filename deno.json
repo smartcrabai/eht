@@ -2,8 +2,8 @@
   "name": "eht",
   "exports": "./main.ts",
   "tasks": {
-    "dev": "deno desktop --hmr -A main.ts",
-    "desktop": "deno desktop -A main.ts",
+    "dev": "deno desktop --hmr --include src/ui -A main.ts",
+    "desktop": "deno desktop --include src/ui -A main.ts",
     "test": "deno test -A",
     "check": "deno fmt --check && deno lint && deno check main.ts src/**/*.ts src/*/**/*.ts scripts/*.ts && deno test -A",
     "bundle:sdks": "deno run -A scripts/bundle_sdks.ts",

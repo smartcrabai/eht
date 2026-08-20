@@ -51,9 +51,6 @@ export interface ClineSdkModule {
   updateMcpSettingsFile?: typeof ClineSdk.updateMcpSettingsFile;
 }
 
-/** Provider-native Cline Core handle, retained for contract tests. */
-export type ClineSessionHandle = ClineSdk.ClineCore;
-
 type McpOptions = {
   command: string;
   args?: string[];

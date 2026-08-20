@@ -8,18 +8,6 @@ import { NdjsonRpcPeer, type NdjsonRpcSink } from "../rpc.ts";
  */
 export class EhtMcpServer {
   #tools = new Map<string, ToolSpec>();
-  /** ADR-0007: emits an MCP progress notification for a long-running call. */
-  readonly emitProgress?: (toolName: string) => void;
-
-  constructor(opts: { emitProgress?: (toolName: string) => void } = {}) {
-    this.emitProgress = opts.emitProgress;
-  }
-
-  /** Fire a progress ping for `name` (no-op without an emitProgress hook). */
-  notifyProgress(name: string): void {
-    this.emitProgress?.(name);
-  }
-
   /** Register a ToolSpec; re-registering the same name replaces it. */
   register(spec: ToolSpec): void {
     this.#tools.set(spec.name, spec);

@@ -1,5 +1,6 @@
 {
   "name": "eht",
+  "version": "0.1.0",
   "exports": "./main.ts",
   "tasks": {
     "dev": "deno desktop --hmr --include src/ui -A main.ts",

@@ -199,7 +199,7 @@ async function main(): Promise<void> {
     );
   }
 
-  console.log("\nvendor/ is ready for `deno compile --include vendor`.");
+  console.log("\nProvider SDK install and license audit passed.");
 }
 
 await main();

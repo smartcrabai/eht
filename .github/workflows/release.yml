@@ -1,99 +1,167 @@
-# ADR-0005: closed-source binary distribution for macOS (signed + notarized)
-# and Linux.
-# ADR-0008 (distribution REQUIREMENTS, enforced as provider support lands):
-# `deno compile` embeds every dependency, so Provider SDKs bundle
-# automatically once their deps exist; the GitHub Copilot CLI must ship
-# unmodified with its LICENSE.md kept; Adapter Host adapter modules plus a
-# deno/node runtime are spawned as separate processes and must be packaged
-# alongside this binary.
+# ADR-0005: closed-source Deno Desktop distribution for macOS and Linux.
+# ADR-0008: Provider SDKs and their required license notices ship with EHT.
 name: Release
 
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      sign_macos:
+        description: Sign and notarize the macOS rehearsal artifacts
+        type: boolean
+        default: false
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  DENO_VERSION: v2.9.5
 
 jobs:
-  build-macos:
-    # Signing + notarization require a macOS runner with the Apple
-    # Developer Program credentials available as secrets.
-    runs-on: macos-14
-    strategy:
-      matrix:
-        target: [aarch64-apple-darwin, x86_64-apple-darwin]
+  validate:
+    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
 
       - name: Setup Deno
         uses: denoland/setup-deno@v2
         with:
-          deno-version: v2.x
+          deno-version: ${{ env.DENO_VERSION }}
 
-      - name: Run tests
-        run: deno test -A
-
-      - name: Compile binary
-        run: |
-          deno compile -A --target ${{ matrix.target }} --output eht-${{ matrix.target }} main.ts
-
-      - name: Sign binary
+      - name: Check tag matches application version
+        if: github.event_name == 'push'
+        shell: bash
         env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          VERSION="$(deno eval 'const config = JSON.parse(await Deno.readTextFile("deno.json")); console.log(config.version)')"
+          if [ "$TAG" != "v$VERSION" ]; then
+            echo "tag $TAG does not match deno.json version $VERSION" >&2
+            exit 1
+          fi
+
+      - name: Check
+        run: deno task check
+
+  build-macos:
+    needs: validate
+    runs-on: macos-14
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Deno
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: ${{ env.DENO_VERSION }}
+
+      - name: Import signing and notarization credentials
+        if: github.event_name == 'push' || inputs.sign_macos
+        shell: bash
+        env:
+          APPLE_CERTIFICATE_P12: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-        run: |
-          codesign --sign "$APPLE_SIGNING_IDENTITY" --options runtime --timestamp eht-${{ matrix.target }}
-
-      - name: Notarize binary
-        # Bare executables cannot be stapled (stapler works on .app/.dmg/.pkg);
-        # Gatekeeper validates notarized bare binaries via online lookup. Do
-        # not add `xcrun stapler staple` here — it would fail by design.
-        env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_APP_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
-          zip eht-${{ matrix.target }}.zip eht-${{ matrix.target }}
-          xcrun notarytool submit eht-${{ matrix.target }}.zip \
-            --apple-id "$APPLE_ID" --password "$APPLE_APP_PASSWORD" \
-            --team-id "$APPLE_TEAM_ID" --wait
+          set -euo pipefail
+          : "${APPLE_CERTIFICATE_P12:?missing APPLE_CERTIFICATE_P12}"
+          : "${APPLE_CERTIFICATE_PASSWORD:?missing APPLE_CERTIFICATE_PASSWORD}"
+          : "${APPLE_SIGNING_IDENTITY:?missing APPLE_SIGNING_IDENTITY}"
+          : "${APPLE_ID:?missing APPLE_ID}"
+          : "${APPLE_APP_PASSWORD:?missing APPLE_APP_PASSWORD}"
+          : "${APPLE_TEAM_ID:?missing APPLE_TEAM_ID}"
 
-      - name: Upload artifact
+          CERTIFICATE_PATH="${RUNNER_TEMP}/eht-signing.p12"
+          KEYCHAIN_PATH="${RUNNER_TEMP}/eht-signing.keychain-db"
+          KEYCHAIN_PASSWORD="$(openssl rand -hex 32)"
+          printf '%s' "$APPLE_CERTIFICATE_P12" |
+            openssl base64 -d -A -out "$CERTIFICATE_PATH"
+
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN_PATH"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security import "$CERTIFICATE_PATH" \
+            -k "$KEYCHAIN_PATH" \
+            -P "$APPLE_CERTIFICATE_PASSWORD" \
+            -T /usr/bin/codesign
+          security set-key-partition-list \
+            -S apple-tool:,apple:,codesign: \
+            -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN_PATH"
+          security list-keychains -d user -s "$KEYCHAIN_PATH"
+
+          xcrun notarytool store-credentials eht-ci \
+            --keychain "$KEYCHAIN_PATH" \
+            --apple-id "$APPLE_ID" \
+            --password "$APPLE_APP_PASSWORD" \
+            --team-id "$APPLE_TEAM_ID"
+
+          {
+            echo "EHT_CODESIGN_IDENTITY=$APPLE_SIGNING_IDENTITY"
+            echo "EHT_NOTARY_PROFILE=eht-ci"
+            echo "EHT_NOTARY_KEYCHAIN=$KEYCHAIN_PATH"
+          } >> "$GITHUB_ENV"
+
+      - name: Bundle and audit Provider SDKs
+        run: deno task bundle:sdks
+
+      - name: Build macOS applications
+        run: deno task build:mac
+
+      - name: Smoke packaged macOS application
+        env:
+          EHT_E2E_WORKSPACE: ${{ runner.temp }}
+        run: dist/EHT.app/Contents/MacOS/laufey_webview --e2e
+
+      - name: Upload macOS artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: eht-${{ matrix.target }}
-          path: eht-${{ matrix.target }}.zip
+          name: eht-macos
+          path: dist/eht-macos-*.zip
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
 
   build-linux:
+    needs: validate
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        target: [x86_64-unknown-linux-gnu, aarch64-unknown-linux-gnu]
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
 
       - name: Setup Deno
         uses: denoland/setup-deno@v2
         with:
-          deno-version: v2.x
+          deno-version: ${{ env.DENO_VERSION }}
 
-      - name: Run tests
-        run: deno test -A
+      - name: Bundle and audit Provider SDKs
+        run: deno task bundle:sdks
 
-      - name: Compile binary
-        run: |
-          deno compile -A --target ${{ matrix.target }} --output eht-${{ matrix.target }} main.ts
-          tar czf eht-${{ matrix.target }}.tar.gz eht-${{ matrix.target }}
+      - name: Build Linux applications
+        run: deno task build:linux
 
-      - name: Upload artifact
+      - name: Upload Linux artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: eht-${{ matrix.target }}
-          path: eht-${{ matrix.target }}.tar.gz
+          name: eht-linux
+          path: dist/eht-linux-*.AppImage
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
 
   release:
+    if: github.event_name == 'push'
     needs: [build-macos, build-linux]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Download artifacts
         uses: actions/download-artifact@v8
@@ -101,10 +169,11 @@ jobs:
           path: dist
           merge-multiple: true
 
+      - name: Generate checksums
+        run: sha256sum dist/eht-* > dist/SHA256SUMS
+
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Via env, never ${{ }} in run: — tag names are attacker-controlled
-          # input and would be a script-injection vector.
           TAG: ${{ github.ref_name }}
-        run: gh release create "$TAG" dist/* --generate-notes
+        run: gh release create "$TAG" dist/* --verify-tag --generate-notes

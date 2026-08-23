@@ -37,11 +37,6 @@ case "${platform}" in
     ;;
 esac
 
-if [ ! -d vendor/node_modules ]; then
-  echo "vendor/node_modules not found; bundling Provider SDKs first (ADR-0008)…"
-  deno run -A scripts/bundle_sdks.ts
-fi
-
 for arch in "${ARCHES[@]}"; do
   if [ "${platform}" = "macos" ]; then
     app="dist/EHT.app"

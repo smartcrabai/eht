@@ -47,9 +47,22 @@ jobs:
 
       - name: Check
         run: deno task check
+  audit-sdks:
+    needs: validate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup Deno
+        uses: denoland/setup-deno@v2
+        with:
+          deno-version: ${{ env.DENO_VERSION }}
+
+      - name: Bundle and audit Provider SDKs
+        run: deno task bundle:sdks
 
   build-macos:
-    needs: validate
+    needs: audit-sdks
     runs-on: macos-14
     timeout-minutes: 60
     steps:
@@ -109,9 +122,6 @@ jobs:
             echo "EHT_NOTARY_KEYCHAIN=$KEYCHAIN_PATH"
           } >> "$GITHUB_ENV"
 
-      - name: Bundle and audit Provider SDKs
-        run: deno task bundle:sdks
-
       - name: Build macOS applications
         run: deno task build:mac
 
@@ -130,8 +140,10 @@ jobs:
           retention-days: 7
 
   build-linux:
-    needs: validate
-    runs-on: ubuntu-latest
+    needs: audit-sdks
+    # The standard Ubuntu runner was killed while compressing the 2.46 GB
+    # embedded module graph. Deno Desktop supports cross-compilation.
+    runs-on: macos-14
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
@@ -140,9 +152,6 @@ jobs:
         uses: denoland/setup-deno@v2
         with:
           deno-version: ${{ env.DENO_VERSION }}
-
-      - name: Bundle and audit Provider SDKs
-        run: deno task bundle:sdks
 
       - name: Build Linux applications
         run: deno task build:linux

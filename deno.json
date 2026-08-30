@@ -34,7 +34,7 @@
     "@modelcontextprotocol/sdk": "npm:@modelcontextprotocol/sdk@^1.30.0",
     "@moonshot-ai/kimi-agent-sdk": "npm:@moonshot-ai/kimi-agent-sdk@^0.1.8",
     "@cline/sdk": "npm:@cline/sdk@^0.0.75",
-    "@oh-my-pi/pi-coding-agent": "npm:@oh-my-pi/pi-coding-agent@^17.3.5"
+    "@oh-my-pi/pi-coding-agent": "npm:@oh-my-pi/pi-coding-agent@^18.0.0"
   },
   "fmt": {
     "exclude": ["docs/", "coverage/", "vendor/", "dist/"]

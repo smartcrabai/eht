@@ -63,7 +63,7 @@ jobs:
 
   build-macos:
     needs: audit-sdks
-    runs-on: macos-14
+    runs-on: [self-hosted, macOS, ARM64, smartcrabai]
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7
@@ -141,9 +141,10 @@ jobs:
 
   build-linux:
     needs: audit-sdks
-    # The standard Ubuntu runner was killed while compressing the 2.46 GB
-    # embedded module graph. Deno Desktop supports cross-compilation.
-    runs-on: macos-14
+    # Cross-compiled from macOS: the standard Ubuntu runner was killed while
+    # compressing the 2.46 GB embedded module graph. Deno Desktop supports
+    # cross-compilation, and the self-hosted VM has 12 GB RAM.
+    runs-on: [self-hosted, macOS, ARM64, smartcrabai]
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v7

@@ -5,14 +5,14 @@
     "jsr:@std/internal@^1.0.12": "1.0.14",
     "jsr:@std/internal@^1.0.14": "1.0.14",
     "jsr:@std/path@1": "1.1.6",
-    "npm:@anthropic-ai/claude-agent-sdk@~0.3.233": "0.3.263_@anthropic-ai+sdk@0.124.0_@modelcontextprotocol+sdk@1.30.0_zod@4.5.4",
-    "npm:@cline/sdk@^0.0.75": "0.0.75_@opentelemetry+core@2.11.0",
+    "npm:@anthropic-ai/claude-agent-sdk@~0.3.233": "0.3.263_@modelcontextprotocol+sdk@1.30.0__zod@4.6.5_zod@4.6.5",
+    "npm:@cline/sdk@^0.0.83": "0.0.83_@opentelemetry+core@2.11.0",
     "npm:@cursor/sdk@^1.0.28": "1.0.31",
     "npm:@github/copilot-sdk@^1.0.11": "1.0.13",
-    "npm:@mariozechner/pi-coding-agent@~0.73.1": "0.73.1_@modelcontextprotocol+sdk@1.30.0_@opentelemetry+api@1.9.1_@opentelemetry+exporter-trace-otlp-http@0.222.0_@opentelemetry+sdk-trace-base@2.11.0_zod@4.5.4",
-    "npm:@mastra/core@^1.59.0": "1.64.0_zod@4.5.4_@bufbuild+protobuf@1.10.1_ai@7.0.93_express@5.2.1",
-    "npm:@modelcontextprotocol/sdk@^1.30.0": "1.30.0_zod@4.5.4",
-    "npm:@moonshot-ai/kimi-agent-sdk@~0.1.8": "0.1.8_zod@4.5.4",
+    "npm:@mariozechner/pi-coding-agent@~0.73.1": "0.73.1_zod@4.6.5",
+    "npm:@mastra/core@^1.59.0": "1.64.0_zod@4.6.5_ai@7.0.107",
+    "npm:@modelcontextprotocol/sdk@^1.30.0": "1.30.0_zod@4.6.5",
+    "npm:@moonshot-ai/kimi-agent-sdk@~0.1.8": "0.1.8_zod@4.6.5",
     "npm:@oh-my-pi/pi-coding-agent@18": "18.1.11"
   },
   "jsr": {
@@ -58,130 +58,163 @@
         "express"
       ]
     },
-    "@ai-sdk/amazon-bedrock@5.0.76_zod@4.5.4": {
-      "integrity": "sha512-uqgIVZYsuW0kW5jYJuwfU1N5wBrhfKfjaOEJJ63xrPXsG0EOpseEwNrU9qZNjDG76FVdjH6rYPSMvLTgnh5FNQ==",
+    "@ai-sdk/amazon-bedrock@5.0.88_zod@4.6.5": {
+      "integrity": "sha512-S6QKEKaSHGIIJFa+dNm0o9Dp5Od9iLji6GgRmMyc1nJBE+DbCsHe2S4HOgmdKIEFwQuPxawoAaIu6Q60DuIvYg==",
       "dependencies": [
         "@ai-sdk/anthropic",
         "@ai-sdk/openai",
-        "@ai-sdk/provider@4.0.10",
-        "@ai-sdk/provider-utils@5.0.36_zod@4.5.4",
+        "@ai-sdk/provider@4.0.17",
+        "@ai-sdk/provider-utils@5.0.45_zod@4.6.5",
         "@smithy/eventstream-codec",
         "@smithy/util-utf8",
         "aws4fetch",
-        "zod@4.5.4"
+        "zod@4.6.5"
       ]
     },
-    "@ai-sdk/anthropic@4.0.49_zod@4.5.4": {
-      "integrity": "sha512-fzy2sLrs3vNsliIgx65fuovsa6a7OTXd6DllKUgLuVmPyqLnvoZCv9NlKgq+krzDzSxLb9d0zTaJJpsjBVLNyA==",
+    "@ai-sdk/anthropic@4.0.58_zod@4.6.5": {
+      "integrity": "sha512-vhXKBz7jnIhBlOoj2d0joyHicWISuIxDNha65SLrAnagAkVgulLoZBRLZRazstxlO/BtXU+cDERe1opVKte2OQ==",
       "dependencies": [
-        "@ai-sdk/provider@4.0.10",
-        "@ai-sdk/provider-utils@5.0.36_zod@4.5.4",
-        "zod@4.5.4"
+        "@ai-sdk/provider@4.0.17",
+        "@ai-sdk/provider-utils@5.0.45_zod@4.6.5",
+        "zod@4.6.5"
       ]
     },
-    "@ai-sdk/gateway@4.0.75_zod@4.5.4": {
-      "integrity": "sha512-HOnhw3oXtBnboBF7kAKipjToCN6+5w6EuukiUKiULcxBitS+vbHRRv9IUBcq+Z1wkXcJjfywKrt5r++I6OYyXg==",
+    "@ai-sdk/gateway@4.0.2_zod@4.6.5": {
+      "integrity": "sha512-Jz1BiiTSvhDsCBJrkFRSqLHDRMVjFtYk9GdbSi3UOqY+/epza+oIESMDzfN4m+YHT/1IYmNEmxaMfjXOvxKDjQ==",
       "dependencies": [
-        "@ai-sdk/provider@4.0.10",
-        "@ai-sdk/provider-utils@5.0.36_zod@4.5.4",
+        "@ai-sdk/provider@4.0.0",
+        "@ai-sdk/provider-utils@5.0.0_zod@4.6.5",
         "@vercel/oidc",
-        "zod@4.5.4"
+        "zod@4.6.5"
       ]
     },
-    "@ai-sdk/google-vertex@5.0.76_zod@4.5.4": {
-      "integrity": "sha512-Grn6GYXQ62YbpG9v1sPwBazt+MhH0qi7USb/GP28xpq0g9uNTT9MQhmFsKdgo9LjC+B1DBTzVIJlFSrkNRRcDg==",
+    "@ai-sdk/gateway@4.0.87_zod@4.6.5": {
+      "integrity": "sha512-6wJmX/D5OO7tvDJbtFdXdBuRt8AkCnW+FLK+W35UHe/tHgolAa4hclXtJcMSYnlTDy/t5DNRgdesVaoMXtwzow==",
+      "dependencies": [
+        "@ai-sdk/provider@4.0.17",
+        "@ai-sdk/provider-utils@5.0.45_zod@4.6.5",
+        "@vercel/oidc",
+        "zod@4.6.5"
+      ]
+    },
+    "@ai-sdk/google-vertex@5.0.88_zod@4.6.5": {
+      "integrity": "sha512-OimbdVrEadiAUQGFFsAzVORYt7ZOVVvvywUCPi6jWZ2w2n0ZEzkrombKZ10G7jku7Aaw8dpW7K1AVoHEtGKeew==",
       "dependencies": [
         "@ai-sdk/anthropic",
         "@ai-sdk/google",
         "@ai-sdk/openai-compatible",
-        "@ai-sdk/provider@4.0.10",
-        "@ai-sdk/provider-utils@5.0.36_zod@4.5.4",
+        "@ai-sdk/provider@4.0.17",
+        "@ai-sdk/provider-utils@5.0.45_zod@4.6.5",
         "google-auth-library",
-        "zod@4.5.4"
+        "zod@4.6.5"
       ]
     },
-    "@ai-sdk/google@4.0.64_zod@4.5.4": {
-      "integrity": "sha512-D8+74xfXkzPi5qCe7iRzQRH/1WW805gBrXfwz7KKEBa0SMY2TENdsTrJnVqFZaT7UYow1Ls6qroaklLd9veU9w==",
+    "@ai-sdk/google@4.0.76_zod@4.6.5": {
+      "integrity": "sha512-RHYTfsrlzM2D7VS4dxq2TWFj0tzE+ALesbTIkrFgyqBbBER8TLw/r93h9IVhR27cLcl4II1tLyiuzZq44IyoCQ==",
       "dependencies": [
-        "@ai-sdk/provider@4.0.10",
-        "@ai-sdk/provider-utils@5.0.36_zod@4.5.4",
-        "zod@4.5.4"
+        "@ai-sdk/provider@4.0.17",
+        "@ai-sdk/provider-utils@5.0.45_zod@4.6.5",
+        "zod@4.6.5"
       ]
     },
-    "@ai-sdk/mistral@4.0.39_zod@4.5.4": {
-      "integrity": "sha512-tigadr/BzilmL3cxUA5BWWPZ4/O0iPnneWQBBRxFUVCZ3naVEc78B2XxuDWL83R3ic+nqevHMlkyNjyiTRPPPQ==",
+    "@ai-sdk/mistral@4.0.48_zod@4.6.5": {
+      "integrity": "sha512-yKr/y8RRJfl/e3J6i16iVLbGpZEBjpwptDWJ3C1FT3PtdVyH/5vnRU81NpBu0Qs3r5cKAEk7btoJ7tA50N4VVA==",
       "dependencies": [
-        "@ai-sdk/provider@4.0.10",
-        "@ai-sdk/provider-utils@5.0.36_zod@4.5.4",
-        "zod@4.5.4"
+        "@ai-sdk/provider@4.0.17",
+        "@ai-sdk/provider-utils@5.0.45_zod@4.6.5",
+        "zod@4.6.5"
       ]
     },
-    "@ai-sdk/openai-compatible@3.0.44_zod@4.5.4": {
-      "integrity": "sha512-pK7mERd/aIJVtyQCe/nV3G3iEJCY1no8GHDOGbgpNC+petjSfsxj+ni0Q8WVVehTUiY9B04F3Xvir+icBgORCg==",
+    "@ai-sdk/openai-compatible@3.0.53_zod@4.6.5": {
+      "integrity": "sha512-uOeghHYcF+CHP/dOCAtdfKesuKLKqDFtkq79bJFNSx4YOqpiP734TdJAZDA8KIWH7mdGNQ0a4N9238HG4FN2Rg==",
       "dependencies": [
-        "@ai-sdk/provider@4.0.10",
-        "@ai-sdk/provider-utils@5.0.36_zod@4.5.4",
-        "zod@4.5.4"
+        "@ai-sdk/provider@4.0.17",
+        "@ai-sdk/provider-utils@5.0.45_zod@4.6.5",
+        "zod@4.6.5"
       ]
     },
-    "@ai-sdk/openai@4.0.60_zod@4.5.4": {
-      "integrity": "sha512-Wx8bRN/zD+jDujT7HDbU1tC66h0a5kNEMG1DDrILfUgil56IJ9JMeBrzGqDw56IspmcXFG6uRpRnuK8AEQeKgg==",
+    "@ai-sdk/openai@4.0.71_zod@4.6.5": {
+      "integrity": "sha512-w8FuHr1bD/bP/8SIgcaJKUyePE4ke9s7+Ew2ed/9i5mDoFXEfyVUyFX8R0wQ3YfcdMKmTs8ct/f6XJsXsnPVsQ==",
       "dependencies": [
-        "@ai-sdk/provider@4.0.10",
-        "@ai-sdk/provider-utils@5.0.36_zod@4.5.4",
-        "zod@4.5.4"
+        "@ai-sdk/provider@4.0.17",
+        "@ai-sdk/provider-utils@5.0.45_zod@4.6.5",
+        "zod@4.6.5"
       ]
     },
-    "@ai-sdk/otel@1.0.93_zod@4.5.4": {
-      "integrity": "sha512-3p9RJm2bQmudXW6fkkPiIR8L5Jd/dWmwa/YbnQI2eECIH+/0ctZKzi4EsuOyOY4vd5Apptom223/MoFb7m0yEQ==",
+    "@ai-sdk/otel@1.0.107_zod@4.6.5": {
+      "integrity": "sha512-hL16fbCnotmeyszS4y+TVYVBiL3thy0h7shOgPpGJG4pui5Hbse7Ud0E5tcnX3fI89Li/WHVtSYdDhg6eUAaQg==",
       "dependencies": [
-        "@ai-sdk/provider@4.0.10",
+        "@ai-sdk/provider@4.0.17",
         "@opentelemetry/api",
-        "ai"
+        "ai@7.0.107_zod@4.6.5"
       ]
     },
-    "@ai-sdk/provider-utils@3.0.36_zod@3.25.76": {
-      "integrity": "sha512-2eSw90hn32Je6n2a8Gf4dJ2EoecPJuOCWqwZCw+BkhPq2LOS01HX3s6ljgOm0iIkZiD5aAuMdpOw17rYKQF/Zg==",
+    "@ai-sdk/otel@1.0.2_zod@4.6.5": {
+      "integrity": "sha512-vmuuwOxJ5OuwMYDktABTLb9V33hwR2k77QIDPZ8mSHSo04seT88IXCmzZwLjTskHfIa5C9IRizzNy6sr2qOQWQ==",
       "dependencies": [
-        "@ai-sdk/provider@2.0.3",
+        "@ai-sdk/provider@4.0.0",
+        "@opentelemetry/api",
+        "ai@7.0.2_zod@4.6.5"
+      ]
+    },
+    "@ai-sdk/provider-utils@3.0.37_zod@3.25.76": {
+      "integrity": "sha512-mLx1SgE20xKQ87xME+9uG6pFlYPTqGDrMFrZ6XcytDnmbWGwmCIh2Xb9zFrfXUrKycSFRDet4Zovj388L9b1dg==",
+      "dependencies": [
+        "@ai-sdk/provider@2.0.4",
         "@standard-schema/spec",
         "eventsource-parser",
         "undici@5.29.0",
         "zod@3.25.76"
       ]
     },
-    "@ai-sdk/provider-utils@4.0.40_zod@4.5.4": {
+    "@ai-sdk/provider-utils@4.0.40_zod@4.6.5": {
       "integrity": "sha512-OL5IrpUm9Y8Dwy+w/vvFwPotS6m52O9W0op2oXgXdCROMJIBalBI0oro6OIBYkPxvm5Xg02GSkoQN25RlR0bnw==",
       "dependencies": [
         "@ai-sdk/provider@3.0.14",
         "@standard-schema/spec",
         "eventsource-parser",
-        "zod@4.5.4"
+        "zod@4.6.5"
       ]
     },
-    "@ai-sdk/provider-utils@5.0.13_zod@4.5.4": {
+    "@ai-sdk/provider-utils@5.0.0_zod@4.6.5": {
+      "integrity": "sha512-zj66M02jc6ASYwIgWZowsooDUwaVngeNZQ3H10GwcPMZ+KR6gHMhcUuKl6tkai+JPXTKDyHY1pnszuxRtw2D4A==",
+      "dependencies": [
+        "@ai-sdk/provider@4.0.0",
+        "@standard-schema/spec",
+        "@workflow/serde@4.1.0",
+        "eventsource-parser",
+        "zod@4.6.5"
+      ]
+    },
+    "@ai-sdk/provider-utils@5.0.13_zod@4.6.5": {
       "integrity": "sha512-fScDJMDnTbx32kLDQqp0MvPjvwkgiwvlBxlmIg7XW5PbS91LG6JjH3PQG+34oMFglqfpQA355e24OdGj5PPoDw==",
       "dependencies": [
         "@ai-sdk/provider@4.0.4",
         "@standard-schema/spec",
         "@workflow/serde@4.1.0",
         "eventsource-parser",
-        "zod@4.5.4"
+        "zod@4.6.5"
       ]
     },
-    "@ai-sdk/provider-utils@5.0.36_zod@4.5.4": {
-      "integrity": "sha512-MFXBn6XDyf37PNQAge/HTatPJE8Vmg/g/w4WPtjSV53jq8FKAzoaN5+43hsdQa9bqgN+/13jxug9ChvsG+godQ==",
+    "@ai-sdk/provider-utils@5.0.45_zod@4.6.5": {
+      "integrity": "sha512-gLuaCups8OCIRz3eO6WWz5op7VLYNNtFzyH0sWUr0FE9v7cTxR0qxDpQdrKnGcql+9WWttobjnZsJVsuEbsPQQ==",
       "dependencies": [
-        "@ai-sdk/provider@4.0.10",
+        "@ai-sdk/provider@4.0.17",
         "@standard-schema/spec",
         "@workflow/serde@4.1.0",
         "eventsource-parser",
         "undici@7.29.1",
-        "zod@4.5.4"
+        "zod@4.6.5"
       ]
     },
     "@ai-sdk/provider@2.0.3": {
       "integrity": "sha512-h88OPkavHTiN9tMn2l5awAznGB0lXzjcLhgR1/rvjB2zlLprsNxbM2tt6OJsHUxduLC3klq0/eqaSf6fX5XVww==",
+      "dependencies": [
+        "json-schema"
+      ]
+    },
+    "@ai-sdk/provider@2.0.4": {
+      "integrity": "sha512-B0M50w0W43jTzZGyZrNwwaK1M79aKPw6PD/dQhkBR7vkR68yCINWBo2CbBLJrbrqYc46TaiSfsTiT+S9EmVl0w==",
       "dependencies": [
         "json-schema"
       ]
@@ -192,8 +225,14 @@
         "json-schema"
       ]
     },
-    "@ai-sdk/provider@4.0.10": {
-      "integrity": "sha512-fX2ENAc7iDpZ+Wp4+Rk06Usn/Ys7dI9uAkGv0jlF6XVrW13NkRWx5Ou+U6lIM2E1fTLkCs16GGrUAaVvroag7A==",
+    "@ai-sdk/provider@4.0.0": {
+      "integrity": "sha512-fr9Gs89prDWiuox/T+kCA+i2cJkHpxU5S+tr4megjTzRC27ZsvFhwjU/+XrqqMbvBUlfmXxTOYWy8ng45dsjIg==",
+      "dependencies": [
+        "json-schema"
+      ]
+    },
+    "@ai-sdk/provider@4.0.17": {
+      "integrity": "sha512-VYMBxIQdcHqbIf1j+YZlI9Ati6LZ4wJe0GGd4z4a5H/KxTggjeOiyaVYTnfF7LHZK5jMQ+rofmzz4QPqf++NUw==",
       "dependencies": [
         "json-schema"
       ]
@@ -244,12 +283,12 @@
       "os": ["win32"],
       "cpu": ["x64"]
     },
-    "@anthropic-ai/claude-agent-sdk@0.3.263_@anthropic-ai+sdk@0.124.0_@modelcontextprotocol+sdk@1.30.0_zod@4.5.4": {
+    "@anthropic-ai/claude-agent-sdk@0.3.263_@modelcontextprotocol+sdk@1.30.0__zod@4.6.5_zod@4.6.5": {
       "integrity": "sha512-0QWoHgWWlSmgXfEqZRbVYRoXT9p4tx/yKaZ4eLJ8l1MR65SIvMGR+cd5ZXUpGYZpj9RzbYiYU9LoFg90mdIjmw==",
       "dependencies": [
-        "@anthropic-ai/sdk@0.124.0_zod@4.5.4",
+        "@anthropic-ai/sdk@0.124.0_zod@4.6.5",
         "@modelcontextprotocol/sdk",
-        "zod@4.5.4"
+        "zod@4.6.5"
       ],
       "optionalDependencies": [
         "@anthropic-ai/claude-agent-sdk-darwin-arm64",
@@ -262,26 +301,26 @@
         "@anthropic-ai/claude-agent-sdk-win32-x64"
       ]
     },
-    "@anthropic-ai/sdk@0.124.0_zod@4.5.4": {
+    "@anthropic-ai/sdk@0.124.0_zod@4.6.5": {
       "integrity": "sha512-cN5O8i9UVxHeOQAzj/XjshWXG8KiibJDw9OGpH2Z/eR3n/RBxdoLxDJOcfqAJWvjaMDFfHTBADU04hWRJVkDyA==",
       "dependencies": [
         "json-schema-to-ts",
         "standardwebhooks",
-        "zod@4.5.4"
+        "zod@4.6.5"
       ],
       "optionalPeers": [
-        "zod@4.5.4"
+        "zod@4.6.5"
       ],
       "bin": true
     },
-    "@anthropic-ai/sdk@0.91.1_zod@4.5.4": {
+    "@anthropic-ai/sdk@0.91.1_zod@4.6.5": {
       "integrity": "sha512-LAmu761tSN9r66ixvmciswUj/ZC+1Q4iAfpedTfSVLeswRwnY3n2Nb6Tsk+cLPP28aLOPWeMgIuTuCcMC6W/iw==",
       "dependencies": [
         "json-schema-to-ts",
-        "zod@4.5.4"
+        "zod@4.6.5"
       ],
       "optionalPeers": [
-        "zod@4.5.4"
+        "zod@4.6.5"
       ],
       "bin": true
     },
@@ -302,8 +341,8 @@
         "tslib"
       ]
     },
-    "@aws-sdk/core@3.977.9": {
-      "integrity": "sha512-reqPFEQrZxDZpeGj4PFMepBeR5LGYHRqq/L0motTzgFkCRBA4rFdaVXDSLYyGHhxVz7sT2PDnPN9CluGSfgyJA==",
+    "@aws-sdk/core@3.978.0": {
+      "integrity": "sha512-2yX9LUmxPklVjSGTb8dfnWRJSiFQ3TeH2nn7G1mdKHTfnabzF0+gfrS8rYfLWmZrQ8A3mEcxMJjRc51dL5KWaA==",
       "dependencies": [
         "@aws-sdk/types",
         "@aws-sdk/xml-builder",
@@ -315,8 +354,8 @@
         "tslib"
       ]
     },
-    "@aws-sdk/credential-provider-cognito-identity@3.972.69": {
-      "integrity": "sha512-vpsh9VWmQVC/nsdzf72F2yUMBOFT1aq+hoLseYV03zjVXVHkjqSNJskFRKPFxc3MRFrHNbSSmOwsbYE15u9ecw==",
+    "@aws-sdk/credential-provider-cognito-identity@3.972.70": {
+      "integrity": "sha512-KlU89w6Hmb4oZB5zFz/MNIhPOBQGVE7KrDr3BTPCwC4W+q566YH8tGNsAML781LKATtqmNCGFry8XvsJ2XPusg==",
       "dependencies": [
         "@aws-sdk/nested-clients",
         "@aws-sdk/types",
@@ -325,8 +364,8 @@
         "tslib"
       ]
     },
-    "@aws-sdk/credential-provider-env@3.972.70": {
-      "integrity": "sha512-H404B7dJl2mCrBqahDEYsanB0xhdDp6tXnXcTUnXmmpy2Q3J0Ho0bUajZ2jr/RdwzCyS59Gi8xXIFwPLGBl6Uw==",
+    "@aws-sdk/credential-provider-env@3.972.71": {
+      "integrity": "sha512-JN+JHruYZw3GUZB8YGAlDk4wTDPOEAEEdEzj5nS0xodWR4smzHsN7PnK2j6IeOsDIj2aqua5DSbhXl9Gtf90FQ==",
       "dependencies": [
         "@aws-sdk/core",
         "@aws-sdk/types",
@@ -335,8 +374,8 @@
         "tslib"
       ]
     },
-    "@aws-sdk/credential-provider-http@3.972.72": {
-      "integrity": "sha512-X98zYOrVOeuosCX+6ktf29FC2N2GHPLia7qv6mzPzTc+RPAuHWCDS++Z6JK7eGYqb/v6uaW7bAXaOvDBfol+0w==",
+    "@aws-sdk/credential-provider-http@3.972.73": {
+      "integrity": "sha512-uyYYnJOnlis8uQzaYGPd7N1JoioCoNpXgnkXYixsWJXHXgXyYi8WXJSDfofxJeWfQIGWLe2Nwyq60Uc7MZdVOg==",
       "dependencies": [
         "@aws-sdk/core",
         "@aws-sdk/types",
@@ -347,8 +386,8 @@
         "tslib"
       ]
     },
-    "@aws-sdk/credential-provider-ini@3.973.15": {
-      "integrity": "sha512-Rykg6s5ceBuynMOGWgoowO4N+27JfnqXAnVaSunZl0hOO1XodSrxGNz6sCEbnmS0lAfQZDKyb3fbr46gSuv6Sg==",
+    "@aws-sdk/credential-provider-ini@3.973.16": {
+      "integrity": "sha512-i++ly+0Uxa+u3ebSSyr0S/3CFhFJDxCXT3+Zj+mW2bXenEx5bKGCdTIKFu39SgXBNhWDjex/8cXUx9MUTMCrTw==",
       "dependencies": [
         "@aws-sdk/core",
         "@aws-sdk/credential-provider-env",
@@ -365,8 +404,8 @@
         "tslib"
       ]
     },
-    "@aws-sdk/credential-provider-login@3.972.77": {
-      "integrity": "sha512-Jb59xfEISoN5mmbnA+HYqdtrSX3CgCtJoof+V5D8/TgUI56W63GEEd5Y58WijU3Ou6+WEgaLD1feVzaRXV5IDQ==",
+    "@aws-sdk/credential-provider-login@3.972.78": {
+      "integrity": "sha512-eUtswnXu0+Ii9ieRK+0L7aPFV3Z/dnW2VntJzjBP9xs8s+8p5nBNuymIXtXwZ+5r5+XJP3e32nMkuZ/r0HozEA==",
       "dependencies": [
         "@aws-sdk/core",
         "@aws-sdk/nested-clients",
@@ -376,8 +415,8 @@
         "tslib"
       ]
     },
-    "@aws-sdk/credential-provider-node@3.972.82": {
-      "integrity": "sha512-znDkEOGXB8W3kG1LJUKP3foBZY/9qLM0eil/DxWXSp37XsdsRLQHE/d/OaCGGVgKpA6znR38h/+INk8do1FjiA==",
+    "@aws-sdk/credential-provider-node@3.972.83": {
+      "integrity": "sha512-jdso7ejzfRnatxMUZK4S/U6KbaDPCvfIV4XL+IQAPFDBt5rj5Fq595euqlK8Le4lNCMFR9oUpt+1l0aMgaayOQ==",
       "dependencies": [
         "@aws-sdk/credential-provider-env",
         "@aws-sdk/credential-provider-http",
@@ -392,8 +431,8 @@
         "tslib"
       ]
     },
-    "@aws-sdk/credential-provider-process@3.972.70": {
-      "integrity": "sha512-2ry03fGRJr4sV3jI+ocjj5JqALnFD6ymM5KiNCDZMvq8bX2GSbE0vji4aM43TVCl2nXqqLRZaUxdq/KeWRAY4Q==",
+    "@aws-sdk/credential-provider-process@3.972.71": {
+      "integrity": "sha512-lYmXJa4gvq4xN1lrT5NiP5vIYYKcGWAdj8y+8o6dlcateB5eF3Dn8DtmjjHKfMBrTPAMr2pebIiX/UOj8c1/UA==",
       "dependencies": [
         "@aws-sdk/core",
         "@aws-sdk/types",
@@ -402,31 +441,31 @@
         "tslib"
       ]
     },
-    "@aws-sdk/credential-provider-sso@3.973.14": {
-      "integrity": "sha512-jkhg/8ocAAoc0RFyLMhCw+/zZh7gystQgd4F4hznNa8P4Cc501PQmxd+jGLiMHodPJ+7Zv/3znM62gZojyasmA==",
-      "dependencies": [
-        "@aws-sdk/core",
-        "@aws-sdk/nested-clients",
-        "@aws-sdk/token-providers@3.1116.0",
-        "@aws-sdk/types",
-        "@smithy/core",
-        "@smithy/types",
-        "tslib"
-      ]
-    },
-    "@aws-sdk/credential-provider-web-identity@3.972.76": {
-      "integrity": "sha512-d3AGyVu759PGr35mEB2s22xxlNEA5rpdxtSPJthfPFJvoQ8dt357iVPECqWfUxXp1toJAvKmbtcIYVGigaGsCA==",
+    "@aws-sdk/credential-provider-sso@3.973.15": {
+      "integrity": "sha512-6Jhcf4v0pSFdjk1EW2kvzuEBKD+UZ2uNcHUIglKKLndD20YhvkL2kdmDOV5/j4mYuWWwe/a1FQ1aomU86/Cg5Q==",
       "dependencies": [
         "@aws-sdk/core",
         "@aws-sdk/nested-clients",
+        "@aws-sdk/token-providers@3.1129.0",
         "@aws-sdk/types",
         "@smithy/core",
         "@smithy/types",
         "tslib"
       ]
     },
-    "@aws-sdk/credential-providers@3.1127.0": {
-      "integrity": "sha512-zyoeKOan26lklS12+Iwj1aX8EidoAheQaVRmltee0EAC3eydTy+AIXtLOsVicYSOVsDjPJMiVykT/7n47ARpag==",
+    "@aws-sdk/credential-provider-web-identity@3.972.77": {
+      "integrity": "sha512-uylIQSUWpfLuH2LovxEEfwzJGM/SabLOfLMg6YXu/E8jJEKUdpdILCVCQCdFvHyu/7dLJOHPMfrSwduxO56NkQ==",
+      "dependencies": [
+        "@aws-sdk/core",
+        "@aws-sdk/nested-clients",
+        "@aws-sdk/types",
+        "@smithy/core",
+        "@smithy/types",
+        "tslib"
+      ]
+    },
+    "@aws-sdk/credential-providers@3.1136.0": {
+      "integrity": "sha512-taBAAQBJzR2GQl1mHTanWxw8iJxs209U4z6jioQLvHRH4d7T5BtrcN5mzgQKHsJusy6W3YPv0nCxv6benIINUg==",
       "dependencies": [
         "@aws-sdk/core",
         "@aws-sdk/credential-provider-cognito-identity",
@@ -476,8 +515,8 @@
         "tslib"
       ]
     },
-    "@aws-sdk/nested-clients@3.997.44": {
-      "integrity": "sha512-NhEgryjlBF9w38ZXqGymQV28IhkYa1mKhlbYnqIis57AYwWGVYfUPgg/qC2rLRqOUfblxx++irvju10kVTa8Vw==",
+    "@aws-sdk/nested-clients@3.997.45": {
+      "integrity": "sha512-mooq9Q+jLa18VoM7HouczmslZU60iiB0aKc/Ztnq/luIL1ud0z4DnYprLR/ZO1gp331S9tJctM1HZr7u6YKBXQ==",
       "dependencies": [
         "@aws-sdk/core",
         "@aws-sdk/signature-v4-multi-region",
@@ -498,8 +537,8 @@
         "tslib"
       ]
     },
-    "@aws-sdk/token-providers@3.1116.0": {
-      "integrity": "sha512-ygIivKqh8aHzNkucOCXHyIBgBpLPfrSI0mCqXF+vLBsPTUKqj0VSqAY0GFPe7lQl4HntjOcQ+KSyS7oUV2C54Q==",
+    "@aws-sdk/token-providers@3.1127.0": {
+      "integrity": "sha512-Dv2TMWBshJ+tF6ahs2Sy5bh4Iabsd4GAQqVvE9XZmYmnoaVbpS2QKIKE/HRacc7bTtbjEEvP+laGzHvHlf1CiQ==",
       "dependencies": [
         "@aws-sdk/core",
         "@aws-sdk/nested-clients",
@@ -509,8 +548,8 @@
         "tslib"
       ]
     },
-    "@aws-sdk/token-providers@3.1127.0": {
-      "integrity": "sha512-Dv2TMWBshJ+tF6ahs2Sy5bh4Iabsd4GAQqVvE9XZmYmnoaVbpS2QKIKE/HRacc7bTtbjEEvP+laGzHvHlf1CiQ==",
+    "@aws-sdk/token-providers@3.1129.0": {
+      "integrity": "sha512-Sbl3rpzQdsG4ZK2zh0JWUYyZPKKorJlVOddA2T0DVbKJFrsW8J6wgnslxxUH04+WaBMr4A1HzJZvZX0xUvkniA==",
       "dependencies": [
         "@aws-sdk/core",
         "@aws-sdk/nested-clients",
@@ -569,16 +608,16 @@
     "@bufbuild/protobuf@1.10.1": {
       "integrity": "sha512-wJ8ReQbHxsAfXhrf9ixl0aYbZorRuOWpBNzm8pL8ftmSxQx/wnJD5Eg861NwJU/czy2VXFIebCeZnZrI9rktIQ=="
     },
-    "@cline/agents@0.0.75_@opentelemetry+core@2.11.0_@opentelemetry+exporter-trace-otlp-http@0.214.0_@opentelemetry+sdk-trace-base@2.11.0": {
-      "integrity": "sha512-okn+AyxqfW9ukJEx8SERraREqLL4isptluLlRDXQilN8dM3JvkDpl2fajqf7TOp+WTVwdOpeeVscWEEecZQi5g==",
+    "@cline/agents@0.0.83_@opentelemetry+core@2.11.0_@opentelemetry+exporter-trace-otlp-http@0.214.0_@opentelemetry+sdk-trace-base@2.11.0": {
+      "integrity": "sha512-JClaqMpn/S4XKZt2idgo8VFanDmkHMpW+lruqPbwqTuvc2wdW8wjUq9c/h0b/+AGJjt2F8ymRrL8hC7c+9qPew==",
       "dependencies": [
         "@cline/llms",
         "@cline/shared",
         "nanoid"
       ]
     },
-    "@cline/core@0.0.75_@opentelemetry+core@2.11.0": {
-      "integrity": "sha512-yTMzMY4WaGFJOn4hsbxP9zq53/KVPRIQwETF6QRsjqsUV0a+BYO6JBSB+uR3ncghyNB6aUxsz60xWernr9X5PA==",
+    "@cline/core@0.0.83_@opentelemetry+core@2.11.0": {
+      "integrity": "sha512-7EMVuox5YVXNDs1lAzaLF25K+rKEbcNOl3X65NLE+cnOVhQvLJ/EOcz4ViDStK6a5jSDoYP8oCyTY7PZoiAhww==",
       "dependencies": [
         "@cline/agents",
         "@cline/llms",
@@ -601,50 +640,55 @@
         "simple-git",
         "ws",
         "yaml",
-        "zod@4.5.4"
+        "zod@4.6.5"
       ]
     },
-    "@cline/llms@0.0.75_@opentelemetry+core@2.11.0_@opentelemetry+exporter-trace-otlp-http@0.214.0_@opentelemetry+sdk-trace-base@2.11.0": {
-      "integrity": "sha512-R7QaKo/3Tg6HoF/0KcH8rsfig3lJH7ufdkZdFOj9moBjFHhcucR+dHgmZfut7TdskaoOxB5i4rxEk9sMhEyUnA==",
+    "@cline/llms@0.0.83_@opentelemetry+core@2.11.0_@opentelemetry+exporter-trace-otlp-http@0.214.0_@opentelemetry+sdk-trace-base@2.11.0": {
+      "integrity": "sha512-Ab6vYvsV3ZUsWOLejHYYhOSzERFeyLOwFOAaZdPGKveXTQjWQs5AVNkoYIpFZST+KvqC9i4J4el2q2eaGqF2Iw==",
       "dependencies": [
         "@ai-sdk/amazon-bedrock",
         "@ai-sdk/anthropic",
+        "@ai-sdk/gateway@4.0.87_zod@4.6.5",
         "@ai-sdk/google",
         "@ai-sdk/google-vertex",
         "@ai-sdk/mistral",
         "@ai-sdk/openai",
         "@ai-sdk/openai-compatible",
-        "@ai-sdk/otel",
-        "@ai-sdk/provider@4.0.10",
-        "@ai-sdk/provider-utils@5.0.36_zod@4.5.4",
+        "@ai-sdk/otel@1.0.107_zod@4.6.5",
+        "@ai-sdk/provider@4.0.17",
+        "@ai-sdk/provider-utils@5.0.45_zod@4.6.5",
         "@aws-sdk/credential-providers",
         "@cline/shared",
         "@jerome-benoit/sap-ai-provider",
         "@langfuse/otel",
+        "@langfuse/tracing",
+        "@langfuse/vercel-ai-sdk",
+        "@openrouter/ai-sdk-provider",
         "@opentelemetry/api",
+        "@opentelemetry/context-async-hooks",
         "@opentelemetry/sdk-trace-node",
         "@streamparser/json",
-        "ai",
+        "ai@7.0.107_zod@4.6.5",
         "ai-sdk-provider-opencode-sdk",
         "dify-ai-provider",
         "nanoid",
         "ollama-ai-provider-v2",
-        "zod@4.5.4"
+        "zod@4.6.5"
       ]
     },
-    "@cline/sdk@0.0.75_@opentelemetry+core@2.11.0": {
-      "integrity": "sha512-25J6f0B2aZ2NFy7a6bfUnKE5l9SmWEv6bcpc6/qaWEmCzWLcxF2b6iL9Z8aAgdWWvJqcAbavcDg666s0SAwj7g==",
+    "@cline/sdk@0.0.83_@opentelemetry+core@2.11.0": {
+      "integrity": "sha512-+wCyPjlzglsQ32Us4eTzPxY2zBGZNUlhVRunfTCoWFvkhNmg79XkBRHwFs6x1BR5TQsjUwlbFYKYkCw9WYDF/A==",
       "dependencies": [
         "@cline/core"
       ]
     },
-    "@cline/shared@0.0.75": {
-      "integrity": "sha512-7U4H+chFbx3QIumYwxoAZhDUKAlbepy4NhW9UB1lVMdbROO2V4GqVrWFkVgZSkEa8dRuPo7yO90mqFE2Csaxgw==",
+    "@cline/shared@0.0.83": {
+      "integrity": "sha512-o/Nl04OKL6jstTfh7IgbP0V/jTaHRNK18D0IYowyumgY7ICd7z6e+v+JQPLhxPNNMSXW1XJFLcJhH4XgtrBp4A==",
       "dependencies": [
         "aws4fetch",
         "jsonrepair",
-        "zod@4.5.4",
-        "zod-to-json-schema"
+        "zod@4.6.5",
+        "zod-to-json-schema@3.25.2_zod@4.6.5"
       ]
     },
     "@colors/colors@1.6.0": {
@@ -719,8 +763,8 @@
         "@cursor/sdk-win32-x64"
       ]
     },
-    "@dabh/diagnostics@2.0.8": {
-      "integrity": "sha512-R4MSXTVnuMzGD7bzHdW2ZhhdPC/igELENcq5IjEverBvq5hn1SXCWcsi6eSsdWP0/Ur+SItRRjAktmdoX/8R/Q==",
+    "@dabh/diagnostics@2.0.9": {
+      "integrity": "sha512-R6siwR65Hm+3yfgP7o8DKhNvputQAwfoz9zTc3kyDudnomj2/BcLmD+uGQQPICjuFUp8ounPBU+jmKsocwVVAg==",
       "dependencies": [
         "@so-ric/colorspace",
         "enabled",
@@ -781,7 +825,7 @@
       "dependencies": [
         "koffi@3.2.1",
         "vscode-jsonrpc",
-        "zod@4.5.4"
+        "zod@4.6.5"
       ],
       "optionalDependencies": [
         "@github/copilot-sdk-darwin-arm64",
@@ -794,7 +838,7 @@
         "@github/copilot-sdk-win32-x64"
       ]
     },
-    "@google/genai@1.52.0_@modelcontextprotocol+sdk@1.30.0_zod@4.5.4": {
+    "@google/genai@1.52.0_@modelcontextprotocol+sdk@1.30.0__zod@4.6.5_zod@4.6.5": {
       "integrity": "sha512-gwSvbpiN/17O9TbsqSsE/OzZcpv5Fo4RQjdngGgogtuB9RsyJ8ZHhX5KjHj1bp5N9snN2eK8LDGXSaWW2hof8Q==",
       "dependencies": [
         "@modelcontextprotocol/sdk",
@@ -808,7 +852,7 @@
       ],
       "scripts": true
     },
-    "@hono/node-server@2.1.1_hono@4.13.7": {
+    "@hono/node-server@2.1.1_hono@4.13.8": {
       "integrity": "sha512-ELuehkj5VCBdgEw9zs+ivkKwyzzUCSQuE96YmiPvn1ECBoZCczbFXJLeEGMTYjphP6gydh4pHMqEYPVMYUVgQg==",
       "dependencies": [
         "hono"
@@ -988,15 +1032,15 @@
     "@isaacs/ttlcache@2.1.5": {
       "integrity": "sha512-VwGZqqjAWPICTmxUZnbpEfO60LhPWzquik+bmyXGY7pYRn6diEvCI5i6Ca+J6o2y4vS73HrpuMTo2dOvUevH8w=="
     },
-    "@jerome-benoit/sap-ai-provider@4.8.0_ai@7.0.93": {
+    "@jerome-benoit/sap-ai-provider@4.8.0_ai@7.0.107": {
       "integrity": "sha512-rJvAW9eDFj+IFTJQ+UK0CrPyq78BG+PF6AgmHE5C0bHAalJewT119rryHqttITVpCNuX49k2ajBSax8r0+SXcg==",
       "dependencies": [
         "@ai-sdk/provider@3.0.14",
-        "@ai-sdk/provider-utils@4.0.40_zod@4.5.4",
+        "@ai-sdk/provider-utils@4.0.40_zod@4.6.5",
         "@sap-ai-sdk/foundation-models",
         "@sap-ai-sdk/orchestration",
-        "ai",
-        "zod@4.5.4"
+        "ai@7.0.107_zod@4.6.5",
+        "zod@4.6.5"
       ]
     },
     "@jridgewell/gen-mapping@0.3.13": {
@@ -1128,20 +1172,36 @@
     "@kwsites/promise-deferred@1.1.1": {
       "integrity": "sha512-GaHYm+c0O9MjZRu0ongGBRbinu8gVAMd2UZjji6jVmqKtZluZnptXGWhz1E8j8D2HJ3f/yMxKAUC0b+57wncIw=="
     },
-    "@langfuse/core@4.6.1_@opentelemetry+api@1.9.1": {
-      "integrity": "sha512-DtQoKWHQh0I0MsJxcKrBQVKAJ3fea6+raXlISVY3NDMFG/zSKkdkNouQvUXQtSCHBbOFupHMBw8imM30lbhq3g==",
+    "@langfuse/core@5.11.1_@opentelemetry+api@1.9.1": {
+      "integrity": "sha512-Oor1z4BlgI5RaUrRYYKf3ijyCAx0tiGCWsABzfm6ZDAgbaaFuiwvJVtXGohiq5evcnjGGE5h4Mf4ZjH1yd5vjw==",
       "dependencies": [
         "@opentelemetry/api"
       ]
     },
-    "@langfuse/otel@4.6.1_@opentelemetry+api@1.9.1_@opentelemetry+core@2.11.0_@opentelemetry+exporter-trace-otlp-http@0.214.0_@opentelemetry+sdk-trace-base@2.11.0": {
-      "integrity": "sha512-ZUa+nV5und6IYK2b5w1vXoNzU/Hfpl1MJ2uu9Woyb74ZBQi36nBwo7SeX+NLvy+n/UzKcJMetOYrA5ywlXvnuA==",
+    "@langfuse/otel@5.10.1_@opentelemetry+api@1.9.1_@opentelemetry+core@2.11.0_@opentelemetry+exporter-trace-otlp-http@0.214.0_@opentelemetry+sdk-trace-base@2.11.0": {
+      "integrity": "sha512-F2153e4PoJ1cN+5tM/xnsS44aQCQwK3p0nPk4NEpITV5pMTqiQVyvpkAvly8GKQ5Qjjr7heJ1dFtghW43ysyPQ==",
       "dependencies": [
         "@langfuse/core",
         "@opentelemetry/api",
         "@opentelemetry/core@2.11.0_@opentelemetry+api@1.9.1",
         "@opentelemetry/exporter-trace-otlp-http@0.214.0_@opentelemetry+api@1.9.1",
         "@opentelemetry/sdk-trace-base@2.11.0_@opentelemetry+api@1.9.1"
+      ]
+    },
+    "@langfuse/tracing@5.10.1_@opentelemetry+api@1.9.1": {
+      "integrity": "sha512-m2kK4D0MsH8g4Og6KpnlYk8NLdQTYe0JR5M4KKpfNj99XXLlbdpXE/g3uJSqkcrWFhpiIb+3cyS9+uV6wQ6WtA==",
+      "dependencies": [
+        "@langfuse/core",
+        "@opentelemetry/api"
+      ]
+    },
+    "@langfuse/vercel-ai-sdk@5.9.1_@opentelemetry+api@1.9.1_ai@7.0.107_zod@4.6.5": {
+      "integrity": "sha512-gZPZJ3JXYTkT7W61VhbNHXgn/88+laoAQGMc082ESeXBwfuMVVPKDueZzM0xy6s0BTtPLW5WmbJ5NkLNCtR3Nw==",
+      "dependencies": [
+        "@ai-sdk/otel@1.0.2_zod@4.6.5",
+        "@langfuse/core",
+        "@opentelemetry/api",
+        "ai@7.0.107_zod@4.6.5"
       ]
     },
     "@lukeed/csprng@1.1.0": {
@@ -1217,7 +1277,7 @@
         "@mariozechner/clipboard-win32-x64-msvc"
       ]
     },
-    "@mariozechner/pi-agent-core@0.73.1_@modelcontextprotocol+sdk@1.30.0_@opentelemetry+api@1.9.1_@opentelemetry+exporter-trace-otlp-http@0.222.0_@opentelemetry+sdk-trace-base@2.11.0_zod@4.5.4": {
+    "@mariozechner/pi-agent-core@0.73.1_zod@4.6.5": {
       "integrity": "sha512-Y/KVOhuKSgRQgYBlwmRtO2gPkUcoavOSqGF9bpQIINvNZvc19k6Z1H3bFDTce3Vp5ApMmTsfLH3+tNvOg75fAQ==",
       "dependencies": [
         "@mariozechner/pi-ai",
@@ -1225,10 +1285,10 @@
       ],
       "deprecated": true
     },
-    "@mariozechner/pi-ai@0.73.1_@modelcontextprotocol+sdk@1.30.0_@opentelemetry+api@1.9.1_@opentelemetry+exporter-trace-otlp-http@0.222.0_@opentelemetry+sdk-trace-base@2.11.0_zod@4.5.4": {
+    "@mariozechner/pi-ai@0.73.1_zod@4.6.5": {
       "integrity": "sha512-Jh4lXawZYuC83HzSIYuVum9NBqJD49i4JOt3H96cGW/924cwJMOyUs1Mv/e4QPzTXnzrqMoGviNQnvGgSu1LSg==",
       "dependencies": [
-        "@anthropic-ai/sdk@0.91.1_zod@4.5.4",
+        "@anthropic-ai/sdk@0.91.1_zod@4.6.5",
         "@aws-sdk/client-bedrock-runtime",
         "@google/genai",
         "@mistralai/mistralai",
@@ -1238,12 +1298,12 @@
         "proxy-agent",
         "typebox",
         "undici@7.29.1",
-        "zod-to-json-schema"
+        "zod-to-json-schema@3.25.2_zod@4.6.5"
       ],
       "deprecated": true,
       "bin": true
     },
-    "@mariozechner/pi-coding-agent@0.73.1_@modelcontextprotocol+sdk@1.30.0_@opentelemetry+api@1.9.1_@opentelemetry+exporter-trace-otlp-http@0.222.0_@opentelemetry+sdk-trace-base@2.11.0_zod@4.5.4": {
+    "@mariozechner/pi-coding-agent@0.73.1_zod@4.6.5": {
       "integrity": "sha512-gXQh3SaZmWTfVMc4Ao5+LGbVeKvzyO7tolok0nLsZgq9nGjZx/EEU3NM8C+qUnB4Nvs2rswG5qOVgLzQkq0fHQ==",
       "dependencies": [
         "@mariozechner/pi-agent-core",
@@ -1288,13 +1348,13 @@
       ],
       "deprecated": true
     },
-    "@mastra/core@1.64.0_zod@4.5.4_@bufbuild+protobuf@1.10.1_ai@7.0.93_express@5.2.1": {
+    "@mastra/core@1.64.0_zod@4.6.5_ai@7.0.107": {
       "integrity": "sha512-+fuvDeORYWIb+SJrGQlXQi6r1JCxd05g3SNCDepnO910j4uqxMWf5s22Ta0sRSR5zbKRx2NUZoWPAfQt2xF4hQ==",
       "dependencies": [
         "@a2a-js/sdk-v0_3@npm:@a2a-js/sdk@0.3.14_@bufbuild+protobuf@1.10.1_express@5.2.1",
         "@a2a-js/sdk-v1@npm:@a2a-js/sdk@1.0.1_@bufbuild+protobuf@1.10.1_express@5.2.1",
-        "@ai-sdk/provider-utils-v6@npm:@ai-sdk/provider-utils@4.0.40_zod@4.5.4",
-        "@ai-sdk/provider-utils-v7@npm:@ai-sdk/provider-utils@5.0.13_zod@4.5.4",
+        "@ai-sdk/provider-utils-v6@npm:@ai-sdk/provider-utils@4.0.40_zod@4.6.5",
+        "@ai-sdk/provider-utils-v7@npm:@ai-sdk/provider-utils@5.0.13_zod@4.6.5",
         "@ai-sdk/provider-v5@npm:@ai-sdk/provider@2.0.3",
         "@ai-sdk/provider-v6@npm:@ai-sdk/provider@3.0.14",
         "@ai-sdk/provider-v7@npm:@ai-sdk/provider@4.0.4",
@@ -1322,14 +1382,14 @@
         "tokenx",
         "ws",
         "xxhash-wasm",
-        "zod@4.5.4"
+        "zod@4.6.5"
       ]
     },
-    "@mastra/schema-compat@1.3.8_zod@4.5.4": {
+    "@mastra/schema-compat@1.3.8_zod@4.6.5": {
       "integrity": "sha512-uGGQlb/QAIgghHf/FQLfnpHbUMXWWJDFlv0FQ/p0K6TjT8OVdWC9uNPdwQmFYu8Fzut4Z+LmzNkJ5S378/41Ew==",
       "dependencies": [
         "json-schema-to-zod",
-        "zod@4.5.4",
+        "zod@4.6.5",
         "zod-from-json-schema"
       ]
     },
@@ -1341,8 +1401,8 @@
         "@opentelemetry/sdk-trace-base@2.11.0_@opentelemetry+api@1.9.1",
         "@opentelemetry/semantic-conventions",
         "ws",
-        "zod@4.5.4",
-        "zod-to-json-schema"
+        "zod@4.6.5",
+        "zod-to-json-schema@3.25.2_zod@4.5.4"
       ],
       "optionalPeers": [
         "@opentelemetry/api",
@@ -1353,10 +1413,10 @@
     "@modelcontextprotocol/core@2.0.0": {
       "integrity": "sha512-pJCEwGG7Lfr/+PQp9ZTwKXNeO5wzbfKL7H3MYpCorM4oFBoQrdjnBgEoqG+RjhsvS1FKrDbKux+M1HhlnGWqcA==",
       "dependencies": [
-        "zod@4.5.4"
+        "zod@4.6.5"
       ]
     },
-    "@modelcontextprotocol/sdk@1.30.0_zod@4.5.4": {
+    "@modelcontextprotocol/sdk@1.30.0_zod@4.6.5": {
       "integrity": "sha512-xKd8OIzlqNzcqcNumGAa6g+PW2kjD5vrpcKOnfldAUPP3j7lnqMPwlTXQm8gF+UwH72z0lqaRbjr9hqGz0eITA==",
       "dependencies": [
         "@hono/node-server",
@@ -1374,24 +1434,24 @@
         "json-schema-typed",
         "pkce-challenge",
         "raw-body",
-        "zod@4.5.4",
-        "zod-to-json-schema"
+        "zod@4.6.5",
+        "zod-to-json-schema@3.25.2_zod@4.6.5"
       ]
     },
     "@modelcontextprotocol/server@2.0.0": {
       "integrity": "sha512-YhHWdHfpFMQfd0prsEnxKeS3Qz3ytIGmsS0sth4KDjnacIT7hxk6hXHkJ9KysxlkvTM+WZAtQbbcUhdoP4Hvtw==",
       "dependencies": [
         "@modelcontextprotocol/core",
-        "zod@4.5.4"
+        "zod@4.6.5"
       ]
     },
-    "@moonshot-ai/kimi-agent-sdk@0.1.8_zod@4.5.4": {
+    "@moonshot-ai/kimi-agent-sdk@0.1.8_zod@4.6.5": {
       "integrity": "sha512-MneDv0RRoauvQ5XL5rqDpFTHokiH0WWB/hlHpgz54VL7OWnanCejrPW4cPK4YL7WurTMjt6p2shO9eZMhd++5g==",
       "dependencies": [
         "debug",
         "toml",
-        "zod@4.5.4",
-        "zod-to-json-schema"
+        "zod@4.6.5",
+        "zod-to-json-schema@3.25.2_zod@4.6.5"
       ]
     },
     "@oh-my-pi/omp-stats@18.1.11": {
@@ -1553,10 +1613,17 @@
         "@oh-my-pi/pi-wire"
       ]
     },
-    "@opencode-ai/sdk@1.18.29": {
-      "integrity": "sha512-4CS+FoLPkymTlcga8jxivGDDb2AbWMIIl3b8+myoe2wtv/1ANYCErslgz1xy5hTVHymWE6CtVNKzRuPU0ED57A==",
+    "@opencode-ai/sdk@1.18.31": {
+      "integrity": "sha512-Raouthf8Lhe9edjvYeeSK7SgvdoU6bBjH9qV3f70dHoa6h+z0X2TMz/e22/wKp/StlFUZ4kIRpYYxFnY8/k01w==",
       "dependencies": [
         "cross-spawn"
+      ]
+    },
+    "@openrouter/ai-sdk-provider@3.1.0_ai@7.0.107_zod@4.6.5": {
+      "integrity": "sha512-BQy1TA9fKrh47s9ivsO6FY5QimN7GUF0i8Qon3pkxQclEgShso0dClpcWn8OIyPLEZZPFaFKgI8TW4S/O0p0Dw==",
+      "dependencies": [
+        "ai@7.0.107_zod@4.6.5",
+        "zod@4.6.5"
       ]
     },
     "@opentelemetry/api-logs@0.214.0": {
@@ -1927,16 +1994,16 @@
       ],
       "bin": true
     },
-    "@sap-ai-sdk/ai-api@2.15.0": {
-      "integrity": "sha512-tW2XwemZ5mWuYQW9P2mFxaH7xNBWwr1+AU8jnfleCE7IQ494+OKmjhWOASrfNWRRnRrcepaAbjk2earpjcIcBA==",
+    "@sap-ai-sdk/ai-api@2.16.0": {
+      "integrity": "sha512-L5PfhyTE4NIWxACUmfBf7ULlF4I/YOd73j9LfkNaHO/Bhzo1ED36+pkJqqR18Z1dPm0hJcjrb2PDRWHdjoU2KQ==",
       "dependencies": [
         "@sap-ai-sdk/core",
         "@sap-cloud-sdk/connectivity",
         "@sap-cloud-sdk/util"
       ]
     },
-    "@sap-ai-sdk/core@2.15.0": {
-      "integrity": "sha512-GbPq4GC6LNVoGDMDnNsAdK0PDQSl3QsJQ5Dy7Zx+1f14i6DDcHpoJWBeyDzlfEBtQ0CUgF7sRKRUt2ufnzCpdg==",
+    "@sap-ai-sdk/core@2.16.0": {
+      "integrity": "sha512-njvfKccou923tIHDOFLgqR1bv+3OMB056Cc9LlJ7vY0XjkZsL5aS3XgTG/HvD9b7hASx5NZen0tu6UYX9cvWnw==",
       "dependencies": [
         "@sap-cloud-sdk/connectivity",
         "@sap-cloud-sdk/http-client",
@@ -1944,8 +2011,8 @@
         "@sap-cloud-sdk/util"
       ]
     },
-    "@sap-ai-sdk/foundation-models@2.15.0": {
-      "integrity": "sha512-UTuFBJUQfaK1xVx041v0iWkCC/LD4DJxlvxTOCNTu1AuC1p+TTLAR2WcvxqW6vIduREMXIxOjbaDJwfr1d+kgg==",
+    "@sap-ai-sdk/foundation-models@2.16.0": {
+      "integrity": "sha512-PdMJlku8UAWjkaYt46jP/XHUe7QPwE7R95OmCCyrdWIAaa2OtGvD6KWH0e5CpMm8V4pHkgv+gS/vCNn/QKn4hw==",
       "dependencies": [
         "@sap-ai-sdk/ai-api",
         "@sap-ai-sdk/core",
@@ -1954,8 +2021,8 @@
         "@sap-cloud-sdk/util"
       ]
     },
-    "@sap-ai-sdk/orchestration@2.15.0": {
-      "integrity": "sha512-wxpzZLzhi47eFMLJbymeO9XmZajpqQVHyk6iZ0Plwa7V/aD2UlEJVDbC9FvzVgdm6z6+jkx8VD1irapW1YtfdA==",
+    "@sap-ai-sdk/orchestration@2.16.0": {
+      "integrity": "sha512-jupRrvqtTKyikfYtJFCXAhIJUqXIt909OHnx4YT1t1kFbcrLIrNO1wsmhBJAKRRLLFYgsnLdXawNiuQ2faH5zA==",
       "dependencies": [
         "@sap-ai-sdk/ai-api",
         "@sap-ai-sdk/core",
@@ -1964,11 +2031,11 @@
         "yaml"
       ]
     },
-    "@sap-ai-sdk/prompt-registry@2.15.0": {
-      "integrity": "sha512-qC3ACUsV+Cw+DfjMj/GSw5DY0XymwCQDzclvr4LArZ2OH0DhMrbzJMPqBSIYCyVF8zq57PNMnJoJrx1vE8CLHQ==",
+    "@sap-ai-sdk/prompt-registry@2.16.0": {
+      "integrity": "sha512-pMKq/GCZ9et9y2Cn32g1nEIOSJgffEVAS6CEfpGVjuptjbENLzoi43VF4Ui71KLsarIjqV1GoC64qL9wbah4kg==",
       "dependencies": [
         "@sap-ai-sdk/core",
-        "zod@4.5.4"
+        "zod@4.6.5"
       ]
     },
     "@sap-cloud-sdk/connectivity@4.9.1": {
@@ -2245,22 +2312,31 @@
     "agent-base@7.1.4": {
       "integrity": "sha512-MnA+YT8fwfJPgBx3m60MNqakm30XOkyIoH1y6huTQvC0PwZG7ki8NacLBcrPbNoo8vEZy7Jpuk7+jMO+CUovTQ=="
     },
-    "ai-sdk-provider-opencode-sdk@3.0.6_zod@4.5.4": {
+    "ai-sdk-provider-opencode-sdk@3.0.6_zod@4.6.5": {
       "integrity": "sha512-CZ2I5z96HUdEKAT1ExhdxLE1bjD8efzT7I5GjBevWgwNGgYZjMPE7ZfQCJFVAzWqODwdTdxp7KSZjnmcd4h1Bw==",
       "dependencies": [
         "@ai-sdk/provider@3.0.14",
-        "@ai-sdk/provider-utils@4.0.40_zod@4.5.4",
+        "@ai-sdk/provider-utils@4.0.40_zod@4.6.5",
         "@opencode-ai/sdk",
-        "zod@4.5.4"
+        "zod@4.6.5"
       ]
     },
-    "ai@7.0.93_zod@4.5.4": {
-      "integrity": "sha512-CJss6zb9mlltk/mCr8qom20NBnqEQxVawkqwtT62tCwsxilZpXfHNRMRwcS3XRpzdP1kEluVuDBUayYWEEd95g==",
+    "ai@7.0.107_zod@4.6.5": {
+      "integrity": "sha512-PVYQ3W9kR8oYiGQxbg4aFIlhQzKskZm8UV+4E0zB2uKOzFr8ju3bXQncOOZtLsOgJY8vdpgyu3cXtomsfcdQYg==",
       "dependencies": [
-        "@ai-sdk/gateway",
-        "@ai-sdk/provider@4.0.10",
-        "@ai-sdk/provider-utils@5.0.36_zod@4.5.4",
-        "zod@4.5.4"
+        "@ai-sdk/gateway@4.0.87_zod@4.6.5",
+        "@ai-sdk/provider@4.0.17",
+        "@ai-sdk/provider-utils@5.0.45_zod@4.6.5",
+        "zod@4.6.5"
+      ]
+    },
+    "ai@7.0.2_zod@4.6.5": {
+      "integrity": "sha512-VMU08jHIDJnnKDrbC9AFa5ZsPpOTfAPRLvTRHtJk4FGAoeldmJROMxvZ2ak5lCjEJ2GP2OLPQbMRyEK8w0+S4A==",
+      "dependencies": [
+        "@ai-sdk/gateway@4.0.2_zod@4.6.5",
+        "@ai-sdk/provider@4.0.0",
+        "@ai-sdk/provider-utils@5.0.0_zod@4.6.5",
+        "zod@4.6.5"
       ]
     },
     "ajv-formats@3.0.1_ajv@8.20.0": {
@@ -2431,22 +2507,22 @@
         "@kurkle/color"
       ]
     },
-    "chat@4.40.0_ai@7.0.93_zod@4.5.4": {
+    "chat@4.40.0_ai@7.0.107_zod@4.6.5": {
       "integrity": "sha512-slu3VDxItlelEZ8A5vqzlmtT2WErqj2YCGuhhcNx+Ev0+wHeBUqUDUA7hXkca+BfFtW1ZX7ECcySCTG2q2gefg==",
       "dependencies": [
         "@workflow/serde@4.1.0-beta.2",
-        "ai",
+        "ai@7.0.107_zod@4.6.5",
         "mdast-util-to-string",
         "remark-gfm",
         "remark-parse",
         "remark-stringify",
         "remend",
         "unified",
-        "zod@4.5.4"
+        "zod@4.6.5"
       ],
       "optionalPeers": [
-        "ai",
-        "zod@4.5.4"
+        "ai@7.0.107_zod@4.6.5",
+        "zod@4.6.5"
       ]
     },
     "chromium-bidi@16.0.1_devtools-protocol@0.0.1638949": {
@@ -2633,8 +2709,8 @@
     "dify-ai-provider@1.1.1": {
       "integrity": "sha512-a32UiyP6AjElbic6Aao7opBCCM+5RwD34TP5YczE70UW/UvwucRAK76UMDVMAM6gqhc3FvaBeSu3NcK+NAUg4g==",
       "dependencies": [
-        "@ai-sdk/provider@2.0.3",
-        "@ai-sdk/provider-utils@3.0.36_zod@3.25.76",
+        "@ai-sdk/provider@2.0.4",
+        "@ai-sdk/provider-utils@3.0.37_zod@3.25.76",
         "zod@3.25.76"
       ]
     },
@@ -3076,8 +3152,8 @@
     "highlight.js@10.7.3": {
       "integrity": "sha512-tzcUFauisWKNHaRkN4Wjl/ZA07gENAjFl3J/c480dprkGTg5EQstgaNFqBfUqCq54kZRIEcreTsAgF/m2quD7A=="
     },
-    "hono@4.13.7": {
-      "integrity": "sha512-c8/gF9ac8Y78/agExVocyLevgR+JlpNB444Py0FSX8pJoPdYUfUzRcXtYEYGwt6l19qIlVZPN5Mfsw9jFShmQQ=="
+    "hono@4.13.8": {
+      "integrity": "sha512-/Gng7NfoykZl2pjukW5Z6+8Yxm3BPRf86GTbQnt0SbySkvax4fyL4H3HhY1cCpBGmiW9XDRFzRV+CXK2W8QudQ=="
     },
     "hosted-git-info@9.0.3": {
       "integrity": "sha512-Hc+ghLoSt6QaYZUv0WBiIvmMDZuZZ7oaDvdH8MbfOO4lOsxdXLEvuC6ePoGs9H1X9oCLyq6+NVN0MKqD+ydxyg==",
@@ -3904,13 +3980,13 @@
     "object-keys@1.1.1": {
       "integrity": "sha512-NuAESUOUMrlIXOfHKzD6bpPu3tYt3xvjNdRIQ+FeT0lNb4K8WR70CaDxhuNguS2XG+GjkyMwOzsN5ZktImfhLA=="
     },
-    "ollama-ai-provider-v2@4.0.1_ai@7.0.93_zod@4.5.4": {
+    "ollama-ai-provider-v2@4.0.1_ai@7.0.107_zod@4.6.5": {
       "integrity": "sha512-JHw/Knt4kOTSwQ0oqorbdgzukK6iE73U3MPUyOuCEBpAQGAzm80CQDwyaXMwF80yFjY21RY9qfzkoLyPFFts/w==",
       "dependencies": [
-        "@ai-sdk/provider@4.0.10",
-        "@ai-sdk/provider-utils@5.0.36_zod@4.5.4",
-        "ai",
-        "zod@4.5.4"
+        "@ai-sdk/provider@4.0.17",
+        "@ai-sdk/provider-utils@5.0.45_zod@4.6.5",
+        "ai@7.0.107_zod@4.6.5",
+        "zod@4.6.5"
       ]
     },
     "on-finished@2.4.1": {
@@ -3958,13 +4034,13 @@
         "protobufjs"
       ]
     },
-    "openai@6.26.0_zod@4.5.4": {
+    "openai@6.26.0_zod@4.6.5": {
       "integrity": "sha512-zd23dbWTjiJ6sSAX6s0HrCZi41JwTA1bQVs0wLQPZ2/5o2gxOJA5wh7yOAUgwYybfhDXyhwlpeQf7Mlgx8EOCA==",
       "dependencies": [
-        "zod@4.5.4"
+        "zod@4.6.5"
       ],
       "optionalPeers": [
-        "zod@4.5.4"
+        "zod@4.6.5"
       ],
       "bin": true
     },
@@ -4827,20 +4903,23 @@
     "zod-from-json-schema@0.5.6": {
       "integrity": "sha512-U33AJ7ZWS6y9XNSzMWcdy8hRAvZmWhTtpYJu0SXPT5AArbc9nq2ur7Magzmn5RF9KBV4b3FP0nCpmqqlfXlR9w==",
       "dependencies": [
-        "zod@4.5.4"
+        "zod@4.6.5"
       ]
     },
     "zod-to-json-schema@3.25.2_zod@4.5.4": {
+      "integrity": "sha512-O/PgfnpT1xKSDeQYSCfRI5Gy3hPf91mKVDuYLUHZJMiDFptvP41MSnWofm8dnCm0256ZNfZIM7DSzuSMAFnjHA=="
+    },
+    "zod-to-json-schema@3.25.2_zod@4.6.5": {
       "integrity": "sha512-O/PgfnpT1xKSDeQYSCfRI5Gy3hPf91mKVDuYLUHZJMiDFptvP41MSnWofm8dnCm0256ZNfZIM7DSzuSMAFnjHA==",
       "dependencies": [
-        "zod@4.5.4"
+        "zod@4.6.5"
       ]
     },
     "zod@3.25.76": {
       "integrity": "sha512-gzUt/qt81nXsFGKIFcC3YnfEAx5NkunCfnDlvuBSSFS02bcXu4Lmea0AFIUwbLWxWPx3d9p8S5QoaujKcNQxcQ=="
     },
-    "zod@4.5.4": {
-      "integrity": "sha512-sC95tT5iHHH9gtpj6A81kh+NEaRAUFN+qlUPDUbRfOMvNf5QCBqsb3WgvnpVtK5Y+4UfA6KqufotuTvMGiTlsA=="
+    "zod@4.6.5": {
+      "integrity": "sha512-v5l/aFXZQeai4awLbOpSoHecE9UiMrnfx75tEXLjNonXVARxQ5mOeipTjROUchszUNCqnE+hqAMujRsRHsut2Q=="
     },
     "zwitch@2.0.4": {
       "integrity": "sha512-bXE4cR/kVZhKZX/RjPEflHaKVhUVl85noU3v6b8apfQEc1x4A+zBxjZ4lN8LqGd6WZ3dl98pY4o717VFmoPp+A=="
@@ -4851,7 +4930,7 @@
       "jsr:@std/assert@1",
       "jsr:@std/path@1",
       "npm:@anthropic-ai/claude-agent-sdk@~0.3.233",
-      "npm:@cline/sdk@^0.0.75",
+      "npm:@cline/sdk@^0.0.83",
       "npm:@cursor/sdk@^1.0.28",
       "npm:@github/copilot-sdk@^1.0.11",
       "npm:@mariozechner/pi-coding-agent@~0.73.1",

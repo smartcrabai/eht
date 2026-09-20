@@ -33,7 +33,7 @@
     "@mariozechner/pi-coding-agent": "npm:@mariozechner/pi-coding-agent@^0.73.1",
     "@modelcontextprotocol/sdk": "npm:@modelcontextprotocol/sdk@^1.30.0",
     "@moonshot-ai/kimi-agent-sdk": "npm:@moonshot-ai/kimi-agent-sdk@^0.1.8",
-    "@cline/sdk": "npm:@cline/sdk@^0.0.75",
+    "@cline/sdk": "npm:@cline/sdk@^0.0.83",
     "@oh-my-pi/pi-coding-agent": "npm:@oh-my-pi/pi-coding-agent@^18.0.0"
   },
   "fmt": {

@@ -1,7 +1,8 @@
-#!/bin/bash
+#!/usr/bin/env bash
+# Warms the Cargo dependency cache on remote agent sessions so the first
+# `cargo check` is not a cold download. No-op locally.
+set -euo pipefail
 
-if [ "$CLAUDE_CODE_REMOTE" != "true" ]; then
-  exit 0
-fi
+[ "${CLAUDE_CODE_REMOTE:-}" = "true" ] || exit 0
 
-deno cache main.ts main_test.ts
+cargo fetch --locked || cargo fetch

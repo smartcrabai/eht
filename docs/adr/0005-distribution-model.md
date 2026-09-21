@@ -1,6 +1,3 @@
-# クローズドソースのビルド済みバイナリを一般配布する
+# Distribute closed-source, prebuilt binaries to the general public
 
-EHTはOSSにせず、ソース非公開のままビルド済みアプリケーションを不特定多数へ配布する。対象OSはmacOS(Apple
-Developer
-Programで署名+notarization)とLinux。EHT自体のホスト型サーバは持たず、各Providerの認証情報はユーザー自身のKeychain/環境変数で管理するローカルファースト構成。配布物に組み込む各Provider
-SDK/CLIの利用規約(第三者アプリからのランタイム利用・再配布可否)は配布前にレビューが必要。
+EHT will be distributed to an unspecified audience as a prebuilt application while remaining closed source rather than OSS. Distribution will be standardized on artifacts produced by Tauri's bundler: tagged macOS releases will publish only the signed and notarized `.dmg`; the `.app` is built but not uploaded separately, while Linux will use unsigned AppImage and deb packages. EHT will not operate a hosted server; jcode will manage model credentials under EHT's dedicated `JCODE_HOME` in this local-first architecture (ADR-0013). Because jcode is not bundled and the configured executable is used, bundling a third-party runtime into the distribution does not create a licensing issue.

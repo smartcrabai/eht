@@ -8,3 +8,8 @@ Desktopの`bind()`がpush非対応のため、localhostのWebSocket(エフェメ
 SDKのクラッシュがアプリ全体を巻き込む、(3) Deno
 node-compatで動かないSDKが判明した場合にそのAdapter
 HostだけNode実行へ差し替えられる逃げ道を残せる。
+
+## Superseded
+
+ADR-0011 removes the Adapter and Adapter Host layers, and ADR-0010 replaces
+WebSocket push with Tauri events.

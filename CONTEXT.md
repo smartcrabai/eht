@@ -1,54 +1,70 @@
 # EHT
 
-デスクトップGUIアプリ。複数のコーディングエージェントSDK(Provider)を統一的に操作し、HTML生成・質問・Plan
-Modeなどの独自UXをProviderを問わず提供する。
+A desktop GUI app. It operates the coding agent jcode and provides its own UX,
+including HTML generation, questions, and Plan Mode.
 
 ## Language
 
-**Provider**: EHTが操作対象とする外部のコーディングエージェントSDK/CLI(Claude
-Agent SDK, Pi, OMP, GitHub Copilot, Kimi Code CLI, Mastra Code, Cursor CLI,
-Cline)。 _Avoid_: SDK, エージェント, ツール
-
-**Adapter**:
-1つのProviderをEHTのコアインターフェースに適合させる層。ToolSpecをそのProvider固有のカスタムツール登録形式へ変換し、Capability
-Flagsを宣言する。 _Avoid_: プラグイン, コネクタ
+**Provider**: A concrete provider id reported by `jcode auth status --json`.
+EHT adds synthetic `auto` as the unspecified selection. Concrete provider ids
+are passed to jcode with `-p`; `auto` omits `-p` so jcode selects an
+authenticated provider.
+_Avoid_: SDK, agent, tool, backend
 
 **Session**:
-1つの会話スレッド。生成時に選んだ1つのProviderに生涯固定され、そのProviderネイティブのオンディスク形式で永続化される。EHTとProvider純正CLIの双方から同一のSessionを再開できる。
-_Avoid_: チャット, スレッド, 会話
+A single conversation thread. Only the native format stored by jcode at
+`$JCODE_HOME/sessions/<id>.json` is the conversation's source of truth; EHT keeps
+its id as a reference and resumes with `--resume`. The same Session can be
+resumed from both EHT and the jcode CLI when the CLI uses EHT's dedicated
+`JCODE_HOME`. _Avoid_: chat, thread, conversation
 
 **Workspace**:
-EHTで開くプロジェクトフォルダ。Provider呼び出し時のcwdとして使われ、Sessionの保存先がProvider純正CLIと自然に一致する単位になる。
-_Avoid_: プロジェクト, フォルダ
-
-**Adapter Host**: 1つのProvider
-Adapterを動かす子プロセス。メインプロセスとNDJSON-RPCで接続され、Provider
-SDKの依存・クラッシュ・ランタイム差異を隔離する。 _Avoid_: ワーカー,
-サブプロセス(一般語としてではなく、この概念を指すときは避ける)
+A project directory opened in EHT. It is used as `-C` when launching jcode and
+is also where the Session index (`.eht/sessions.json`) is stored.
+_Avoid_: project, folder
 
 **Session Status**: サイドバーに表示されるSessionの実行状態:
 Running(実行中)/WaitingForInput(質問・承認待ち)/Idle(入力待ち)/Error(異常終了)。
 _Avoid_: セッション状態(表記揺れ)
 
-**ToolSpec**:
-name/description/inputSchema/executeで構成される、EHT内で中立的に表現されたツール定義。Adapterがこれを各Providerのカスタムツール登録形式(ファクトリ関数呼び出し)へ変換する。
-_Avoid_: カスタムツール
+**EhtTool**:
+A definition of an EHT-specific tool consisting of
+name/description/inputSchema/handler (the three tools for HTML generation,
+questions, and Plan presentation). Through the Tool
+Bridge, it appears to the model as the MCP tool `mcp__eht__<name>`. _Avoid_:
+custom tool, ToolSpec (old name)
+
+**Tool Bridge**:
+A Unix domain socket server running inside the app process. It receives
+`tools/call` from the stdio
+MCP server that jcode launches (the app executable relaunched as
+`<exe> mcp-bridge`), runs the EhtTool handler, and reflects the result in the
+UI.
+_Avoid_: RPC server, IPC (avoid the generic terms when referring to this concept)
+
+**jcode Home**: EHT's dedicated `JCODE_HOME` is normally `<data_dir>/eht/jcode-home`,
+or `$EHT_DATA_DIR/jcode-home` when `EHT_DATA_DIR` is set. It
+stores `mcp.json`, credentials, and session files and is not shared with the
+user's `~/.jcode`.
+_Avoid_: config directory, home directory
 
 **Capability Flags**:
-Adapterが宣言する、そのProviderが対応する機能の有無を表すフラグ集合(例:
-supportsNativePlanMode, supportsMidSessionModelSwitch,
-supportsPerToolDisable)。EHTのUI/Plan Modeロジックはこれを見て振る舞いを変える。
+`supportsNativePlanMode` is false, while `supportsMidSessionModelSwitch` and
+`supportsPerToolDisable` are true. These are fixed backend constants, not
+per-Provider declarations, and the UI uses them to determine its behavior.
 _Avoid_: フィーチャーフラグ
 
-**Plan Mode**(EHT独自):
-Providerネイティブの計画提示ツール(ExitPlanMode/submit_plan等)を必ずEHT独自のPlanツールに差し替える、Provider横断の計画UX。計画中は書き込み系ツールをtool
-allowlistから動的に除外して強制する。個別tool除外が不可能なProviderでは、権限コールバック層での機械的denyにフォールバックする。
-_Avoid_:
-プランモード(表記揺れ)。Providerが持つ権限モードとしてのPlan/Actとは別概念なので混同しない。
+**Plan Mode** (EHT-specific): A planning UX that standardizes plan presentation
+through EHT's own Plan tool (HTML output + a five-choice menu). During planning,
+jcode is forced to remove write tools with `--tool-profile
+minimal` and `--disabled-tools`. _Avoid_:
+plan mode (variant). It is distinct from the Plan/Act permission mode provided
+by jcode and must not be confused with it.
 
-**Magic Word**: Provider固有のプロンプト内キーワード(例: "ultracode",
-"ultrathink", "orchestrate",
-"workflowz")。ハードコードされたリストに基づき入力時に視覚的に強調表示される。設定では追加・変更できない。
+**Magic Word**: Keywords in prompts (exactly "ultracode", "ultrathink",
+"orchestrate",
+"workflowz"). They are visually highlighted on input based on a hardcoded list
+and cannot be added or changed through configuration.
 _Avoid_: マジックキーワード, トリガーワード
 
 **Grid Block**: HTML生成ツールに渡す1つのコンテンツ領域。開始座標(0-indexed,

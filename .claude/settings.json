@@ -4,7 +4,7 @@
       {
         "hooks": [
           {
-            "command": "deno fmt && deno lint",
+            "command": "cargo fmt --all && cargo clippy --workspace --all-targets -- -D warnings",
             "type": "command"
           }
         ],

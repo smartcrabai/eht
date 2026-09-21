@@ -1,5 +1,3 @@
-# Plan Mode はネイティブ実装を無効化し、EHT独自ツールに統一する
+# Enforce Plan Mode with jcode's tool restriction flags
 
-各Providerがネイティブに持つ計画提示ツール(Claude CodeのExitPlanMode、Mastra
-Codeのsubmit_plan等)は、対応可能なら常にtool一覧から除外し、代わりにEHT独自のPlanツール(HTML出力+5択メニュー)に差し替える。ネイティブのPlan相当機構(権限モードとしてのPlan/Act等)自体は維持し、切替は妨げない。個別tool除外の公式手段が確認できないProvider(Cline等)は、権限コールバック層での機械的denyにフォールバックし、それも不可能なら「そのProviderではPlan
-Mode強制を提供しない」と明示する。Provider横断で一貫した計画UXを提供するための意図的な上書きであり、Provider側の将来のネイティブUX変更に振り回されないための選択。
+In EHT's Plan Mode, pass `--tool-profile minimal` and `--disabled-tools bash,write,edit,multiedit,apply_patch,patch` to jcode's startup arguments and have jcode itself reject write tools. Standardize plan presentation on EHT's own Plan tool (HTML output + a five-choice menu) and supply it through MCP. We considered mechanically denying tools by matching their names with a regular expression in EHT, but that cannot track additions or renames and is inconsistent because the model still sees the tools as callable while execution merely fails. Closing them declaratively with flags officially provided by jcode is more coherent: it shrinks the tool list delivered to the model itself and lets the UI honestly report that Plan Mode is "enforced" (`PlanModeResult.enforced`).

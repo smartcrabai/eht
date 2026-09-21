@@ -24,40 +24,83 @@ jobs:
           RUNS_ON_S3_FORCE_PATH_STYLE: "true"
         with:
           path: |
-            ~/.cache/deno
-          key: ${{ runner.os }}-deno-${{ github.event.pull_request.number || github.ref_name }}-${{ hashFiles('**/deno.lock') }}
+            ~/.cargo
+            target
+          key: ${{ runner.os }}-cargo-${{ github.event.pull_request.number || github.ref_name }}-${{ hashFiles('**/Cargo.lock') }}
           restore-keys: |
-            ${{ runner.os }}-deno-${{ github.event.pull_request.number || github.ref_name }}-
-            ${{ runner.os }}-deno-main-
+            ${{ runner.os }}-cargo-${{ github.event.pull_request.number || github.ref_name }}-
+            ${{ runner.os }}-cargo-main-
 
-      - name: Setup Deno
-        uses: denoland/setup-deno@v2
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
         with:
-          deno-version: 2.9.6
+          components: clippy,rustfmt
 
-      - name: Check
+      # The src-tauri crate links against webkit2gtk/gtk on Linux.
+      - name: Install Tauri system dependencies
         shell: bash
-        run: deno task check
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libsoup-3.0-dev \
+            pkg-config
 
-  desktop-e2e:
+      - name: Format
+        shell: bash
+        run: cargo fmt --all --check
+
+      - name: Clippy
+        shell: bash
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Test
+        shell: bash
+        run: cargo test --workspace
+
+  smoke:
     runs-on: [self-hosted, macOS, ARM64, smartcrabai]
-    timeout-minutes: 10
+    timeout-minutes: 30
     steps:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - name: Setup Deno
-        uses: denoland/setup-deno@v2
-        with:
-          deno-version: 2.9.6
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: Run Desktop E2E
+      - name: Build application
         shell: bash
-        run: deno task test:e2e
+        run: cargo build -p eht-gui --release
+
+      # The hidden mcp-bridge subcommand is the app's only non-GUI entry point
+      # (ADR-0012): jcode spawns `<current_exe> mcp-bridge`, so it must serve
+      # MCP over stdio and never open a window. Both directions are pinned:
+      # no socket must fail loudly, and an unreachable parent must answer
+      # -32603 rather than complete a handshake that silently loses the tools.
+      - name: Smoke the non-GUI entry point
+        shell: bash
+        timeout-minutes: 2
+        run: |
+          set -euo pipefail
+          bridge=./target/release/eht-gui
+          if "$bridge" mcp-bridge </dev/null >/dev/null 2>/tmp/eht-bridge.err; then
+            echo "mcp-bridge must fail without EHT_TOOL_SOCKET" >&2
+            exit 1
+          fi
+          grep -q EHT_TOOL_SOCKET /tmp/eht-bridge.err
+          out=$(printf '%s\n' \
+            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci","version":"0"}}}' \
+            | EHT_TOOL_SOCKET=/tmp/eht-absent.sock "$bridge" mcp-bridge)
+          echo "$out"
+          grep -q -- '-32603' <<<"$out"
 
   automerge:
     runs-on: arc-runner-smartcrabai
-    needs: [test, desktop-e2e]
+    needs: [test, smoke]
     if: github.event.pull_request.user.login == 'renovate[bot]'
     permissions:
       contents: write

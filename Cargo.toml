@@ -1,0 +1,52 @@
+[package]
+description = "EHT — desktop GUI for the jcode coding agent"
+edition = "2024"
+name = "eht"
+publish = false
+rust-version = "1.95"
+version.workspace = true
+
+[workspace]
+default-members = ["."]
+members = [".", "src-tauri"]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+
+[dependencies]
+anyhow = "1.0.102"
+chrono = { version = "0.4", default-features = false, features = [
+  "clock",
+  "serde",
+  "std",
+] }
+home = "0.5"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0"
+tokio = { version = "1.49.0", features = [
+  "io-util",
+  "macros",
+  "process",
+  "rt",
+  "sync",
+  "time",
+] }
+uuid = { version = "1.23.3", features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+codegen-units = 1
+lto = true
+strip = true
+
+[lints.clippy]
+dbg_macro = "deny"
+expect_used = "deny"
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"

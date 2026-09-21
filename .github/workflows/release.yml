@@ -1,5 +1,7 @@
-# ADR-0005: closed-source Deno Desktop distribution for macOS and Linux.
-# ADR-0008: Provider SDKs and their required license notices ship with EHT.
+# ADR-0005: closed-source distribution for macOS and Linux, built with Tauri's
+# bundler (tagged macOS releases publish signed + notarized .dmg only; Linux
+# AppImage/deb unsigned).
+# ADR-0011: jcode is a prerequisite on PATH or via EHT_JCODE_BINARY; nothing third-party ships inside EHT.
 name: Release
 
 on:
@@ -20,7 +22,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  DENO_VERSION: v2.9.5
+  TAURI_CLI_VERSION: ^2
 
 jobs:
   validate:
@@ -28,50 +30,69 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - name: Setup Deno
-        uses: denoland/setup-deno@v2
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
         with:
-          deno-version: ${{ env.DENO_VERSION }}
+          components: clippy,rustfmt
 
-      - name: Check tag matches application version
+      - name: Install Tauri system dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libsoup-3.0-dev \
+            pkg-config
+
+      - name: Check tag matches workspace version
         if: github.event_name == 'push'
         shell: bash
         env:
           TAG: ${{ github.ref_name }}
         run: |
-          VERSION="$(deno eval 'const config = JSON.parse(await Deno.readTextFile("deno.json")); console.log(config.version)')"
+          set -euo pipefail
+          VERSION="$(awk '
+            /^\[workspace\.package\]/ { in_section = 1; next }
+            /^\[/ { in_section = 0 }
+            in_section && /^version[[:space:]]*=/ {
+              gsub(/[",[:space:]]/, "")
+              sub(/^version=/, "")
+              print
+              exit
+            }
+          ' Cargo.toml)"
           if [ "$TAG" != "v$VERSION" ]; then
-            echo "tag $TAG does not match deno.json version $VERSION" >&2
+            echo "tag $TAG does not match Cargo.toml workspace version $VERSION" >&2
             exit 1
           fi
 
-      - name: Check
-        run: deno task check
-  audit-sdks:
-    needs: validate
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - name: Format
+        run: cargo fmt --all --check
 
-      - name: Setup Deno
-        uses: denoland/setup-deno@v2
-        with:
-          deno-version: ${{ env.DENO_VERSION }}
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Bundle and audit Provider SDKs
-        run: deno task bundle:sdks
+      - name: Test
+        run: cargo test --workspace
 
   build-macos:
-    needs: audit-sdks
+    needs: validate
     runs-on: [self-hosted, macOS, ARM64, smartcrabai]
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - name: Setup Deno
-        uses: denoland/setup-deno@v2
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
         with:
-          deno-version: ${{ env.DENO_VERSION }}
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Install Tauri CLI
+        run: cargo install tauri-cli --version "${{ env.TAURI_CLI_VERSION }}" --locked
 
       - name: Import signing and notarization credentials
         if: github.event_name == 'push' || inputs.sign_macos
@@ -122,46 +143,88 @@ jobs:
             echo "EHT_NOTARY_KEYCHAIN=$KEYCHAIN_PATH"
           } >> "$GITHUB_ENV"
 
-      - name: Build macOS applications
-        run: deno task build:mac
-
-      - name: Smoke packaged macOS application
+      - name: Build macOS bundles
+        shell: bash
         env:
-          EHT_E2E_WORKSPACE: ${{ runner.temp }}
-        run: dist/EHT.app/Contents/MacOS/laufey_webview --e2e
+          # `tauri build` signs and notarizes itself from this environment.
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE_P12 }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_APP_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          for TARGET in aarch64-apple-darwin x86_64-apple-darwin; do
+            cargo tauri build --target "$TARGET" --bundles app,dmg
+          done
+
+      - name: Stage macOS artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          for TARGET in aarch64-apple-darwin x86_64-apple-darwin; do
+            for DMG in "target/$TARGET/release/bundle/dmg"/*.dmg; do
+              cp "$DMG" "dist/eht-macos-${TARGET%%-*}-$(basename "$DMG")"
+            done
+          done
 
       - name: Upload macOS artifacts
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: eht-macos
-          path: dist/eht-macos-*.zip
+          path: dist/*.dmg
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
 
   build-linux:
-    needs: audit-sdks
-    # Cross-compiled from macOS: the standard Ubuntu runner was killed while
-    # compressing the 2.46 GB embedded module graph. Deno Desktop supports
-    # cross-compilation, and the self-hosted VM has 12 GB RAM.
-    runs-on: [self-hosted, macOS, ARM64, smartcrabai]
+    needs: validate
+    # x86_64 only: GitHub has no hosted ARM64 Linux runner for this repository,
+    # and maintaining a webkit2gtk cross sysroot is not worth one extra target.
+    runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - name: Setup Deno
-        uses: denoland/setup-deno@v2
-        with:
-          deno-version: ${{ env.DENO_VERSION }}
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
 
-      - name: Build Linux applications
-        run: deno task build:linux
+      - name: Install Tauri system dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libsoup-3.0-dev \
+            pkg-config
+
+      - name: Install Tauri CLI
+        run: cargo install tauri-cli --version "${{ env.TAURI_CLI_VERSION }}" --locked
+
+      - name: Build Linux bundles
+        run: cargo tauri build --bundles appimage,deb
+
+      - name: Stage Linux artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp target/release/bundle/appimage/*.AppImage dist/
+          cp target/release/bundle/deb/*.deb dist/
 
       - name: Upload Linux artifacts
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: eht-linux
-          path: dist/eht-linux-*.AppImage
+          path: |
+            dist/*.AppImage
+            dist/*.deb
           if-no-files-found: error
           compression-level: 0
           retention-days: 7
@@ -183,7 +246,7 @@ jobs:
           merge-multiple: true
 
       - name: Generate checksums
-        run: sha256sum dist/eht-* > dist/SHA256SUMS
+        run: sha256sum dist/*.dmg dist/*.AppImage dist/*.deb > dist/SHA256SUMS
 
       - name: Create GitHub Release
         env:

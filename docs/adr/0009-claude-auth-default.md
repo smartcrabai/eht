@@ -6,5 +6,5 @@ credits課金分離は延期中だが方針文言は有効)。EHTはユーザー
 
 ## Superseded
 
-ADR-0011 and ADR-0013 make authentication a concern managed by jcode itself
-under a dedicated JCODE_HOME.
+ADR-0011 and ADR-0014 make authentication a concern managed by jcode itself
+under the user's own jcode login.

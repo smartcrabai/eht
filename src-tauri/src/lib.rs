@@ -40,8 +40,6 @@ macro_rules! eht_commands {
             magic_words,
             get_visibility,
             set_visibility,
-            login_command,
-            jcode_home,
         ]
     };
 }
@@ -56,7 +54,7 @@ macro_rules! command_handler {
 
 /// Names of the commands registered with Tauri, exactly as the webview invokes
 /// them.
-pub const COMMAND_NAMES: [&str; 19] = eht_commands!(command_names);
+pub const COMMAND_NAMES: [&str; 17] = eht_commands!(command_names);
 
 /// Bridges `EhtApp`'s push events onto the webview.
 struct TauriEventSink {

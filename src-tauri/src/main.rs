@@ -1,7 +1,7 @@
 // EHT desktop entry point.
 fn main() {
     // ADR-0012: jcode has no custom-tool API, so EHT's tools reach the model
-    // only as a stdio MCP server, registered in `$JCODE_HOME/mcp.json` as
+    // only as a stdio MCP server, registered in jcode's `mcp.json` as
     // `<current_exe> mcp-bridge`. `current_exe` is *this* GUI binary, so the
     // subcommand has to be served before anything Tauri-related: without this
     // branch jcode would open a window instead of a tool bridge and the model

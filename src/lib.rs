@@ -10,7 +10,6 @@ pub mod domain;
 pub mod event;
 pub mod jcode;
 pub mod mcp_bridge;
-pub mod paths;
 pub mod plan_mode;
 pub mod session;
 pub mod tool_bridge;

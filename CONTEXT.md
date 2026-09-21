@@ -14,9 +14,9 @@ _Avoid_: SDK, agent, tool, backend
 **Session**:
 A single conversation thread. Only the native format stored by jcode at
 `$JCODE_HOME/sessions/<id>.json` is the conversation's source of truth; EHT keeps
-its id as a reference and resumes with `--resume`. The same Session can be
-resumed from both EHT and the jcode CLI when the CLI uses EHT's dedicated
-`JCODE_HOME`. _Avoid_: chat, thread, conversation
+its id as a reference and resumes with `--resume`. Because EHT uses jcode's own
+home, the same Session can be resumed from both EHT and a plain `jcode --resume`
+on the CLI. _Avoid_: chat, thread, conversation
 
 **Workspace**:
 A project directory opened in EHT. It is used as `-C` when launching jcode and
@@ -42,10 +42,10 @@ MCP server that jcode launches (the app executable relaunched as
 UI.
 _Avoid_: RPC server, IPC (avoid the generic terms when referring to this concept)
 
-**jcode Home**: EHT's dedicated `JCODE_HOME` is normally `<data_dir>/eht/jcode-home`,
-or `$EHT_DATA_DIR/jcode-home` when `EHT_DATA_DIR` is set. It
-stores `mcp.json`, credentials, and session files and is not shared with the
-user's `~/.jcode`.
+**jcode Home**: The home jcode itself resolves: `$JCODE_HOME` when that variable
+is set and non-empty, otherwise `~/.jcode`. It stores `mcp.json`, credentials,
+and session files. EHT reads and writes this home but never sets `JCODE_HOME`,
+so it is shared with the user's own jcode.
 _Avoid_: config directory, home directory
 
 **Capability Flags**:

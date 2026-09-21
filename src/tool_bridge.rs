@@ -161,10 +161,10 @@ impl ToolBridge {
     /// interleave writes nor expose a partial file, and a `jcode` child reading
     /// across a rewrite sees one whole valid document either way.
     ///
-    /// Any other server in the file is preserved: the home is EHT's, but a user
-    /// may legitimately add an MCP server for EHT's runs to use. A legacy
-    /// `servers`-keyed document is folded into [`SERVERS_KEY`] with its other
-    /// entries intact.
+    /// Any other server in the file is preserved: this is the user's own jcode
+    /// home, so anything already registered there has to keep working (and its
+    /// servers now load in EHT's runs too). A legacy `servers`-keyed document
+    /// is folded into [`SERVERS_KEY`] with its other entries intact.
     ///
     /// # Errors
     ///
@@ -493,7 +493,7 @@ fn with_registration_lock<T>(
     _f: impl FnOnce() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
     Err(anyhow!(
-        "EHT needs advisory file locking to share its jcode home safely between \
+        "EHT needs advisory file locking to share jcode's home safely between \
          concurrent processes, which this platform does not provide"
     ))
 }

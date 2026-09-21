@@ -1,15 +1,16 @@
 //! The jcode subprocess driver — EHT's single Provider (ADR-0011).
 //!
-//! One turn is one `jcode run --ndjson` child. The child is driven on a
-//! dedicated thread with its own current-thread tokio runtime and reports
+//! One turn is one `jcode run --ndjson` child. The child is driven on its own
+//! thread with its own current-thread tokio runtime and reports
 //! progress through a plain [`std::sync::mpsc`] channel, so `EhtApp` can
 //! consume a turn without being async itself.
 //!
-//! ADR-0013: every invocation (turn and probe alike) runs against EHT's own
-//! `JCODE_HOME`, never the user's `~/.jcode`.
+//! Every invocation (turn and probe alike) inherits the ambient environment,
+//! so jcode resolves its own home exactly as it would for an interactive
+//! session and the user's normal `jcode login` credentials apply.
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Stdio;
 #[cfg(test)]
 use std::sync::OnceLock;
@@ -70,8 +71,6 @@ pub struct JcodeRun {
     pub fast_mode: bool,
     /// Optional explicit provider reasoning effort for this child only.
     pub reasoning_effort: Option<ReasoningEffort>,
-    /// EHT's dedicated `JCODE_HOME` (ADR-0013).
-    pub home: PathBuf,
     /// Unix socket the MCP bridge child dials back on (ADR-0012).
     pub tool_socket: PathBuf,
 }
@@ -159,7 +158,6 @@ fn build_command(run: &JcodeRun) -> Command {
     command.process_group(0);
     command
         .args(build_args(run))
-        .env("JCODE_HOME", &run.home)
         .env("JCODE_NO_TELEMETRY", "1")
         .env("EHT_TOOL_SOCKET", &run.tool_socket)
         .stdin(Stdio::null())
@@ -362,16 +360,6 @@ impl TestEnvGuard {
         }
         Self { previous_binary }
     }
-
-    pub(crate) fn unset_binary() -> Self {
-        let previous_binary = std::env::var_os(BINARY_ENV);
-        // SAFETY: callers hold `test_process_lock`, so no other test observes
-        // the temporary process-global override.
-        unsafe {
-            std::env::remove_var(BINARY_ENV);
-        }
-        Self { previous_binary }
-    }
 }
 
 #[cfg(test)]
@@ -439,7 +427,7 @@ async fn run_child(run: JcodeRun, state: &RunState, tx: &Sender<StreamChunk>) ->
         () = state.cancelled() => { cancelled = true; None }
     };
     // Reaping matters beyond hygiene: jcode flushes
-    // `$JCODE_HOME/sessions/<id>.json` on exit and `--resume` needs that file.
+    // `<jcode home>/sessions/<id>.json` on exit and `--resume` needs that file.
     let status = if cancelled {
         terminate_child(&mut child).await;
         None
@@ -633,12 +621,11 @@ async fn terminate_child(child: &mut tokio::process::Child) {
     let _ = child.wait().await;
 }
 
-/// A short `jcode` probe against EHT's home, with auto-update and telemetry off.
-fn probe(home: &Path, args: &[&str]) -> io::Result<std::process::Output> {
+/// A short `jcode` probe, with auto-update and telemetry off.
+fn probe(args: &[&str]) -> io::Result<std::process::Output> {
     std::process::Command::new(binary())
         .arg("--no-update")
         .args(args)
-        .env("JCODE_HOME", home)
         .env("JCODE_NO_TELEMETRY", "1")
         .stdin(Stdio::null())
         .output()
@@ -669,9 +656,9 @@ fn probe_detail(output: &std::process::Output) -> String {
 ///
 /// Returns an error when `jcode` cannot be run, reports no readable version, or
 /// is older than [`MIN_JCODE_VERSION`].
-pub fn check_version(home: &Path) -> Result<String> {
+pub fn check_version() -> Result<String> {
     let required = format_version(MIN_JCODE_VERSION);
-    let output = probe(home, &["version", "--json"]).with_context(|| {
+    let output = probe(&["version", "--json"]).with_context(|| {
         format!(
             "EHT needs the `{}` CLI; running `{} version --json` failed",
             binary(),
@@ -726,14 +713,14 @@ fn format_version((major, minor, patch): (u64, u64, u64)) -> String {
     format!("{major}.{minor}.{patch}")
 }
 
-/// Providers jcode knows about for EHT's home, with their credential state.
+/// Providers jcode knows about, with their credential state.
 ///
 /// # Errors
 ///
 /// Returns an error when `jcode auth status --json` cannot be run or its output
 /// cannot be read.
-pub fn auth_status(home: &Path) -> Result<Vec<ProviderStatus>> {
-    let output = probe(home, &["auth", "status", "--json"]).with_context(|| {
+pub fn auth_status() -> Result<Vec<ProviderStatus>> {
+    let output = probe(&["auth", "status", "--json"]).with_context(|| {
         format!(
             "EHT needs the `{}` CLI; running `{} auth status --json` failed",
             binary(),
@@ -794,27 +781,21 @@ fn is_available(status: &str) -> bool {
     !matches!(status.trim(), "not_configured" | "expired")
 }
 
-/// The command the user can copy to authenticate a provider for EHT's home.
-#[must_use]
-pub fn login_command(home: &Path, provider: &str) -> String {
-    format!(
-        "JCODE_HOME={} JCODE_NO_TELEMETRY=1 {} --no-update login {}",
-        shell_quote(&home.display().to_string()),
-        shell_quote(&binary()),
-        shell_quote(provider)
-    )
-}
-
-/// Single-quote a word the user's shell would otherwise split or expand.
-fn shell_quote(word: &str) -> String {
-    let safe = !word.is_empty()
-        && word.chars().all(|c| {
-            c.is_ascii_alphanumeric() || matches!(c, '/' | '.' | '_' | '-' | '+' | ':' | '=' | '@')
-        });
-    if safe {
-        return word.to_string();
+/// The jcode home EHT's runs will resolve to: `$JCODE_HOME` when set and
+/// non-empty, else `~/.jcode`.
+///
+/// # Errors
+///
+/// Returns an error when neither `JCODE_HOME` nor a home directory resolves.
+pub(crate) fn home() -> Result<PathBuf> {
+    if let Some(dir) = std::env::var_os("JCODE_HOME")
+        && !dir.is_empty()
+    {
+        return Ok(PathBuf::from(dir));
     }
-    format!("'{}'", word.replace('\'', r"'\''"))
+    Ok(home::home_dir()
+        .context("could not resolve the home directory")?
+        .join(".jcode"))
 }
 
 #[cfg(test)]
@@ -834,7 +815,6 @@ mod tests {
             plan_mode: false,
             fast_mode: false,
             reasoning_effort: None,
-            home: PathBuf::from("/data/jcode-home"),
             tool_socket: PathBuf::from("/tmp/eht.sock"),
         }
     }
@@ -1086,23 +1066,6 @@ mod tests {
         assert_eq!(
             parse_auth_status(r#"{"any_available":false}"#),
             Some(vec![])
-        );
-    }
-
-    #[test]
-    fn the_login_command_quotes_a_home_with_spaces() {
-        let _process_lock = test_process_lock();
-        let _binary = TestEnvGuard::unset_binary();
-        assert_eq!(
-            login_command(Path::new("/data/jcode-home"), "claude"),
-            "JCODE_HOME=/data/jcode-home JCODE_NO_TELEMETRY=1 jcode --no-update login claude"
-        );
-        assert_eq!(
-            login_command(
-                Path::new("/Users/a/Library/Application Support/eht/jcode-home"),
-                "claude"
-            ),
-            "JCODE_HOME='/Users/a/Library/Application Support/eht/jcode-home' JCODE_NO_TELEMETRY=1 jcode --no-update login claude"
         );
     }
 }

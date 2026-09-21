@@ -24,7 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -56,6 +56,9 @@ pub struct ProviderView {
     pub status: String,
     pub available: bool,
     pub capabilities: CapabilityFlags,
+    /// Copyable `jcode login` line for this Provider; empty for `auto`, which
+    /// delegates the choice to jcode and cannot be logged into directly.
+    pub login_command: String,
 }
 
 /// Sidebar shape of one Session.
@@ -114,8 +117,6 @@ struct ActiveRun {
 /// this instead of the [`EhtApp`] that owns the bridge (no reference cycle).
 struct Inner {
     sink: Arc<dyn EventSink>,
-    /// EHT's dedicated `JCODE_HOME` (ADR-0013).
-    home: PathBuf,
     /// Set once the bridge is listening; every turn passes it to the child.
     socket: OnceLock<PathBuf>,
     /// Both stores are internally synchronized (`&self` methods), so they are
@@ -492,23 +493,20 @@ const _: () = {
 };
 
 impl EhtApp {
-    /// Prepares EHT's jcode home, verifies the jcode CLI, registers the MCP
-    /// bridge and starts the tool bridge that serves EHT's three tools.
+    /// Verifies the jcode CLI, registers the MCP bridge in jcode's own home
+    /// and starts the tool bridge that serves EHT's three tools.
     ///
     /// # Errors
     ///
-    /// Returns an error when the jcode home cannot be created, the `jcode`
+    /// Returns an error when the jcode home cannot be resolved, the `jcode`
     /// binary is missing or older than the 0.84.0 floor, the `mcp.json`
     /// registration cannot be written, or the tool-bridge socket cannot be
     /// bound.
     pub fn new(sink: Arc<dyn EventSink>) -> Result<Self> {
-        let home = crate::paths::jcode_home()?;
-        std::fs::create_dir_all(&home)
-            .with_context(|| format!("could not create the jcode home {}", home.display()))?;
-        jcode::check_version(&home)?;
-        ToolBridge::ensure_registration(&home)?;
+        jcode::check_version()?;
+        ToolBridge::ensure_registration(&jcode::home()?)?;
 
-        let inner = Arc::new(Inner::new(sink, home));
+        let inner = Arc::new(Inner::new(sink));
         let cancellation = Arc::clone(&inner);
         let bridge = ToolBridge::start_with_cancel(
             build_tools(&inner),
@@ -529,7 +527,7 @@ impl EhtApp {
     /// (ADR-0011).
     #[must_use]
     pub fn list_providers(&self) -> Vec<ProviderView> {
-        let statuses = match jcode::auth_status(&self.inner.home) {
+        let statuses = match jcode::auth_status() {
             Ok(statuses) => statuses,
             // A jcode that cannot be reached must not render an empty picker:
             // the user needs to see *why* nothing is selectable.
@@ -540,6 +538,7 @@ impl EhtApp {
                     status: err.to_string(),
                     available: false,
                     capabilities: JCODE_CAPABILITIES,
+                    login_command: String::new(),
                 }];
             }
         };
@@ -555,6 +554,7 @@ impl EhtApp {
             },
             available: any_available,
             capabilities: JCODE_CAPABILITIES,
+            login_command: String::new(),
         }];
         for wanted in [true, false] {
             views.extend(
@@ -567,6 +567,7 @@ impl EhtApp {
                         status: p.status.clone(),
                         available: p.available,
                         capabilities: JCODE_CAPABILITIES,
+                        login_command: format!("{} login {}", jcode::binary(), p.id),
                     }),
             );
         }
@@ -618,7 +619,7 @@ impl EhtApp {
     /// # Errors
     ///
     /// Returns an error for blank arguments, an unknown or unauthenticated
-    /// Provider (with the generated EHT-specific login command), project-local
+    /// Provider (with the `jcode login` command that fixes it), project-local
     /// `.jcode/mcp.json`, `.mcp.json`, or `.claude/mcp.json` files that shadow
     /// EHT's `eht` MCP server (ADR-0012), or unwritable Session indexes.
     pub fn create_session(&self, provider: &str, workspace_path: &str) -> Result<SessionView> {
@@ -630,11 +631,15 @@ impl EhtApp {
             bail!("createSession: unknown provider \"{provider}\"");
         };
         if !view.available {
-            let command = self.login_command(provider)?;
+            // `auto` carries no login line: jcode, not the user, picks there.
+            let fix = if view.login_command.is_empty() {
+                String::new()
+            } else {
+                format!(" Run: {}", view.login_command)
+            };
             bail!(
-                "createSession: provider \"{provider}\" is not authenticated ({}). Run: {}",
-                view.status,
-                command
+                "createSession: provider \"{provider}\" is not authenticated ({}).{fix}",
+                view.status
             );
         }
 
@@ -648,7 +653,7 @@ impl EhtApp {
     }
 
     /// ADR-0001 native passthrough: jcode resumes from
-    /// `$JCODE_HOME/sessions/<native_ref>.json`, which the next turn requests
+    /// `<jcode home>/sessions/<native_ref>.json`, which the next turn requests
     /// with `--resume`. Resuming therefore only has to re-surface the Session.
     ///
     /// # Errors
@@ -689,7 +694,6 @@ impl EhtApp {
             plan_mode,
             fast_mode: session.fast_mode,
             reasoning_effort: session.reasoning_effort,
-            home: self.inner.home.clone(),
             tool_socket: self
                 .inner
                 .socket
@@ -891,28 +895,6 @@ impl EhtApp {
         }
     }
 
-    /// Copyable shell line that authenticates a concrete `provider` against
-    /// EHT's jcode home (ADR-0013 — never the user's `~/.jcode`).
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for blank providers or `auto`, which is a Session
-    /// selection that delegates provider choice to jcode and cannot be logged
-    /// into directly.
-    pub fn login_command(&self, provider: &str) -> Result<String> {
-        let provider = require_arg("loginCommand provider", provider)?;
-        if provider == AUTO_PROVIDER {
-            bail!("loginCommand: provider \"auto\" has no login command");
-        }
-        Ok(jcode::login_command(&self.inner.home, provider))
-    }
-
-    /// Effective dedicated jcode home used by this app instance.
-    #[must_use]
-    pub fn jcode_home(&self) -> String {
-        self.inner.home.display().to_string()
-    }
-
     /// Current Visibility Mode per output category (CONTEXT.md).
     #[must_use]
     pub fn visibility(&self) -> VisibilitySettings {
@@ -934,10 +916,9 @@ impl EhtApp {
 }
 
 impl Inner {
-    fn new(sink: Arc<dyn EventSink>, home: PathBuf) -> Self {
+    fn new(sink: Arc<dyn EventSink>) -> Self {
         Self {
             sink,
-            home,
             socket: OnceLock::new(),
             sessions: SessionStore::new(),
             workspaces: WorkspaceStore::new(),
@@ -986,16 +967,16 @@ impl EhtApp {
     /// Test seam: an app whose tool handlers are fully wired but which owns no
     /// [`ToolBridge`], so no jcode child process is ever involved. The
     /// production path in [`EhtApp::new`] is unchanged.
-    fn new_for_tests(sink: Arc<dyn EventSink>, home: &std::path::Path) -> Self {
+    fn new_for_tests(sink: Arc<dyn EventSink>) -> Self {
         Self {
-            inner: Arc::new(Inner::new(sink, home.to_path_buf())),
+            inner: Arc::new(Inner::new(sink)),
             _bridge: None,
         }
     }
 
     #[cfg(unix)]
-    fn new_for_tests_with_bridge(sink: Arc<dyn EventSink>, home: &std::path::Path) -> Self {
-        let inner = Arc::new(Inner::new(sink, home.to_path_buf()));
+    fn new_for_tests_with_bridge(sink: Arc<dyn EventSink>) -> Self {
+        let inner = Arc::new(Inner::new(sink));
         let bridge = ToolBridge::start(build_tools(&inner)).unwrap();
         let _ = inner.socket.set(bridge.socket_path().to_path_buf());
         Self {
@@ -1071,19 +1052,16 @@ mod tests {
         app: Arc<EhtApp>,
         sink: Arc<Recorder>,
         workspace: tempfile::TempDir,
-        _home: tempfile::TempDir,
     }
 
     fn harness() -> Harness {
-        let home = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let sink = Arc::new(Recorder::default());
-        let app = EhtApp::new_for_tests(Arc::clone(&sink) as Arc<dyn EventSink>, home.path());
+        let app = EhtApp::new_for_tests(Arc::clone(&sink) as Arc<dyn EventSink>);
         Harness {
             app: Arc::new(app),
             sink,
             workspace,
-            _home: home,
         }
     }
 
@@ -1153,12 +1131,10 @@ mod tests {
     fn send_prompt_attributes_mcp_tools_before_spawn_returns() {
         let _process_lock = jcode::test_process_lock();
         let _binary = jcode::TestEnvGuard::set_binary("true");
-        let home = tempfile::tempdir().unwrap();
         let workspace = tempfile::tempdir().unwrap();
         let sink = Arc::new(Recorder::default());
         let app = Arc::new(EhtApp::new_for_tests_with_bridge(
-            Arc::clone(&sink) as Arc<dyn EventSink>,
-            home.path(),
+            Arc::clone(&sink) as Arc<dyn EventSink>
         ));
         let session = app.seed_session(workspace.path(), "native-current", SessionStatus::Idle);
         let socket = app.inner.socket.get().cloned().unwrap();

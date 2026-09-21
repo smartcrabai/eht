@@ -230,24 +230,3 @@ pub fn set_visibility(
     state.app.set_visibility(category, mode);
     json!({ "ok": true })
 }
-
-/// Copyable shell line that authenticates `provider` against EHT's `JCODE_HOME`.
-///
-/// # Errors
-///
-/// Returns an error when `provider` is blank or `auto`. Other provider ids are
-/// formatted into the command without an availability check.
-#[tauri::command]
-pub fn login_command(state: State<'_, AppState>, provider: String) -> Result<String, String> {
-    if provider == eht::types::AUTO_PROVIDER {
-        return Err("login_command: provider \"auto\" has no login command".to_string());
-    }
-    state.app.login_command(&provider).map_err(error)
-}
-
-/// Returns EHT's dedicated jcode home used for authentication and runs.
-#[tauri::command]
-#[must_use]
-pub fn jcode_home(state: State<'_, AppState>) -> String {
-    state.app.jcode_home()
-}

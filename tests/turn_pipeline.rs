@@ -113,19 +113,23 @@ fn a_turn_streams_to_the_ui_and_resumes_the_jcode_session() {
     std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
     let argv_log = root.path().join("argv.log");
 
+    // The ambient jcode home every child must inherit: EHT never overrides it.
+    let ambient_home = root.path().join("ambient-home");
+
     // SAFETY: a single #[test] owns this process; nothing else reads the env.
     unsafe {
-        std::env::set_var("EHT_DATA_DIR", root.path().join("data"));
         std::env::set_var("EHT_JCODE_BINARY", &stub);
         std::env::set_var("STUB_ARGV_LOG", &argv_log);
-        std::env::set_var("JCODE_HOME", root.path().join("conflicting-user-home"));
+        std::env::set_var("JCODE_HOME", &ambient_home);
         std::env::set_var("JCODE_OPENAI_SERVICE_TIER", "priority");
     }
 
     let recorder = Arc::new(Recorder::default());
     let app = EhtApp::new(Arc::clone(&recorder) as Arc<dyn EventSink>).unwrap();
-    let private_home = root.path().join("data").join("jcode-home");
-    assert_eq!(app.jcode_home(), private_home.display().to_string());
+    assert!(
+        ambient_home.join("mcp.json").is_file(),
+        "the MCP bridge registration lands in the ambient jcode home"
+    );
 
     app.open_workspace(workspace.to_str().unwrap()).unwrap();
 
@@ -184,10 +188,10 @@ fn a_turn_streams_to_the_ui_and_resumes_the_jcode_session() {
         "the second turn resumes jcode's session: {}",
         runs[1]
     );
-    let expected_home = format!("JCODE_HOME={}", private_home.display());
+    let expected_home = format!("JCODE_HOME={}", ambient_home.display());
     assert!(
         argv.lines().all(|line| line.contains(&expected_home)),
-        "version, auth and run probes must use EHT's private home: {argv}"
+        "version, auth and run probes must inherit the ambient jcode home: {argv}"
     );
     assert!(
         runs[0].contains("SERVICE_TIER=priority")

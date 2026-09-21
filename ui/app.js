@@ -579,27 +579,21 @@ function renderAuthProviders() {
     : concreteProviders[0].id;
 }
 
-async function loadAuthCommand(providerId) {
+/** @param {string} providerId */
+function loadAuthCommand(providerId) {
   if (!providerId) return;
   if (providerId === "auto") {
     byId("auth-command").value = "";
     byId("auth-status").textContent =
-      "Auto selects a provider and has no login command.";
+      "Auto lets jcode pick a signed-in provider and has no login command.";
     return;
   }
-  const command = await attempt(() =>
-    call("login_command", { provider: providerId })
-  );
-  if (typeof command !== "string") return;
-  const select = byId("auth-provider");
-  if (select.value !== providerId) return;
-  byId("auth-command").value = command;
-  byId("auth-status").textContent =
-    state.providers.find((provider) => provider.id === providerId)?.available
-      ? "Authenticated. Refresh after changing credentials."
-      : "Not authenticated. Run the command above, then refresh auth status.";
+  const provider = state.providers.find((entry) => entry.id === providerId);
+  byId("auth-command").value = provider?.loginCommand || "";
+  byId("auth-status").textContent = provider?.available
+    ? "Signed in to jcode. Refresh after changing your jcode login."
+    : "Not signed in. Run the command above, then refresh auth status.";
 }
-
 
 function renderProviderPicker() {
   const host = byId("provider-list");
@@ -645,18 +639,18 @@ function renderProviderPicker() {
 }
 
 /**
- * Displays the exact shell line used to sign into a Provider. The command is
- * kept in the Authentication panel as well as the warning toast.
+ * Displays the `jcode login` line for a Provider in the Authentication panel
+ * and a warning toast.
  * @param {string} providerId
  */
-async function showLoginHint(providerId) {
+function showLoginHint(providerId) {
   const select = byId("auth-provider");
   if ([...select.options].some((option) => option.value === providerId)) {
     select.value = providerId;
   }
-  await loadAuthCommand(providerId);
+  loadAuthCommand(providerId);
   const command = byId("auth-command").value;
-  if (command) toast(`Sign in first: ${command}`, "warn");
+  if (command) toast(`Sign in to jcode first: ${command}`, "warn");
 }
 
 /** @param {string} providerId */
@@ -681,7 +675,7 @@ async function createSession(providerId) {
       state.providers.find((provider) => provider.id === providerId)?.available ===
       false
     ) {
-      await showLoginHint(providerId);
+      showLoginHint(providerId);
     }
     return;
   }
@@ -1069,13 +1063,8 @@ async function loadProviders() {
   renderAuthProviders();
   if (!byId("provider-picker").hidden) renderProviderPicker();
   const selected = byId("auth-provider").value;
-  if (selected) await loadAuthCommand(selected);
+  if (selected) loadAuthCommand(selected);
   return true;
-}
-
-async function loadJcodeHome() {
-  const home = await attempt(() => call("jcode_home"));
-  if (typeof home === "string") byId("auth-home").value = home;
 }
 
 async function loadWorkspaces() {
@@ -1521,7 +1510,6 @@ async function main() {
   lastCallError = null;
   await Promise.all([
     loadProviders(),
-    loadJcodeHome(),
     loadWorkspaces(),
     loadVisibility(),
     loadMagicWords(),

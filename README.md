@@ -18,22 +18,22 @@ decisions.
 
 ## Authentication
 
-EHT does not read or write the user's `~/.jcode`; it has a dedicated
-`JCODE_HOME` (ADR-0013). Therefore, authenticate against EHT's home:
+EHT uses jcode's own credentials, so there is nothing EHT-specific to sign into
+(ADR-0014). The same login the jcode TUI uses is all that is needed:
 
 ```sh
-# macOS
-JCODE_HOME="$HOME/Library/Application Support/eht/jcode-home" JCODE_NO_TELEMETRY=1 jcode --no-update login <provider>
-# Linux
-JCODE_HOME="${XDG_DATA_HOME:-$HOME/.local/share}/eht/jcode-home" JCODE_NO_TELEMETRY=1 jcode --no-update login <provider>
+jcode login <provider>
 ```
 
-The GUI's Authentication section shows the actual storage location and
-provider-specific login commands.
-Copy the command, authenticate in a terminal, then refresh auth status to
-update the list.
-When `EHT_DATA_DIR` is set, the storage location is `$EHT_DATA_DIR/jcode-home`.
-Authentication files are not shared or copied with ordinary jcode or cruise.
+`jcode auth status` lists the providers you are signed in to; the GUI's
+Authentication section shows the same list plus the per-provider login command.
+Copy the command, run it in a terminal, then refresh auth status to update the
+list.
+
+EHT and your own jcode share one jcode home, hence one `mcp.json`: EHT's tools
+appear in your jcode sessions and your configured MCP servers load in EHT turns
+(ADR-0014).
+
 As with cruise, API key environment variables for explicitly selected providers
 are inherited by child processes.
 

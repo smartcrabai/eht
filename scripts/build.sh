@@ -39,7 +39,8 @@ esac
 
 for arch in "${ARCHES[@]}"; do
   if [ "${platform}" = "macos" ]; then
-    app="dist/EHT.app"
+    output="dist/EHT"
+    app="${output}.app"
     artifact="dist/eht-macos-${arch}.zip"
     rm -rf "${app}"
     echo "==> Building ${app}"
@@ -47,7 +48,7 @@ for arch in "${ARCHES[@]}"; do
       --include src/adapters \
       --include src/tools/mcp_stdio.ts \
       --include src/ui \
-      --output "${app}" main.ts
+      --output "${output}" main.ts
     plist="${app}/Contents/Info.plist"
     plutil -replace CFBundleShortVersionString -string "${version}" "${plist}"
     plutil -replace CFBundleVersion -string "${version}" "${plist}"

@@ -120,10 +120,9 @@ async function run(): Promise<void> {
   const selectedWorkspace = await Deno.makeTempDir({
     prefix: "eht-desktop-selected-",
   });
-  const output = join(
-    tempDir,
-    Deno.build.os === "darwin" ? "EHT.app" : "EHT.AppImage",
-  );
+  const output = Deno.build.os === "darwin"
+    ? join(tempDir, "EHT")
+    : join(tempDir, "EHT.AppImage");
   try {
     const build = await new Deno.Command(Deno.execPath(), {
       args: [
@@ -134,7 +133,6 @@ async function run(): Promise<void> {
         "--output",
         output,
         "main.ts",
-        "--e2e",
       ],
       cwd: root,
       stdout: "inherit",
@@ -143,11 +141,11 @@ async function run(): Promise<void> {
     if (!build.success) {
       throw new Error(`deno desktop exited with code ${build.code}`);
     }
-
     const executable = Deno.build.os === "darwin"
-      ? join(output, "Contents", "MacOS", "laufey_webview")
+      ? join(`${output}.app`, "Contents", "MacOS", "laufey_webview")
       : output;
     const result = await new Deno.Command(executable, {
+      args: ["--e2e"],
       cwd: root,
       env: { ...Deno.env.toObject(), EHT_E2E_WORKSPACE: selectedWorkspace },
       stdout: "inherit",

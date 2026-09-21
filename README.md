@@ -55,11 +55,17 @@ are inherited by child processes.
 ## Development
 
 ```sh
-cargo run -p eht-gui                 # start the app
+./scripts/dev.sh                     # start the app (clears DYLD_* first)
+cargo run -p eht-gui                 # start the app directly
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
+
+macOS: a `DYLD_LIBRARY_PATH` that contains Homebrew's `lib` makes ImageIO load
+Homebrew's libpng, and Tauri's dev-only Dock icon decode then crashes with
+`SIGBUS`. `scripts/dev.sh` unsets those variables; bundled builds are
+unaffected.
 
 ## Build
 

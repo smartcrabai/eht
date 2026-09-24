@@ -22,9 +22,11 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
 
 use anyhow::{Result, bail};
+use opentelemetry::KeyValue;
+use opentelemetry::metrics::Counter;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
@@ -38,6 +40,15 @@ use crate::types::{
     AUTO_PROVIDER, CapabilityFlags, GridBlock, JCODE_CAPABILITIES, ProviderId, ReasoningEffort,
     Session, SessionStatus, VisibilityCategory, VisibilityMode, VisibilitySettings, Workspace,
 };
+
+/// `eht.session.created`, created once against the global meter provider.
+static SESSIONS_CREATED: LazyLock<Counter<u64>> = LazyLock::new(|| {
+    opentelemetry::global::meter("eht")
+        .u64_counter("eht.session.created")
+        .with_description("Sessions created")
+        .build()
+});
+
 /// Push channel to the webview. The Tauri layer wraps every call in one
 /// `"eht://event"` emit; unit tests record the pairs.
 pub trait EventSink: Send + Sync {
@@ -325,6 +336,7 @@ impl Inner {
                                 self.emit_sessions();
                             }
                             Err(error) => {
+                                tracing::error!(%error, "could not persist the jcode session reference");
                                 settled = self.fail_turn(
                                     session_id,
                                     turn,
@@ -366,6 +378,7 @@ impl Inner {
                     match self.finish_turn(session_id, turn, SessionStatus::Idle) {
                         Ok(done) => settled = done,
                         Err(error) => {
+                            tracing::error!(%error, "could not persist the terminal Session status");
                             self.emit_stream_error(
                                 &native_ref,
                                 format!("could not persist the terminal Session status: {error}"),
@@ -380,6 +393,7 @@ impl Inner {
                     match self.finish_turn(session_id, turn, SessionStatus::Error) {
                         Ok(done) => settled = done,
                         Err(error) => {
+                            tracing::error!(%error, "could not persist the terminal Session status");
                             self.emit_stream_error(
                                 &native_ref,
                                 format!("could not persist the terminal Session status: {error}"),
@@ -396,6 +410,7 @@ impl Inner {
             // The child exited without a terminal chunk (killed, crashed).
             // `finish_turn` is a no-op when `interrupt` already settled it.
             if let Err(error) = self.finish_turn(session_id, turn, SessionStatus::Idle) {
+                tracing::error!(%error, "could not persist the terminal Session status");
                 self.emit_stream_error(
                     &native_ref,
                     format!("could not persist the terminal Session status: {error}"),
@@ -594,11 +609,16 @@ impl EhtApp {
     ///
     /// Returns an error for a blank or non-absolute path, or an unreadable or
     /// corrupt existing `.eht/sessions.json` index.
+    #[tracing::instrument(level = "info", skip(self), err(Display))]
     pub fn open_workspace(&self, path: &str) -> Result<String> {
         let path = require_arg("openWorkspace", path)?;
         let workspace = self.inner.workspaces.open(path)?;
         self.inner.sessions.load(&workspace)?;
         self.inner.emit_sessions();
+        tracing::info!(
+            sessions = self.inner.sessions.list().len(),
+            "workspace opened"
+        );
         Ok(workspace.path.to_string_lossy().into_owned())
     }
 
@@ -622,6 +642,7 @@ impl EhtApp {
     /// Provider (with the `jcode login` command that fixes it), project-local
     /// `.jcode/mcp.json`, `.mcp.json`, or `.claude/mcp.json` files that shadow
     /// EHT's `eht` MCP server (ADR-0012), or unwritable Session indexes.
+    #[tracing::instrument(level = "info", skip(self), err(Display))]
     pub fn create_session(&self, provider: &str, workspace_path: &str) -> Result<SessionView> {
         let provider = require_arg("createSession provider", provider)?;
         let workspace_path = require_arg("createSession workspacePath", workspace_path)?;
@@ -649,6 +670,8 @@ impl EhtApp {
         tool_bridge::check_project_config(workspace.as_path())?;
         let session = self.inner.sessions.create(provider, &workspace, "")?;
         self.inner.emit_sessions();
+        SESSIONS_CREATED.add(1, &[KeyValue::new("provider", provider.to_string())]);
+        tracing::info!(session_id = %session.id, "session created");
         Ok(SessionView::from(session))
     }
 
@@ -659,6 +682,7 @@ impl EhtApp {
     /// # Errors
     ///
     /// Returns an error for a blank or unknown Session id.
+    #[tracing::instrument(level = "info", skip(self), err(Display))]
     pub fn resume_session(&self, session_id: &str) -> Result<()> {
         let session_id = require_arg("resumeSession", session_id)?;
         self.require_session(session_id)?;
@@ -673,10 +697,24 @@ impl EhtApp {
     ///
     /// Returns an error for blank arguments, an unknown Session, or a jcode
     /// child that cannot be spawned (missing binary, oversized prompt).
+    #[tracing::instrument(
+        name = "turn",
+        level = "info",
+        skip(self, text),
+        fields(
+            provider = tracing::field::Empty,
+            model = tracing::field::Empty,
+            turn = tracing::field::Empty,
+        ),
+        err(level = "warn", Display)
+    )]
     pub fn send_prompt(&self, session_id: &str, text: &str) -> Result<()> {
+        let span = tracing::Span::current();
         let session_id = require_arg("sendPrompt sessionId", session_id)?;
         let text = require_arg("sendPrompt text", text)?;
         let session = self.require_session(session_id)?;
+        span.record("provider", session.provider.as_str());
+        span.record("model", session.model.as_deref().unwrap_or(""));
         // A loaded Session may outlive changes to its Workspace. Recheck the
         // project-local MCP files before every turn so EHT's bridge cannot be
         // shadowed after Session creation.
@@ -711,6 +749,7 @@ impl EhtApp {
             bail!("Session {} already has a running turn", session.id);
         }
         let turn = self.inner.turn_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        span.record("turn", turn);
         self.inner.set_status(&session.id, SessionStatus::Running)?;
         let (handle, chunks) = match jcode::spawn_run(run) {
             Ok(run) => run,
@@ -728,7 +767,9 @@ impl EhtApp {
 
         let inner = Arc::clone(&self.inner);
         let id = session.id.clone();
-        std::thread::spawn(move || inner.pump(&id, turn, &chunks));
+        let pump_span = span.clone();
+        std::thread::spawn(move || pump_span.in_scope(|| inner.pump(&id, turn, &chunks)));
+        tracing::info!("turn started");
         Ok(())
     }
 
@@ -738,6 +779,7 @@ impl EhtApp {
     /// # Errors
     ///
     /// Returns an error for a blank or unknown Session id.
+    #[tracing::instrument(level = "info", skip(self), err(Display))]
     pub fn interrupt(&self, session_id: &str) -> Result<()> {
         let session_id = require_arg("interrupt", session_id)?;
         let session = self.require_session(session_id)?;
@@ -747,6 +789,7 @@ impl EhtApp {
             .inner
             .cancel_questions_for_session(&session.id, SessionStatus::Idle);
         if let Some(run) = run {
+            tracing::info!(cancelled_questions, "interrupting running turn");
             run.handle.cancel();
             if cancelled_questions == 0 {
                 self.inner.set_status(&session.id, SessionStatus::Idle)?;
@@ -763,6 +806,7 @@ impl EhtApp {
     /// # Errors
     ///
     /// Returns an error for a blank or unknown Session id.
+    #[tracing::instrument(level = "debug", skip(self), err(Display))]
     pub fn set_plan_mode(&self, session_id: &str, active: bool) -> Result<PlanModeResult> {
         let session_id = require_arg("setPlanMode sessionId", session_id)?;
         let session = self.require_session(session_id)?;
@@ -786,6 +830,7 @@ impl EhtApp {
     /// # Errors
     ///
     /// Returns an error for blank arguments or an unknown Session id.
+    #[tracing::instrument(level = "debug", skip(self), err(Display))]
     pub fn set_model(&self, session_id: &str, model: &str) -> Result<()> {
         let session_id = require_arg("setModel sessionId", session_id)?;
         let model = require_arg("setModel model", model)?;
@@ -804,6 +849,7 @@ impl EhtApp {
     /// # Errors
     ///
     /// Returns an error for a blank or unknown Session id, or a failed index write.
+    #[tracing::instrument(level = "debug", skip(self), err(Display))]
     pub fn set_run_options(
         &self,
         session_id: &str,

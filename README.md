@@ -52,10 +52,32 @@ are inherited by child processes.
   next turn**. They do not change a running turn or settings for another
   Session.
 
+## Telemetry
+
+EHT exports logs, traces, and metrics over OTLP **only when some `OTEL_*`
+environment variable is set**. Without one, nothing leaves the machine; logs
+still go to stderr (filter with `RUST_LOG`).
+
+```sh
+OTEL_SERVICE_NAME=eht \
+OTEL_EXPORTER_OTLP_ENDPOINT=https://collector.example:4318 \
+OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer $TOKEN" \
+./scripts/dev.sh
+```
+
+- Transport: `http/protobuf` only (gRPC is not compiled in).
+- `OTEL_SDK_DISABLED=true` turns export off; `OTEL_{TRACES,METRICS,LOGS}_EXPORTER=none`
+  turns off one signal. `service.name` defaults to `eht`.
+- The `mcp-bridge` subprocess inherits the variables and exports as well.
+- Metrics: `eht.turn.count`, `eht.turn.duration`, `eht.session.created`,
+  `eht.tool.calls`, `eht.tool.duration`, `eht.mcp.requests`.
+- Prompt text, answers, and tool arguments are never recorded. At `RUST_LOG=debug`,
+  jcode's stderr lines are logged (and exported) verbatim.
+
 ## Development
 
 ```sh
-./scripts/dev.sh                     # start the app (clears DYLD_* first)
+./scripts/dev.sh                     # start the app (clears DYLD_*, loads .env.local)
 cargo run -p eht-gui                 # start the app directly
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
@@ -66,6 +88,15 @@ macOS: a `DYLD_LIBRARY_PATH` that contains Homebrew's `lib` makes ImageIO load
 Homebrew's libpng, and Tauri's dev-only Dock icon decode then crashes with
 `SIGBUS`. `scripts/dev.sh` unsets those variables; bundled builds are
 unaffected.
+
+`scripts/dev.sh` exports every variable in the gitignored `.env.local`, so
+telemetry settings can live there.
+
+```sh
+OTEL_SERVICE_NAME=eht-local
+OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:14318
+OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer <token>"
+```
 
 ## Build
 

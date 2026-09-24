@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use eht::app::{EhtApp, EventSink};
 use serde_json::{Value, json};
-use tauri::{AppHandle, Emitter, Manager, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, WindowEvent};
 
 use crate::state::AppState;
 
@@ -71,9 +71,11 @@ impl EventSink for TauriEventSink {
     }
 }
 
-/// Runs the desktop application. Blocks until the window closes.
-pub fn run() {
-    tauri::Builder::default()
+/// Runs the desktop application. Blocks until the window closes; the event
+/// loop may exit the process without returning, so `telemetry` is flushed on
+/// `RunEvent::Exit`.
+pub fn run(mut telemetry: eht::telemetry::Telemetry) {
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
@@ -85,6 +87,7 @@ pub fn run() {
             // Provider picker instead of preventing startup.
             let eht = EhtApp::new(sink).map_err(|e| format!("EHT could not start: {e:#}"))?;
             app.manage(AppState { app: Arc::new(eht) });
+            tracing::info!(version = env!("CARGO_PKG_VERSION"), "EHT started");
             Ok(())
         })
         .on_window_event(|window, event| {
@@ -97,9 +100,18 @@ pub fn run() {
             }
         })
         .invoke_handler(eht_commands!(command_handler))
-        .run(tauri::generate_context!())
-        .unwrap_or_else(|e| {
-            eprintln!("EHT: {e}");
+        .build(tauri::generate_context!());
+    let app = match app {
+        Ok(app) => app,
+        Err(e) => {
+            tracing::error!("EHT: {e}");
+            telemetry.shutdown();
             std::process::exit(1);
-        });
+        }
+    };
+    app.run(move |_, event| {
+        if matches!(event, RunEvent::Exit) {
+            telemetry.shutdown();
+        }
+    });
 }

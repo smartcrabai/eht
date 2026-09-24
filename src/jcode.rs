@@ -16,7 +16,12 @@ use std::process::Stdio;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
+use std::time::Instant;
+
+use opentelemetry::KeyValue;
+use opentelemetry::metrics::{Counter, Histogram};
+use tracing::Instrument;
 
 use anyhow::{Context, Result, anyhow, bail};
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, BufReader};
@@ -306,9 +311,12 @@ pub fn spawn_run(run: JcodeRun) -> Result<(RunHandle, Receiver<StreamChunk>)> {
     });
     let (tx, rx) = std::sync::mpsc::channel();
     let thread_state = Arc::clone(&state);
+    // The caller's span (the app's `turn` span) must follow the turn onto the
+    // driver thread so every child event attaches to it.
+    let parent = tracing::Span::current();
     std::thread::Builder::new()
         .name("jcode-run".to_string())
-        .spawn(move || drive(run, &thread_state, &tx))
+        .spawn(move || parent.in_scope(|| drive(run, &thread_state, &tx)))
         .context("could not start the jcode driver thread")?;
     #[cfg(test)]
     invoke_spawn_run_hook();
@@ -388,15 +396,74 @@ fn invoke_spawn_run_hook() {
     }
 }
 
+/// Turn metrics, created once against the global meter provider.
+static TURN_COUNT: LazyLock<Counter<u64>> = LazyLock::new(|| {
+    opentelemetry::global::meter("eht")
+        .u64_counter("eht.turn.count")
+        .with_description("Completed jcode turns")
+        .build()
+});
+
+static TURN_DURATION: LazyLock<Histogram<f64>> = LazyLock::new(|| {
+    opentelemetry::global::meter("eht")
+        .f64_histogram("eht.turn.duration")
+        .with_unit("s")
+        .with_boundaries(vec![
+            1.0, 2.5, 5.0, 10.0, 30.0, 60.0, 120.0, 300.0, 600.0, 1800.0,
+        ])
+        .with_description("Wall time of one jcode turn")
+        .build()
+});
+
 /// Thread body: one current-thread runtime per turn, then the terminal chunk.
 fn drive(run: JcodeRun, state: &RunState, tx: &Sender<StreamChunk>) {
+    let provider = run
+        .provider
+        .clone()
+        .unwrap_or_else(|| AUTO_PROVIDER.to_string());
+    let span = tracing::info_span!(
+        "jcode.run",
+        provider = %provider,
+        model = run.model.as_deref().unwrap_or(""),
+        plan_mode = run.plan_mode,
+        resume = run.resume.is_some(),
+        pid = tracing::field::Empty,
+        outcome = tracing::field::Empty,
+        otel.status_code = tracing::field::Empty,
+    );
+    let started = Instant::now();
     let terminal = match tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
     {
-        Ok(runtime) => runtime.block_on(run_child(run, state, tx)),
+        Ok(runtime) => runtime.block_on(run_child(run, state, tx).instrument(span.clone())),
         Err(error) => StreamChunk::Error(format!("could not start the jcode runtime: {error}")),
     };
+    let outcome = match &terminal {
+        StreamChunk::Error(message) if message == INTERRUPTED || state.is_cancelled() => {
+            "interrupted"
+        }
+        StreamChunk::Error(_) => "error",
+        _ => "ok",
+    };
+    let elapsed = started.elapsed().as_secs_f64();
+    span.record("outcome", outcome);
+    if outcome == "error" {
+        // tracing-opentelemetry maps this field onto the OTel span status.
+        span.record("otel.status_code", "ERROR");
+    }
+    span.in_scope(|| match &terminal {
+        StreamChunk::Error(message) if outcome == "error" => {
+            tracing::warn!(error = %message, duration_s = elapsed, "jcode turn failed");
+        }
+        _ => tracing::info!(outcome, duration_s = elapsed, "jcode turn finished"),
+    });
+    let attrs = [
+        KeyValue::new("provider", provider),
+        KeyValue::new("outcome", outcome),
+    ];
+    TURN_COUNT.add(1, &attrs);
+    TURN_DURATION.record(elapsed, &attrs);
     state.set_pid(None);
     state.finish();
     // A dropped receiver (webview gone) is not an error worth reporting.
@@ -414,12 +481,14 @@ async fn run_child(run: JcodeRun, state: &RunState, tx: &Sender<StreamChunk>) ->
             return StreamChunk::Error(format!("could not start `{}`: {error}", binary()));
         }
     };
+    tracing::Span::current().record("pid", child.id());
+    tracing::debug!(program = %binary(), pid = child.id(), "jcode spawned");
     state.set_pid(child.id());
     let (Some(stdout), Some(stderr)) = (child.stdout.take(), child.stderr.take()) else {
         terminate_child(&mut child).await;
         return StreamChunk::Error("jcode stdio was not piped".to_string());
     };
-    let stderr_reader = tokio::spawn(read_stderr(stderr));
+    let stderr_reader = tokio::spawn(read_stderr(stderr).in_current_span());
 
     let mut cancelled = false;
     let pumped = tokio::select! {
@@ -506,6 +575,10 @@ where
     let mut terminal: Option<StreamChunk> = None;
     while let Some(line) = read_line_capped(&mut reader, MAX_EVENT_LINE_BYTES).await? {
         if line.truncated {
+            tracing::warn!(
+                limit = MAX_EVENT_LINE_BYTES,
+                "jcode NDJSON line exceeded limit"
+            );
             if terminal.is_none() {
                 terminal = Some(StreamChunk::Error(format!(
                     "a jcode NDJSON line exceeded the {MAX_EVENT_LINE_BYTES}-byte limit"
@@ -516,10 +589,18 @@ where
         // jcode's `--quiet` stream is pure NDJSON, but a stray banner line must
         // not abort a turn.
         let Ok(event) = serde_json::from_str::<JcodeEvent>(line.text.trim()) else {
+            // Only the length: the line may carry model output.
+            if !line.text.trim().is_empty() {
+                tracing::warn!(
+                    bytes = line.text.len(),
+                    "skipping unparseable jcode NDJSON line"
+                );
+            }
             continue;
         };
         if !saw_session && let Some(id) = event.session_id.as_deref().filter(|id| !id.is_empty()) {
             saw_session = true;
+            tracing::debug!(jcode_session = id, "jcode session id received");
             let _ = tx.send(StreamChunk::Session(id.to_string()));
         }
         if terminal.is_some() {
@@ -552,6 +633,12 @@ where
         let count = reader.read(&mut buffer).await?;
         if count == 0 {
             break;
+        }
+        for line in String::from_utf8_lossy(&buffer[..count]).lines() {
+            let line = line.trim();
+            if !line.is_empty() {
+                tracing::debug!(target: "eht::jcode::stderr", "{line}");
+            }
         }
         tail.extend_from_slice(&buffer[..count]);
         if tail.len() > MAX_DIAGNOSTIC_BYTES {

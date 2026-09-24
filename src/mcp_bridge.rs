@@ -89,29 +89,91 @@ fn serve<R: BufRead, W: Write + Send>(
             if frame.is_empty() {
                 continue;
             }
+            let (method, id) = frame_meta(frame);
+            let span = tracing::info_span!("mcp.request", method, id = %id);
+            let _enter = span.enter();
             match route(frame, socket) {
-                Route::Answer(response) => write_frame(&output, &response)?,
+                Route::Answer(response) => {
+                    record_request(method, &response);
+                    write_frame(&output, &response)?;
+                }
                 Route::Silent => {}
                 Route::Relay => {
                     let frame = frame.to_string();
                     let output = &output;
+                    let span = span.clone();
                     scope.spawn(move || {
-                        if let Err(e) = write_frame(output, &relay(&frame, socket)) {
-                            eprintln!("EHT mcp-bridge: stdout write failed: {e}");
+                        let _enter = span.enter();
+                        let response = relay(&frame, socket);
+                        record_request(method, &response);
+                        if let Err(e) = write_frame(output, &response) {
+                            tracing::error!(error = %e, "mcp-bridge stdout write failed");
                         }
                     });
                 }
                 Route::RelayNotification => {
                     let frame = frame.to_string();
+                    let span = span.clone();
                     scope.spawn(move || {
+                        let _enter = span.enter();
                         if let Err(e) = relay_notification(&frame, socket) {
-                            eprintln!("EHT mcp-bridge: cancellation relay failed: {e}");
+                            tracing::warn!(error = %e, "mcp-bridge cancellation relay failed");
                         }
                     });
                 }
             }
         }
     })
+}
+
+/// Low-cardinality method label and the request id (for span fields only).
+fn frame_meta(frame: &str) -> (&'static str, serde_json::Value) {
+    const KNOWN: [&str; 5] = [
+        "initialize",
+        "ping",
+        "tools/list",
+        "tools/call",
+        "notifications/cancelled",
+    ];
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(frame) else {
+        return ("invalid", serde_json::Value::Null);
+    };
+    let method =
+        match value.get("method").and_then(serde_json::Value::as_str) {
+            Some(m) => KNOWN.iter().copied().find(|k| *k == m).unwrap_or(
+                if m.starts_with("notifications/") {
+                    "notifications/other"
+                } else {
+                    "other"
+                },
+            ),
+            None => "none",
+        };
+    (
+        method,
+        value.get("id").cloned().unwrap_or(serde_json::Value::Null),
+    )
+}
+
+/// Count one answered request; outcome is `error` when the reply is a JSON-RPC error.
+fn record_request(method: &'static str, response: &str) {
+    static COUNTER: std::sync::LazyLock<opentelemetry::metrics::Counter<u64>> =
+        std::sync::LazyLock::new(|| {
+            opentelemetry::global::meter("eht")
+                .u64_counter("eht.mcp.requests")
+                .build()
+        });
+    let is_error = serde_json::from_str::<serde_json::Value>(response)
+        .ok()
+        .is_none_or(|v| v.get("error").is_some());
+    let outcome = if is_error { "error" } else { "ok" };
+    COUNTER.add(
+        1,
+        &[
+            opentelemetry::KeyValue::new("method", method),
+            opentelemetry::KeyValue::new("outcome", outcome),
+        ],
+    );
 }
 
 /// Write one response line under the stdout lock.

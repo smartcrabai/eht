@@ -210,6 +210,7 @@ impl SessionStore {
     ///
     /// Returns an error for an unknown id, or when the index cannot be written.
     pub fn set_status(&self, session_id: &str, status: SessionStatus) -> Result<Session> {
+        tracing::debug!(session_id, ?status, "session status change");
         self.mutate(session_id, |session| session.status = status)
     }
 
@@ -286,6 +287,7 @@ impl SessionStore {
                 sessions.push(session.clone());
             }
         }
+        tracing::debug!(count = loaded.len(), "session index loaded");
         Ok(loaded)
     }
 

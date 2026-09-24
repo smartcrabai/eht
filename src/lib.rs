@@ -12,6 +12,7 @@ pub mod jcode;
 pub mod mcp_bridge;
 pub mod plan_mode;
 pub mod session;
+pub mod telemetry;
 pub mod tool_bridge;
 pub mod tools;
 pub mod types;

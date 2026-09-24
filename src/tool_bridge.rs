@@ -262,7 +262,7 @@ fn dispatch(
             None
         }
         Some("tools/list") => Some(success_response(id, &tools_list_result(tools))),
-        Some("tools/call") => match call_tool(tools, request.get("params")) {
+        Some("tools/call") => match call_tool(tools, request.get("params"), id) {
             Ok(result) => Some(success_response(id, &result)),
             Err(e) => Some(error_response(id, &e)),
         },
@@ -306,6 +306,7 @@ fn tools_list_result(tools: &[EhtTool]) -> serde_json::Value {
 fn call_tool(
     tools: &[EhtTool],
     params: Option<&serde_json::Value>,
+    request_id: &serde_json::Value,
 ) -> Result<serde_json::Value, RpcError> {
     let name = params
         .and_then(|p| p.get("name"))
@@ -321,6 +322,8 @@ fn call_tool(
             code: METHOD_NOT_FOUND,
             message: format!("unknown tool '{name}'"),
         })?;
+    let span = tracing::info_span!("tool.call", tool = %tool.name, request_id = %request_id);
+    let _enter = span.enter();
     // MCP allows `arguments` to be absent for a no-argument tool; the handlers
     // read their fields out of an object, so an empty object is the right
     // stand-in.
@@ -328,6 +331,7 @@ fn call_tool(
         .and_then(|p| p.get("arguments"))
         .cloned()
         .unwrap_or_else(|| serde_json::json!({}));
+    let started = std::time::Instant::now();
     let (text, is_error) = match (tool.handler)(arguments) {
         Ok(value) => (
             serde_json::to_string(&value)
@@ -336,10 +340,41 @@ fn call_tool(
         ),
         Err(message) => (message, true),
     };
+    record_tool_call(&tool.name, is_error, started.elapsed().as_secs_f64());
+    if is_error {
+        // The message may echo user content; only note that it failed.
+        tracing::warn!("tool call returned an error");
+    } else {
+        tracing::debug!("tool call completed");
+    }
     Ok(serde_json::json!({
         "content": [{ "type": "text", "text": text }],
         "isError": is_error,
     }))
+}
+
+/// Emit `eht.tool.calls` / `eht.tool.duration` for one finished call.
+fn record_tool_call(tool: &str, is_error: bool, seconds: f64) {
+    use opentelemetry::metrics::{Counter, Histogram};
+    use std::sync::LazyLock;
+    static CALLS: LazyLock<Counter<u64>> = LazyLock::new(|| {
+        opentelemetry::global::meter("eht")
+            .u64_counter("eht.tool.calls")
+            .build()
+    });
+    static DURATION: LazyLock<Histogram<f64>> = LazyLock::new(|| {
+        opentelemetry::global::meter("eht")
+            .f64_histogram("eht.tool.duration")
+            .with_unit("s")
+            .with_boundaries(vec![0.01, 0.05, 0.1, 0.5, 1.0, 5.0, 30.0, 120.0, 600.0])
+            .build()
+    });
+    let attrs = [
+        opentelemetry::KeyValue::new("tool", tool.to_string()),
+        opentelemetry::KeyValue::new("outcome", if is_error { "error" } else { "ok" }),
+    ];
+    CALLS.add(1, &attrs);
+    DURATION.record(seconds, &attrs);
 }
 
 fn success_response(id: &serde_json::Value, result: &serde_json::Value) -> serde_json::Value {
@@ -649,15 +684,22 @@ mod unix {
                     let on_cancel = Arc::clone(on_cancel);
                     std::thread::spawn(move || serve_connection(stream, &tools, &on_cancel));
                 }
-                Err(_) => std::thread::sleep(ACCEPT_ERROR_BACKOFF),
+                Err(e) => {
+                    tracing::warn!(error = %e, "tool bridge accept failed");
+                    std::thread::sleep(ACCEPT_ERROR_BACKOFF);
+                }
             }
         }
     }
 
     /// Read one JSON-RPC request line, run it, write one response line.
     fn serve_connection(stream: UnixStream, tools: &[EhtTool], on_cancel: &CancellationHandler) {
-        let Ok(write_half) = stream.try_clone() else {
-            return;
+        let write_half = match stream.try_clone() {
+            Ok(w) => w,
+            Err(e) => {
+                tracing::warn!(error = %e, "tool bridge could not clone connection");
+                return;
+            }
         };
         let mut reader = BufReader::new(stream);
         let mut line = String::new();
@@ -670,8 +712,12 @@ mod unix {
             let mut writer = write_half;
             let mut body = response.to_string();
             body.push('\n');
-            let _ = writer.write_all(body.as_bytes());
-            let _ = writer.flush();
+            if let Err(e) = writer
+                .write_all(body.as_bytes())
+                .and_then(|()| writer.flush())
+            {
+                tracing::debug!(error = %e, "tool bridge reply write failed");
+            }
         }
     }
 }

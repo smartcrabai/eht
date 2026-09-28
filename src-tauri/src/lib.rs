@@ -82,9 +82,8 @@ pub fn run(mut telemetry: eht::telemetry::Telemetry) {
             let sink: Arc<dyn EventSink> = Arc::new(TauriEventSink {
                 handle: app.handle().clone(),
             });
-            // jcode Home setup, jcode executable/version checks, MCP registration, or
-            // Tool Bridge failures surface here. Authentication state is shown in the
-            // Provider picker instead of preventing startup.
+            // EHT verifies the jcode binary and connects to the shared SDK
+            // runtime here; provider authentication is shown in the picker.
             let eht = EhtApp::new(sink).map_err(|e| format!("EHT could not start: {e:#}"))?;
             app.manage(AppState { app: Arc::new(eht) });
             tracing::info!(version = env!("CARGO_PKG_VERSION"), "EHT started");
@@ -92,8 +91,7 @@ pub fn run(mut telemetry: eht::telemetry::Telemetry) {
         })
         .on_window_event(|window, event| {
             if matches!(event, WindowEvent::CloseRequested { .. }) {
-                // Kill live jcode process groups before the process exits so no
-                // orphaned agent keeps writing into a workspace.
+                // Request SDK cancellation before the shared connection drops.
                 if let Some(state) = window.try_state::<AppState>() {
                     state.app.shutdown();
                 }

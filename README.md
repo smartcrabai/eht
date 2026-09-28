@@ -9,12 +9,49 @@ decisions.
 
 ## Prerequisites
 
-- jcode **0.84.0 or later** must be available as `jcode` on `PATH`, unless
-  `EHT_JCODE_BINARY` points to the executable (`brew install jcode` or
-  https://jcode.sh). EHT does not bundle jcode.
+EHT requires a jcode runtime whose API advertises `session_tools` (`jcode >=
+0.88.0`). The SDK still needs the `jcode` executable, available on `PATH` or
+selected with `EHT_JCODE_BINARY`; EHT does not bundle it.
+
 - Rust stable (selected by `rust-toolchain.toml`).
 - Linux only: `libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev
   librsvg2-dev libsoup-3.0-dev pkg-config`.
+
+## SDK integration
+
+EHT drives turns through the official Rust SDK and the user's shared jcode
+runtime and `JCODE_HOME`; it no longer launches `jcode run --ndjson`. The only
+remaining CLI probe is `jcode --no-update auth status --json`: the SDK exposes
+no authenticated-provider status API.
+
+The connected harness must also advertise the `session_tools` capability. A
+new CLI binary does not replace an already-running older daemon; EHT reports
+the mismatch and recommends `jcode server reload` instead of killing a
+user-owned process. The failure includes the API bridge identity from the SDK
+handshake, which does not include the underlying daemon version.
+
+EHT does not register an app-wide MCP server in `$JCODE_HOME/mcp.json` or run an
+MCP bridge. EHT custom tools are configured for EHT SDK sessions only; they are
+not available in the plain jcode TUI.
+
+EHT stores native session ids in `.eht/sessions.json`; EHT-created SDK sessions
+were verified to reattach after an EHT restart against jcode v0.88.0.
+Compatibility with existing CLI sessions and plain `jcode --resume` remains
+unverified and is not guaranteed. Tool configuration is in memory, so EHT
+reapplies it after attach/reconnect and before turns. Ordinary turns leave the
+SDK tool allowlist unset, so runtime built-ins remain available alongside
+EHT's custom tools. Plan Mode uses an explicit safe allowlist and disables all
+write-class tools, including `replace`; this is not claimed to match the old
+`--tool-profile minimal`. Before jcode's fixed 120-second SDK callback deadline,
+EHT returns a continuation instruction; the modal remains open and the model
+must re-call `eht_question` with the same arguments until the user answers.
+SDK cancellation requests harness cancellation, not the former process-group
+`SIGKILL`, so EHT cannot guarantee forceful termination of tool subprocesses.
+See [ADR-0015](docs/adr/0015-jcode-sdk.md) for details.
+
+The shared runtime does not receive the former per-turn `--no-update`,
+`--no-selfdev`, or `JCODE_NO_TELEMETRY=1` child settings; jcode daemon policy
+follows the user's runtime. EHT retains its own OTLP turn/tool metrics.
 
 ## Authentication
 
@@ -25,32 +62,31 @@ EHT uses jcode's own credentials, so there is nothing EHT-specific to sign into
 jcode login <provider>
 ```
 
-`jcode auth status` lists the providers you are signed in to; the GUI's
-Authentication section shows the same list plus the per-provider login command.
-Copy the command, run it in a terminal, then refresh auth status to update the
-list.
+EHT retains the `jcode --no-update auth status --json` probe to display
+authenticated providers; the SDK's provider catalog does not report which
+providers are authenticated. The CLI probe does not select or bind a provider
+to an SDK-created session; the SDK create-session API has no provider-selection
+field.
 
-EHT and your own jcode share one jcode home, hence one `mcp.json`: EHT's tools
-appear in your jcode sessions and your configured MCP servers load in EHT turns
-(ADR-0014).
-
-As with cruise, API key environment variables for explicitly selected providers
-are inherited by child processes.
+EHT honors `$JCODE_HOME` when set and otherwise uses `~/.jcode`, but does not
+set or relocate it. It does not edit the user's `mcp.json`; its custom tools
+are session-scoped to EHT and are not exposed to plain jcode TUI sessions.
 
 ## Session settings
 
-- **Codex Fast**: OpenAI priority processing. ON sets
-  `JCODE_OPENAI_SERVICE_TIER=priority`; OFF sets `off`. Usage and cost may
-  increase. The GUI setting takes precedence over the same variable in the
-  parent environment.
-- **Reasoning**: `none` / `minimal` / `low` / `medium` / `high` / `xhigh` / `max`.
-  Supported values depend on the provider and model. Default inherits jcode's
-  configuration and the parent environment; None explicitly sets `none`. The
-  selected value is passed to the OpenAI/Anthropic reasoning environment
-  variables.
-- Model, Fast, and Reasoning are saved per Session and take effect **from the
-  next turn**. They do not change a running turn or settings for another
-  Session.
+- **Provider**: The SDK does not expose provider selection when creating a
+  session. The authentication list is informational and does not guarantee
+  which provider the harness uses.
+- **Codex Fast**: The former `JCODE_OPENAI_SERVICE_TIER=priority|off` per-turn
+  setting has no SDK equivalent. EHT cannot guarantee OpenAI priority-tier
+  behavior or preserve the old Fast toggle semantics.
+- **Model**: The SDK can change a session's model; changes take effect on a
+  subsequent turn.
+- **Reasoning**: EHT applies the selected reasoning effort through the SDK's
+  session API. Supported values depend on the provider and model; changes
+  affect future work, not an already-running turn. The SDK cannot clear an
+  existing override back to inherited default, so EHT disables that reset and
+  offers explicit `None` instead.
 
 ## Telemetry
 
@@ -68,11 +104,10 @@ OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer $TOKEN" \
 - Transport: `http/protobuf` only (gRPC is not compiled in).
 - `OTEL_SDK_DISABLED=true` turns export off; `OTEL_{TRACES,METRICS,LOGS}_EXPORTER=none`
   turns off one signal. `service.name` defaults to `eht`.
-- The `mcp-bridge` subprocess inherits the variables and exports as well.
-- Metrics: `eht.turn.count`, `eht.turn.duration`, `eht.session.created`,
-  `eht.tool.calls`, `eht.tool.duration`, `eht.mcp.requests`.
-- Prompt text, answers, and tool arguments are never recorded. At `RUST_LOG=debug`,
-  jcode's stderr lines are logged (and exported) verbatim.
+- Metrics include `eht.turn.count`, `eht.turn.duration`,
+  `eht.session.created`, `eht.tool.calls`, and `eht.tool.duration`. The former
+  `mcp-bridge` subprocess and `eht.mcp.requests` metric are removed.
+- Prompt text, answers, and tool arguments are not recorded as EHT telemetry.
 
 ## Development
 

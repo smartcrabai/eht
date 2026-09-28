@@ -1,27 +1,6 @@
 // EHT desktop entry point.
 fn main() {
-    let mut telemetry = eht::telemetry::init();
-    // ADR-0012: jcode has no custom-tool API, so EHT's tools reach the model
-    // only as a stdio MCP server, registered in jcode's `mcp.json` as
-    // `<current_exe> mcp-bridge`. `current_exe` is *this* GUI binary, so the
-    // subcommand has to be served before anything Tauri-related: without this
-    // branch jcode would open a window instead of a tool bridge and the model
-    // would silently lose `eht_html` / `eht_question` / `eht_plan`.
-    if std::env::args_os()
-        .nth(1)
-        .is_some_and(|arg| arg == "mcp-bridge")
-    {
-        let result = eht::mcp_bridge::run(None);
-        if let Err(e) = &result {
-            tracing::error!("EHT mcp-bridge: {e}");
-        }
-        // `process::exit` skips `Drop`, so flush telemetry explicitly first.
-        telemetry.shutdown();
-        if result.is_err() {
-            std::process::exit(1);
-        }
-        return;
-    }
+    let telemetry = eht::telemetry::init();
     fix_path_for_gui();
     // Tauri's event loop exits the process itself, so `run` owns the guard
     // and shuts it down on `RunEvent::Exit`.

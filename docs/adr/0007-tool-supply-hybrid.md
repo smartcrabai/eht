@@ -6,5 +6,5 @@ MCPサーバ」経由で同じToolSpecを供給する。全Provider共通のMCP�
 
 ## Superseded
 
-ADR-0012 standardizes EHT tool delivery on stdio MCP, so the native-API-first
-hybrid is retired.
+ADR-0015 replaces the former MCP-only delivery with SDK session tools; the
+native-API-first hybrid no longer applies.

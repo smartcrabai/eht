@@ -1,20 +1,9 @@
-//! ADR-0004: Plan Mode — force the plan phase by removing write-class tools
-//! from jcode's tool set and offering EHT's own plan-presentation tool instead.
+//! ADR-0004: Plan Mode limits mutating built-in tools through the SDK session
+//! tool allowlist and supplies EHT's plan-presentation custom tool.
 //!
-//! What the pre-migration TypeScript needed and this module no longer does:
-//!
-//! - **`NATIVE_PLAN_TOOL_NAMES`** — per-Provider native plan tools
-//!   (`ExitPlanMode`, `submit_plan`, …) had to be stripped. jcode has no native
-//!   plan tool, so there is nothing to strip (see `types::JCODE_CAPABILITIES`).
-//! - **`WRITE_TOOL_RE`** — write-class tools used to be guessed from their
-//!   names because Adapters only exposed an opaque tool list. jcode takes
-//!   `--tool-profile minimal --disabled-tools bash,write,edit,multiedit,apply_patch,patch`,
-//!   an exact allowlist enforced inside the agent, so the heuristic (which both
-//!   over-matched harmless readers and missed novel writer names) is gone.
-//! - **The permission-callback fallback** — the "removal is impossible, deny
-//!   mechanically" branch existed for Providers without per-tool disable. jcode
-//!   has real per-tool disable, so Plan Mode is always enforceable and
-//!   `enforced` is simply `active`.
+//! The SDK exposes no named `minimal` profile setting, so EHT reproduces
+//! jcode's minimal built-in allowlist, applies its write-tool denylist, and
+//! verifies the result with `list_tools` before sending a turn.
 //!
 //! Vocabulary follows CONTEXT.md: Provider, Plan Mode, Capability Flags.
 
@@ -29,11 +18,16 @@ use crate::types::as_finite_integral;
 /// The EHT plan tool name (ADR-0004).
 pub const EHT_PLAN_TOOL: &str = "eht_plan";
 
-/// Write-class jcode tools handed to `--disabled-tools` while Plan Mode is
-/// active. Exact names, not a heuristic — jcode rejects unknown tool names, so
-/// a typo here fails loudly instead of silently permitting writes.
-pub const PLAN_MODE_DISABLED_TOOLS: [&str; 6] =
-    ["bash", "write", "edit", "multiedit", "apply_patch", "patch"];
+/// Write-class jcode tools disabled while Plan Mode is active.
+pub const PLAN_MODE_DISABLED_TOOLS: [&str; 7] = [
+    "bash",
+    "write",
+    "edit",
+    "replace",
+    "multiedit",
+    "apply_patch",
+    "patch",
+];
 
 /// A decision made through the EHT plan tool: the presented plan plus the
 /// 1-based option index and its label. Carries the whole `tool.plan` payload so
@@ -159,16 +153,12 @@ fn as_decision(input: &Value) -> Result<PlanDecision, String> {
 pub struct PlanModeResult {
     /// True when Plan Mode forcing is in effect for the next turn.
     pub enforced: bool,
-    /// Tool names passed to jcode's `--disabled-tools`.
+    /// Tool names disabled by the next SDK session configuration.
     pub denied_tools: Vec<String>,
 }
 
-/// ADR-0004 `applyPlanMode`, reduced to what jcode actually needs: the set of
-/// tools the next `jcode run` must disable.
-///
-/// Plan Mode is always enforceable on jcode (`--tool-profile minimal` plus
-/// `--disabled-tools`), so `enforced == active`; there is no Provider on which
-/// EHT has to fall back to a mechanical permission deny.
+/// Plan Mode is enforced through an SDK `ToolConfiguration` allowlist and
+/// denylist; the session tool inventory is verified before each turn.
 #[must_use]
 pub fn apply_plan_mode(active: bool) -> PlanModeResult {
     if active {
@@ -329,7 +319,15 @@ mod tests {
         assert!(result.enforced);
         assert_eq!(
             result.denied_tools,
-            vec!["bash", "write", "edit", "multiedit", "apply_patch", "patch"]
+            vec![
+                "bash",
+                "write",
+                "edit",
+                "replace",
+                "multiedit",
+                "apply_patch",
+                "patch"
+            ]
         );
 
         let off = apply_plan_mode(false);

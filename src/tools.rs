@@ -1,14 +1,8 @@
-//! EHT's model-facing tools (ADR-0012: they reach the model as stdio MCP).
+//! EHT's model-facing session tools, executed by the SDK event worker.
 //!
 //! This module owns `eht_html` and `eht_question`; `eht_plan` lives in
-//! [`crate::plan_mode`] because it only exists while Plan Mode is active.
-//!
-//! The JSON Schemas below are the model's only description of these tools, so
-//! they are kept byte-equivalent to the pre-migration TypeScript contract
-//! — including property order, `required` order and the `contentType` enum.
-//! Tool inputs arrive straight from the model, so every
-//! handler re-validates the payload and answers with a caller-facing `Err`
-//! string instead of panicking.
+//! [`crate::plan_mode`]. Tool schemas remain compatible with the existing
+//! TypeScript contract, and every handler validates model-provided input.
 
 use std::sync::Arc;
 
@@ -18,12 +12,10 @@ use crate::domain::grid::validate_grid;
 use crate::types::{ContentType, GridBlock, as_finite_integral};
 
 /// A tool implementation: model-supplied JSON in, JSON result or an error
-/// message out. `Arc` because the same handler is shared by the tool registry
-/// and every bridge connection serving a `tools/call`.
+/// message out. `Arc` shares a handler with one session's SDK event worker.
 pub type ToolHandler = Arc<dyn Fn(Value) -> Result<Value, String> + Send + Sync>;
 
-/// One tool as advertised over MCP (`tools/list`) and dispatched by name
-/// (`tools/call` receives the bare name, not `mcp__eht__<tool>`).
+/// One model-facing custom tool definition and its application handler.
 pub struct EhtTool {
     /// Bare tool name, e.g. `eht_html`.
     pub name: String,

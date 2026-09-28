@@ -799,9 +799,17 @@ function renderSessionView() {
   const fastToggle = byId("sv-fast-toggle");
   const reasoningSelect = byId("sv-reasoning-effort");
   fastToggle.checked = Boolean(session.fastMode);
+  fastToggle.disabled = optionsPending || !session.fastMode;
+  fastToggle.title = session.fastMode
+    ? "Fast mode is not supported by jcode-sdk; turn it off to clear the saved preference."
+    : "Fast mode is unavailable because jcode-sdk has no per-turn service-tier API.";
   reasoningSelect.value = session.reasoningEffort || "";
-  fastToggle.disabled = optionsPending;
   reasoningSelect.disabled = optionsPending;
+  const defaultEffort = reasoningSelect.querySelector('option[value=""]');
+  defaultEffort.disabled = Boolean(session.reasoningEffort);
+  reasoningSelect.title = session.reasoningEffort
+    ? "The SDK cannot clear an existing reasoning override; choose None instead."
+    : "";
 
   renderOutputs();
   renderGrid();

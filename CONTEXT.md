@@ -5,22 +5,24 @@ including HTML generation, questions, and Plan Mode.
 
 ## Language
 
-**Provider**: A concrete provider id reported by `jcode auth status --json`.
-EHT adds synthetic `auto` as the unspecified selection. Concrete provider ids
-are passed to jcode with `-p`; `auto` omits `-p` so jcode selects an
-authenticated provider.
-_Avoid_: SDK, agent, tool, backend
+**Provider**: A jcode provider reported as authenticated by
+`jcode --no-update auth status --json`. The SDK's provider catalog is not an
+authenticated-status report, and SDK session creation has no provider-binding
+field; an authenticated provider is not a guarantee of the provider used for a
+new session. _Avoid_: selected Provider (unless binding is verified)
 
 **Session**:
-A single conversation thread. Only the native format stored by jcode at
-`$JCODE_HOME/sessions/<id>.json` is the conversation's source of truth; EHT keeps
-its id as a reference and resumes with `--resume`. Because EHT uses jcode's own
-home, the same Session can be resumed from both EHT and a plain `jcode --resume`
-on the CLI. _Avoid_: chat, thread, conversation
+A conversation thread identified by jcode's native session id. EHT stores that
+id as `nativeRef` in `<workspace>/.eht/sessions.json` and uses SDK
+`attach_session` to reconnect through the shared jcode runtime. Reattachment of
+an EHT-created SDK session after an EHT restart was verified against jcode
+v0.88.0. Attaching existing CLI-created sessions from EHT and using plain
+`jcode --resume` remain unverified.
+_Avoid_: chat, thread, guaranteed CLI-compatible session
 
 **Workspace**:
-A project directory opened in EHT. It is used as `-C` when launching jcode and
-is also where the Session index (`.eht/sessions.json`) is stored.
+A project directory opened in EHT. The SDK uses it as the session's
+`working_dir`; EHT stores its Session index in `.eht/sessions.json`.
 _Avoid_: project, folder
 
 **Session Status**: サイドバーに表示されるSessionの実行状態:
@@ -28,38 +30,39 @@ Running(実行中)/WaitingForInput(質問・承認待ち)/Idle(入力待ち)/Err
 _Avoid_: セッション状態(表記揺れ)
 
 **EhtTool**:
-A definition of an EHT-specific tool consisting of
-name/description/inputSchema/handler (the three tools for HTML generation,
-questions, and Plan presentation). Through the Tool
-Bridge, it appears to the model as the MCP tool `mcp__eht__<name>`. _Avoid_:
-custom tool, ToolSpec (old name)
+An EHT-specific tool definition (HTML generation, questions, or Plan
+presentation), registered through the SDK for an EHT session. These tools are
+available only inside the EHT sessions to which they are configured, not in a
+plain jcode TUI session. _Avoid_: app-wide MCP tool
 
-**Tool Bridge**:
-A Unix domain socket server running inside the app process. It receives
-`tools/call` from the stdio
-MCP server that jcode launches (the app executable relaunched as
-`<exe> mcp-bridge`), runs the EhtTool handler, and reflects the result in the
-UI.
-_Avoid_: RPC server, IPC (avoid the generic terms when referring to this concept)
+**Session tool configuration**:
+The SDK's session-scoped enabled/disabled tool configuration and custom tool
+definitions. It is held in memory and must be reapplied after attach or
+reconnect and before turns; EHT does not register its tools in
+`$JCODE_HOME/mcp.json`.
 
 **jcode Home**: The home jcode itself resolves: `$JCODE_HOME` when that variable
-is set and non-empty, otherwise `~/.jcode`. It stores `mcp.json`, credentials,
-and session files. EHT reads and writes this home but never sets `JCODE_HOME`,
-so it is shared with the user's own jcode.
-_Avoid_: config directory, home directory
+is set and non-empty, otherwise `~/.jcode`. EHT and the SDK use the user's
+shared jcode runtime and home. EHT never sets `JCODE_HOME`, creates an
+EHT-owned home, or writes an EHT MCP server registration to `mcp.json`.
+_Avoid_: config directory, isolated EHT home
 
-**Capability Flags**:
-`supportsNativePlanMode` is false, while `supportsMidSessionModelSwitch` and
-`supportsPerToolDisable` are true. These are fixed backend constants, not
-per-Provider declarations, and the UI uses them to determine its behavior.
-_Avoid_: フィーチャーフラグ
+**Capability Flags**: The connected jcode runtime must advertise `session_tools`
+(available in `jcode >= 0.88.0`). Backend capabilities reflect the SDK
+integration, including session model switching and per-tool configuration.
+They do not imply provider selection or native Plan Mode support; those remain
+distinct limitations.
+_Avoid_: Provider-specific guarantee
 
-**Plan Mode** (EHT-specific): A planning UX that standardizes plan presentation
-through EHT's own Plan tool (HTML output + a five-choice menu). During planning,
-jcode is forced to remove write tools with `--tool-profile
-minimal` and `--disabled-tools`. _Avoid_:
-plan mode (variant). It is distinct from the Plan/Act permission mode provided
-by jcode and must not be confused with it.
+**Plan Mode** (EHT-specific): A planning UX that standardizes plan
+presentation through EHT's Plan tool (HTML output + a five-choice menu). The
+SDK has no `minimal` tool profile, so Plan Mode uses an explicit safe enabled
+allowlist, applies the write-tool denylist (including `replace`), and verifies
+the result with `list_tools`; parity with the former CLI profile is not
+claimed. Normal turns leave the enabled allowlist unset, preserving runtime
+defaults. In-memory configuration is reapplied after attach/reconnect and
+before turns. It is distinct from jcode's own Plan/Act permission mode.
+_Avoid_: unverified CLI-profile parity
 
 **Magic Word**: Keywords in prompts (exactly "ultracode", "ultrathink",
 "orchestrate",

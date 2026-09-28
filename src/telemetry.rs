@@ -1,9 +1,8 @@
 //! Process-wide tracing subscriber and optional OpenTelemetry (OTLP) export.
 //!
-//! Events always go to stderr (stdout is the MCP channel in `mcp-bridge`
-//! mode). Logs, traces and metrics are exported via OTLP over
-//! `http/protobuf` only when some `OTEL_*` environment variable is set, so a
-//! plain launch never touches the network.
+//! Events and logs go to stderr. Logs, traces and metrics are exported via
+//! OTLP over `http/protobuf` only when some `OTEL_*` environment variable is
+//! set, so a plain launch never touches the network.
 
 use opentelemetry::KeyValue;
 use opentelemetry::trace::TracerProvider as _;

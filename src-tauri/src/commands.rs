@@ -83,13 +83,12 @@ pub fn list_sessions(state: State<'_, AppState>) -> Vec<SessionView> {
     state.app.list_sessions()
 }
 
-/// Creates a Session bound for life to `provider` (ADR-0002).
+/// Creates a persistent SDK Session and stores its native id in EHT's index.
 ///
 /// # Errors
-/// Fails for blank arguments, an unknown or unauthenticated Provider, a
-/// non-absolute Workspace path, project-local `.jcode/mcp.json`, `.mcp.json`,
-/// or `.claude/mcp.json` that shadows EHT's `eht` MCP server, or an unwritable
-/// Session index.
+/// Fails for blank arguments, an unknown or unauthenticated Provider, SDK
+/// session creation failure, or an unwritable Session index. Provider binding
+/// is not supported by jcode-sdk v0.88.0.
 #[tauri::command]
 pub fn create_session(
     state: State<'_, AppState>,
@@ -102,10 +101,10 @@ pub fn create_session(
         .map_err(error)
 }
 
-/// Re-attaches the UI to an existing session (ADR-0001 `--resume`).
+/// Attaches to the stored native jcode session through the SDK (ADR-0001).
 ///
 /// # Errors
-/// Fails when the session id is unknown.
+/// Fails when the session is unknown or its native ref cannot be attached.
 #[tauri::command]
 pub fn resume_session(state: State<'_, AppState>, session_id: String) -> Result<Value, String> {
     state.app.resume_session(&session_id).map_err(error)?;
@@ -118,11 +117,11 @@ pub fn stream_reconnected(state: State<'_, AppState>) {
     state.app.stream_reconnected();
 }
 
-/// Runs one turn of `jcode run` with `text` as the prompt.
+/// Starts one SDK-driven turn; streamed output arrives through EHT events.
 ///
 /// # Errors
-/// Fails when the session is unknown, already running, or the prompt exceeds
-/// the argv byte cap.
+/// Fails when the session is unknown, already running, or Fast mode is enabled
+/// even though the SDK cannot apply it.
 #[tauri::command]
 pub fn send_prompt(
     state: State<'_, AppState>,
@@ -133,7 +132,7 @@ pub fn send_prompt(
     Ok(json!({ "ok": true }))
 }
 
-/// Kills the running turn's process group.
+/// Requests cancellation of the running SDK turn.
 ///
 /// # Errors
 /// Fails when the session is unknown.

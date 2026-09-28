@@ -1,17 +1,13 @@
 //! Session/Workspace domain services (CONTEXT.md).
 //!
-//! - ADR-0001 (native session passthrough): EHT never parses jcode's own
-//!   session store. The only thing it writes per workspace is its OWN index —
-//!   pointers to native refs (`Session::native_ref`), never session content.
-//! - ADR-0002 (session bound to its Provider for life): `create` is the only
-//!   place a Session's provider is set, and there is no rebind API.
+//! - ADR-0001: EHT stores native jcode SDK session ids in its own workspace
+//!   index and never parses jcode's conversation store.
+//! - ADR-0002: EHT remembers a Session's selected Provider, though the current
+//!   SDK cannot bind session creation to that Provider.
 //!
-//! Both stores live inside `EhtApp` and are touched from the Tauri command
-//! threads and from the jcode reader threads, so the interior state sits
-//! behind a `Mutex`. A poisoned lock is recovered rather than escalated: the
-//! guarded data is a plain session list with no cross-field invariant that a
-//! panic mid-mutation could break, and losing the sidebar to a poison error
-//! would be worse than continuing.
+//! Stores are touched from Tauri command and SDK worker threads, so their
+//! interior state sits behind a `Mutex`. Poisoned state is recovered rather
+//! than escalated because losing the sidebar would be worse than continuing.
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -126,9 +122,8 @@ impl WorkspaceStore {
 }
 
 /// Sessions across workspaces. Status lives in memory plus an on-disk index at
-/// `<workspace>/.eht/sessions.json` so a restart rehydrates the sidebar; jcode's
-/// native store stays the single source of truth for conversation content
-/// (ADR-0001).
+/// `<workspace>/.eht/sessions.json` so a restart rehydrates the sidebar. jcode's
+/// native session store remains the source of conversation content (ADR-0001).
 ///
 /// The list is insertion-ordered: the sidebar shows sessions in the order they
 /// appeared, and the persisted index keeps that order too.
@@ -214,7 +209,7 @@ impl SessionStore {
         self.mutate(session_id, |session| session.status = status)
     }
 
-    /// Record the jcode `session_id` used for `--resume` (ADR-0001).
+    /// Record the native jcode session id used with SDK `attach_session`.
     ///
     /// # Errors
     ///
@@ -224,7 +219,7 @@ impl SessionStore {
         self.mutate(session_id, move |session| session.native_ref = native_ref)
     }
 
-    /// Set the `-m` model for the next turn; `None` restores jcode's default.
+    /// Set the model id for the next turn; `None` leaves SDK session defaults.
     ///
     /// # Errors
     ///
@@ -232,7 +227,10 @@ impl SessionStore {
     pub fn set_model(&self, session_id: &str, model: Option<String>) -> Result<Session> {
         self.mutate(session_id, move |session| session.model = model)
     }
-    /// Set both per-turn run options atomically and persist the workspace index.
+    /// Persist Fast-mode and reasoning-effort preferences atomically.
+    ///
+    /// The app layer rejects Fast mode when called through the SDK; this
+    /// storage method preserves existing session-index fields.
     ///
     /// # Errors
     ///

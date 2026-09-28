@@ -1,45 +1,43 @@
 //! EHT orchestrator — the single object the Tauri layer drives.
 //!
-//! ADR-0011 collapsed the old per-Provider `AdapterHost` fan-out into one
-//! backend: every turn is a fresh `jcode run --ndjson` child process. There is
-//! no host lifecycle, no capability negotiation and no crash isolation layer
-//! left to own — a child that dies simply ends its turn.
+//! The jcode Rust SDK drives persistent sessions over the user's shared
+//! harness runtime. Each turn uses a worker thread because the SDK is blocking;
+//! SDK session events are projected onto EHT's stable Tauri push events.
 //!
-//! What the orchestrator still owns, unchanged from the Deno shell:
-//!
-//! - ADR-0001/0002: Sessions are bound for life to the Provider chosen at
-//!   creation and resume through jcode's own on-disk session file
-//!   (`--resume <native_ref>`).
-//! - ADR-0004: Plan Mode is a per-Session toggle echoed to the UI as
-//!   `plan.mode`.
-//! - ADR-0012: EHT's three tools reach the model as stdio MCP. One
-//!   [`ToolBridge`] lives for the whole app run; jcode children find it
-//!   through `EHT_TOOL_SOCKET`.
-//!
-//! Vocabulary follows CONTEXT.md.
+//! - ADR-0001: EHT stores native SDK session references in its workspace index.
+//! - ADR-0002: EHT remembers the chosen Provider; the SDK currently cannot bind
+//!   a session to a specific Provider, so only the runtime's actual route runs.
+//! - ADR-0004: Plan Mode configures an allowlist on the next turn.
+//! - ADR-0015: EHT tools are per-session custom SDK tools, not home MCP servers.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
-use anyhow::{Result, bail};
+use anyhow::{Result, anyhow, bail};
+use jcode_sdk::{CreateSessionOptions, JcodeClient, SessionToolDefinition, ToolConfiguration};
 use opentelemetry::KeyValue;
-use opentelemetry::metrics::Counter;
+use opentelemetry::metrics::{Counter, Histogram};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
-use crate::event::StreamChunk;
-use crate::jcode::{self, JcodeRun, RunHandle};
+use crate::event::{StreamChunk, TurnAccumulator};
+use crate::jcode;
 use crate::plan_mode::{self, PlanDecision, PlanModeResult};
 use crate::session::{SessionStore, WorkspaceStore};
-use crate::tool_bridge::{self, ToolBridge};
 use crate::tools::{self, EhtTool, Question};
 use crate::types::{
     AUTO_PROVIDER, CapabilityFlags, GridBlock, JCODE_CAPABILITIES, ProviderId, ReasoningEffort,
     Session, SessionStatus, VisibilityCategory, VisibilityMode, VisibilitySettings, Workspace,
 };
+
+type JcodeConnector = Arc<dyn Fn() -> Result<JcodeClient> + Send + Sync>;
+
+const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const CANCEL_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
+const QUESTION_CONTINUATION_TIMEOUT: Duration = Duration::from_secs(110);
+const QUESTION_CONTINUATION_RESULT: &str = "The user has not answered yet. Call eht_question again with exactly the same arguments to keep waiting; do not ask again or proceed without the answer.";
 
 /// `eht.session.created`, created once against the global meter provider.
 static SESSIONS_CREATED: LazyLock<Counter<u64>> = LazyLock::new(|| {
@@ -48,6 +46,38 @@ static SESSIONS_CREATED: LazyLock<Counter<u64>> = LazyLock::new(|| {
         .with_description("Sessions created")
         .build()
 });
+
+static TURNS: LazyLock<Counter<u64>> = LazyLock::new(|| {
+    opentelemetry::global::meter("eht")
+        .u64_counter("eht.turn.count")
+        .with_description("Completed EHT turns")
+        .build()
+});
+static TURN_DURATION: LazyLock<Histogram<f64>> = LazyLock::new(|| {
+    opentelemetry::global::meter("eht")
+        .f64_histogram("eht.turn.duration")
+        .with_unit("s")
+        .with_description("EHT turn duration")
+        .build()
+});
+static TOOL_CALLS: LazyLock<Counter<u64>> = LazyLock::new(|| {
+    opentelemetry::global::meter("eht")
+        .u64_counter("eht.tool.calls")
+        .with_description("EHT custom tool calls")
+        .build()
+});
+static TOOL_DURATION: LazyLock<Histogram<f64>> = LazyLock::new(|| {
+    opentelemetry::global::meter("eht")
+        .f64_histogram("eht.tool.duration")
+        .with_unit("s")
+        .with_description("EHT custom tool duration")
+        .build()
+});
+
+fn record_turn_metrics(started_at: Instant) {
+    TURNS.add(1, &[]);
+    TURN_DURATION.record(started_at.elapsed().as_secs_f64(), &[]);
+}
 
 /// Push channel to the webview. The Tauri layer wraps every call in one
 /// `"eht://event"` emit; unit tests record the pairs.
@@ -63,12 +93,11 @@ pub trait EventSink: Send + Sync {
 pub struct ProviderView {
     pub id: ProviderId,
     pub display_name: String,
-    /// jcode's own words for why the Provider is (un)usable.
+    /// jcode auth status, including the SDK's provider-binding limitation.
     pub status: String,
     pub available: bool,
     pub capabilities: CapabilityFlags,
-    /// Copyable `jcode login` line for this Provider; empty for `auto`, which
-    /// delegates the choice to jcode and cannot be logged into directly.
+    /// Copyable `jcode login` line for this Provider; empty for `auto`.
     pub login_command: String,
 }
 
@@ -105,46 +134,222 @@ impl From<Session> for SessionView {
 }
 
 /// One `eht_question` awaiting the user's answer through the UI.
+#[derive(Clone)]
 struct PendingQuestion {
     request_id: String,
     session_id: String,
     session_ref: String,
     question: String,
     options: Option<Vec<String>>,
-    /// The bridge thread parked in `recv()`; `Err` rejects the tool call.
-    answer: Sender<Result<String, String>>,
+    answer: Arc<QuestionAnswer>,
 }
 
-/// One live turn. The generation counter makes a late terminal chunk from an
-/// interrupted turn harmless: only the turn still registered may transition
-/// the Session, so a turn can never settle twice.
+#[derive(Default)]
+struct QuestionAnswer {
+    value: Mutex<Option<Result<String, String>>>,
+    ready: Condvar,
+}
+
+impl QuestionAnswer {
+    fn complete(&self, value: Result<String, String>) -> bool {
+        let mut slot = lock(&self.value);
+        if slot.is_some() {
+            return false;
+        }
+        *slot = Some(value);
+        self.ready.notify_all();
+        true
+    }
+
+    fn wait_timeout(&self, timeout: Duration) -> Option<Result<String, String>> {
+        let slot = lock(&self.value);
+        let (mut slot, _) = self
+            .ready
+            .wait_timeout_while(slot, timeout, |value| value.is_none())
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        slot.take()
+    }
+
+    fn is_answered(&self) -> bool {
+        lock(&self.value).is_some()
+    }
+}
+
+/// Cancellation state for one SDK-driven turn.
+#[derive(Default)]
+struct RunControl {
+    state: Mutex<RunControlState>,
+    completed: Condvar,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum MessageState {
+    #[default]
+    NotSent,
+    Sending,
+    Sent,
+}
+
+#[derive(Default)]
+enum CancellationState {
+    #[default]
+    NotRequested,
+    Requested {
+        deadline: Instant,
+    },
+    Sent {
+        deadline: Instant,
+    },
+}
+
+#[derive(Default)]
+struct RunControlState {
+    cancellation: CancellationState,
+    message: MessageState,
+    completed: bool,
+    client: Option<JcodeClient>,
+    native_ref: Option<String>,
+}
+
+impl RunControl {
+    fn install(&self, client: JcodeClient, native_ref: String) {
+        let request = {
+            let mut state = lock(&self.state);
+            state.client = Some(client);
+            state.native_ref = Some(native_ref);
+            Self::take_cancel_request(&mut state)
+        };
+        Self::request_cancel(request);
+    }
+
+    fn send_message(&self, prompt: &str) -> Result<bool> {
+        let (client, native_ref) = {
+            let mut state = lock(&self.state);
+            if !matches!(&state.cancellation, CancellationState::NotRequested) {
+                return Ok(false);
+            }
+            if state.message != MessageState::NotSent {
+                bail!("SDK session already received a message for this turn");
+            }
+            let (Some(client), Some(native_ref)) = (state.client.clone(), state.native_ref.clone())
+            else {
+                bail!("SDK session was not attached before sending the prompt");
+            };
+            state.message = MessageState::Sending;
+            (client, native_ref)
+        };
+        let result = client.send_message(&native_ref, prompt, Vec::new(), None);
+        let request = {
+            let mut state = lock(&self.state);
+            state.message = if result.is_ok() {
+                MessageState::Sent
+            } else {
+                MessageState::NotSent
+            };
+            Self::take_cancel_request(&mut state)
+        };
+        Self::request_cancel(request);
+        result?;
+        Ok(true)
+    }
+
+    fn cancel(&self) {
+        let request = {
+            let mut state = lock(&self.state);
+            if state.completed {
+                return;
+            }
+            if matches!(&state.cancellation, CancellationState::NotRequested) {
+                state.cancellation = CancellationState::Requested {
+                    deadline: Instant::now() + CANCEL_SETTLE_TIMEOUT,
+                };
+            }
+            Self::take_cancel_request(&mut state)
+        };
+        Self::request_cancel(request);
+    }
+
+    fn is_cancelled(&self) -> bool {
+        !matches!(
+            &lock(&self.state).cancellation,
+            CancellationState::NotRequested
+        )
+    }
+
+    fn cancellation_expired(&self) -> bool {
+        match &lock(&self.state).cancellation {
+            CancellationState::NotRequested => false,
+            CancellationState::Requested { deadline } | CancellationState::Sent { deadline } => {
+                Instant::now() >= *deadline
+            }
+        }
+    }
+
+    fn wait_for_completion(&self, timeout: Duration) -> bool {
+        let state = lock(&self.state);
+        let (state, _) = self
+            .completed
+            .wait_timeout_while(state, timeout, |state| !state.completed)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        state.completed
+    }
+
+    fn complete(&self) {
+        lock(&self.state).completed = true;
+        self.completed.notify_all();
+    }
+
+    fn take_cancel_request(state: &mut RunControlState) -> Option<(JcodeClient, String)> {
+        if state.message != MessageState::Sent {
+            return None;
+        }
+        let deadline = match &state.cancellation {
+            CancellationState::Requested { deadline } => *deadline,
+            CancellationState::NotRequested | CancellationState::Sent { .. } => return None,
+        };
+        let request = Some((state.client.clone()?, state.native_ref.clone()?));
+        state.cancellation = CancellationState::Sent { deadline };
+        request
+    }
+
+    fn request_cancel(request: Option<(JcodeClient, String)>) {
+        let Some((client, native_ref)) = request else {
+            return;
+        };
+        if let Err(error) = std::thread::Builder::new()
+            .name("eht-jcode-cancel".to_string())
+            .spawn(move || {
+                if let Err(error) = client.cancel(&native_ref) {
+                    tracing::warn!(%error, session_ref = %native_ref, "jcode SDK cancellation failed");
+                }
+            })
+        {
+            tracing::warn!(%error, "could not start jcode SDK cancellation request");
+        }
+    }
+}
+
+/// One active turn, keyed by its EHT Session id.
 struct ActiveRun {
     turn: u64,
-    handle: RunHandle,
+    control: Arc<RunControl>,
+    started_at: Instant,
 }
 
-/// State shared between the public API and the tool-bridge handler threads.
-/// The handlers are built before the [`ToolBridge`] exists, so they capture
-/// this instead of the [`EhtApp`] that owns the bridge (no reference cycle).
+/// State shared between the public API and the SDK event worker.
 struct Inner {
     sink: Arc<dyn EventSink>,
-    /// Set once the bridge is listening; every turn passes it to the child.
-    socket: OnceLock<PathBuf>,
-    /// Both stores are internally synchronized (`&self` methods), so they are
-    /// held directly rather than behind another mutex.
+    connect: JcodeConnector,
     sessions: SessionStore,
     workspaces: WorkspaceStore,
     pending: Mutex<HashMap<String, PendingQuestion>>,
     runs: Mutex<HashMap<String, ActiveRun>>,
-    /// Plan Mode toggle per Session id; read when the next turn's argv is built.
     plan_modes: Mutex<HashMap<String, bool>>,
     visibility: Mutex<VisibilitySettings>,
     turn_seq: AtomicU64,
 }
 
 /// Locks a mutex, adopting the guarded value when a previous holder panicked.
-/// EHT's invariants live in the stores' own files, so a poisoned in-memory map
-/// is still the best available state — failing every later call is worse.
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
@@ -158,6 +363,16 @@ fn require_arg<'a>(name: &str, value: &'a str) -> Result<&'a str> {
         bail!("{name}: argument must be a non-empty string");
     }
     Ok(value)
+}
+
+fn require_session_tools(client: &JcodeClient) -> Result<()> {
+    if !client.supports("session_tools") {
+        bail!(
+            "the connected jcode API bridge `{}` does not advertise `session_tools`; the SDK handshake identifies the API bridge, not the underlying daemon build. Run `jcode server reload` to restart the shared daemon from the installed binary, then relaunch EHT",
+            client.server
+        );
+    }
+    Ok(())
 }
 
 impl Inner {
@@ -183,84 +398,85 @@ impl Inner {
         Ok(())
     }
 
-    /// ADR-0012: an MCP `tools/call` carries no session, so an unattributed
-    /// call is attributed to the only Session mid-turn. Zero or several active
-    /// Sessions make attribution a guess, so the call is refused instead.
-    fn sole_active_session(&self) -> Result<Session, String> {
-        let mut active = self.sessions.list().into_iter().filter(|s| {
-            matches!(
-                s.status,
-                SessionStatus::Running | SessionStatus::WaitingForInput
-            )
-        });
-        let Some(first) = active.next() else {
-            return Err("eht tool call: no active session to attribute this call to".to_string());
+    fn session_ref(&self, session_id: &str) -> String {
+        self.sessions
+            .get(session_id)
+            .map_or_else(String::new, |session| session.native_ref)
+    }
+
+    /// Waits for an answer in bounded SDK callback slices so the model can
+    /// re-enter the same pending question before jcode expires its callback.
+    fn ask_question(&self, session_id: &str, q: Question) -> Result<String, String> {
+        self.ask_question_with_timeout(session_id, q, QUESTION_CONTINUATION_TIMEOUT)
+    }
+
+    fn ask_question_with_timeout(
+        &self,
+        session_id: &str,
+        q: Question,
+        timeout: Duration,
+    ) -> Result<String, String> {
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| format!("eht_question: unknown session {session_id}"))?;
+        let question = q.question;
+        let options = q.options;
+        let (pending, created) = {
+            let mut questions = lock(&self.pending);
+            if let Some(existing) = questions
+                .values()
+                .find(|pending| pending.session_id == session_id)
+            {
+                if existing.question != question || existing.options != options {
+                    return Err(
+                        "eht_question: repeat the pending question with identical arguments"
+                            .to_string(),
+                    );
+                }
+                (existing.clone(), false)
+            } else {
+                let pending = PendingQuestion {
+                    request_id: uuid::Uuid::new_v4().to_string(),
+                    session_id: session_id.to_string(),
+                    session_ref: session.native_ref,
+                    question: question.clone(),
+                    options: options.clone(),
+                    answer: Arc::default(),
+                };
+                questions.insert(pending.request_id.clone(), pending.clone());
+                (pending, true)
+            }
         };
-        let Some(_) = active.next() else {
-            return Ok(first);
-        };
-        Err(format!(
-            "eht tool call: {} active sessions; cannot attribute this call",
-            2 + active.count()
-        ))
-    }
 
-    fn sole_active_session_ref(&self) -> Result<String, String> {
-        self.sole_active_session().map(|session| session.native_ref)
-    }
-
-    /// Attribution for the tools whose callback has no error channel
-    /// (`eht_html`, `eht_plan`). Their output is still rendered — exactly as
-    /// the Deno shell did with an `undefined` sessionRef — because dropping
-    /// model output on the floor is worse than an unkeyed panel.
-    fn attribution(&self) -> Value {
-        self.sole_active_session_ref()
-            .map_or(Value::Null, Value::String)
-    }
-
-    /// Blocks the calling bridge thread until the user answers, or until
-    /// [`EhtApp::shutdown`] rejects the question.
-    fn ask_question(&self, q: Question) -> Result<String, String> {
-        // Unlike eht_html, a question that cannot be attributed can never be
-        // answered: nothing would flip back out of WaitingForInput.
-        let session = self.sole_active_session()?;
-        let session_id = session.id.clone();
-        let session_ref = session.native_ref.clone();
-        let request_id = uuid::Uuid::new_v4().to_string();
-        let (answer_tx, answer_rx) = std::sync::mpsc::channel();
-
-        self.set_status(&session_id, SessionStatus::WaitingForInput)
-            .map_err(|error| error.to_string())?;
-        let payload = question_payload(
-            &request_id,
-            &session_id,
-            &session_ref,
-            &q.question,
-            q.options.as_ref(),
-        );
-        lock(&self.pending).insert(
-            request_id.clone(),
-            PendingQuestion {
-                request_id,
+        if created {
+            if let Err(error) = self.set_status(session_id, SessionStatus::WaitingForInput) {
+                lock(&self.pending).remove(&pending.request_id);
+                return Err(error.to_string());
+            }
+            let payload = question_payload(
+                &pending.request_id,
                 session_id,
-                session_ref,
-                question: q.question,
-                options: q.options,
-                answer: answer_tx,
-            },
-        );
-        self.sink.emit("tool.question", payload);
+                &pending.session_ref,
+                &pending.question,
+                pending.options.as_ref(),
+            );
+            self.sink.emit("tool.question", payload);
+        }
 
-        // No lock is held here: the user may take minutes.
-        answer_rx.recv().map_err(|_| {
-            "eht_question: the app stopped before the question was answered".to_string()
-        })?
+        match pending.answer.wait_timeout(timeout) {
+            Some(result) => {
+                lock(&self.pending).remove(&pending.request_id);
+                result
+            }
+            None => Ok(QUESTION_CONTINUATION_RESULT.to_string()),
+        }
     }
 
     fn reject_pending_question(&self, pending: &PendingQuestion) {
-        let _ = pending
+        pending
             .answer
-            .send(Err("eht_question: cancelled".to_string()));
+            .complete(Err("eht_question: cancelled".to_string()));
         self.sink.emit(
             "tool.question.cancelled",
             json!({
@@ -269,20 +485,6 @@ impl Inner {
                 "sessionRef": pending.session_ref,
             }),
         );
-    }
-
-    fn cancel_question(&self, request_id: &str, status: SessionStatus) -> bool {
-        let pending = lock(&self.pending).remove(request_id);
-        let Some(pending) = pending else {
-            return false;
-        };
-        if let Some(session) = self.sessions.get(&pending.session_id)
-            && session.status == SessionStatus::WaitingForInput
-        {
-            let _ = self.set_status(&pending.session_id, status);
-        }
-        self.reject_pending_question(&pending);
-        true
     }
 
     fn cancel_questions_for_session(&self, session_id: &str, status: SessionStatus) -> usize {
@@ -313,41 +515,126 @@ impl Inner {
         count
     }
 
-    /// Consumes one turn's chunks. `turn` guards every transition so an
-    /// interrupted turn cannot settle the Session a second time.
-    fn pump(&self, session_id: &str, turn: u64, chunks: &Receiver<StreamChunk>) {
-        let mut native_ref = self
-            .sessions
-            .get(session_id)
-            .map_or_else(String::new, |s| s.native_ref);
+    fn execute_custom_tool(
+        client: &JcodeClient,
+        expected_session: &str,
+        tools: &[EhtTool],
+        session_id: &str,
+        call_id: &str,
+        name: &str,
+        input: Value,
+    ) -> Result<()> {
+        let started_at = Instant::now();
+        let span = tracing::info_span!(
+            "jcode.sdk.tool_call",
+            session_ref = %session_id,
+            call_id,
+            tool = name,
+        );
+        TOOL_CALLS.add(1, &[]);
+        let result = span.in_scope(|| {
+            if session_id != expected_session {
+                Err(format!(
+                    "custom tool call for unexpected session {session_id}"
+                ))
+            } else if let Some(tool) = tools.iter().find(|tool| tool.name == name) {
+                (tool.handler)(input)
+            } else {
+                Err(format!("unknown EHT custom tool: {name}"))
+            }
+        });
+        TOOL_DURATION.record(started_at.elapsed().as_secs_f64(), &[]);
+        let (output, error) = match result {
+            Ok(output) => (output.to_string(), None),
+            Err(error) => (String::new(), Some(error)),
+        };
+        client.submit_tool_result(session_id, call_id, &output, error)?;
+        Ok(())
+    }
+
+    /// Consumes one session's SDK event stream on the turn's worker thread.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the event pump consumes one turn's complete SDK context"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "all turn event transitions stay together in stream order"
+    )]
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "owning the SDK stream unsubscribes when the pump exits"
+    )]
+    fn pump(
+        &self,
+        session_id: &str,
+        turn: u64,
+        control: &RunControl,
+        client: &JcodeClient,
+        native_ref: &str,
+        events: jcode_sdk::EventStream,
+        tools: &[EhtTool],
+    ) {
         let mut settled = false;
         let mut emitted_user_output = false;
+        let mut accumulator = TurnAccumulator::default();
 
-        for chunk in chunks {
+        loop {
             if !self.is_current_turn(session_id, turn) {
                 break;
             }
+            if control.cancellation_expired() {
+                settled = self.fail_turn(
+                    session_id,
+                    turn,
+                    native_ref,
+                    "jcode did not stop the Session before the cancellation deadline",
+                );
+                break;
+            }
+            let event = match events.next_timeout(EVENT_POLL_INTERVAL) {
+                Some(event) => event,
+                None if client.is_closed() => {
+                    settled = self.fail_turn(
+                        session_id,
+                        turn,
+                        native_ref,
+                        "jcode event stream ended before a terminal turn event",
+                    );
+                    break;
+                }
+                None => continue,
+            };
+            let Some(chunk) = accumulator.push(event) else {
+                continue;
+            };
             match chunk {
-                StreamChunk::Session(id) => {
-                    if id != native_ref {
-                        match self.sessions.set_native_ref(session_id, &id) {
-                            Ok(_) => {
-                                native_ref = id;
-                                self.emit_sessions();
-                            }
-                            Err(error) => {
-                                tracing::error!(%error, "could not persist the jcode session reference");
-                                settled = self.fail_turn(
-                                    session_id,
-                                    turn,
-                                    &native_ref,
-                                    &format!(
-                                        "could not persist the jcode session reference: {error}"
-                                    ),
-                                );
-                                break;
-                            }
+                StreamChunk::ToolCall {
+                    session_id: tool_session,
+                    call_id,
+                    name,
+                    input,
+                } => {
+                    if let Err(error) = Self::execute_custom_tool(
+                        client,
+                        native_ref,
+                        tools,
+                        &tool_session,
+                        &call_id,
+                        &name,
+                        input,
+                    ) {
+                        if control.is_cancelled() {
+                            tracing::debug!(%error, "ignoring custom tool failure during cancellation");
+                            continue;
                         }
+                        settled = self.fail_turn(
+                            session_id,
+                            turn,
+                            native_ref,
+                            &format!("could not return the custom tool result: {error}"),
+                        );
+                        break;
                     }
                 }
                 StreamChunk::Delta { category, text } => {
@@ -362,9 +649,6 @@ impl Inner {
                     );
                 }
                 StreamChunk::Done(text) => {
-                    // `done` repeats the full turn text the deltas already
-                    // streamed. A provider may omit deltas, though, so expose
-                    // the authoritative text once in that case.
                     if !emitted_user_output && !text.is_empty() {
                         self.sink.emit(
                             "stream",
@@ -380,7 +664,7 @@ impl Inner {
                         Err(error) => {
                             tracing::error!(%error, "could not persist the terminal Session status");
                             self.emit_stream_error(
-                                &native_ref,
+                                native_ref,
                                 format!("could not persist the terminal Session status: {error}"),
                             );
                             settled = true;
@@ -389,13 +673,18 @@ impl Inner {
                     break;
                 }
                 StreamChunk::Error(message) => {
-                    self.emit_stream_error(&native_ref, message);
-                    match self.finish_turn(session_id, turn, SessionStatus::Error) {
+                    let status = if control.is_cancelled() {
+                        SessionStatus::Idle
+                    } else {
+                        self.emit_stream_error(native_ref, message);
+                        SessionStatus::Error
+                    };
+                    match self.finish_turn(session_id, turn, status) {
                         Ok(done) => settled = done,
                         Err(error) => {
                             tracing::error!(%error, "could not persist the terminal Session status");
                             self.emit_stream_error(
-                                &native_ref,
+                                native_ref,
                                 format!("could not persist the terminal Session status: {error}"),
                             );
                             settled = true;
@@ -406,16 +695,16 @@ impl Inner {
             }
         }
 
-        if !settled {
-            // The child exited without a terminal chunk (killed, crashed).
-            // `finish_turn` is a no-op when `interrupt` already settled it.
-            if let Err(error) = self.finish_turn(session_id, turn, SessionStatus::Idle) {
-                tracing::error!(%error, "could not persist the terminal Session status");
-                self.emit_stream_error(
-                    &native_ref,
-                    format!("could not persist the terminal Session status: {error}"),
-                );
-            }
+        if !settled
+            && self.is_current_turn(session_id, turn)
+            && !self.fail_turn(
+                session_id,
+                turn,
+                native_ref,
+                "jcode event stream ended before a terminal turn event",
+            )
+        {
+            tracing::warn!(session_id, turn, "turn ended after it was retired");
         }
     }
 
@@ -450,9 +739,12 @@ impl Inner {
         let Some(active) = self.retire_run(session_id, turn) else {
             return false;
         };
-        active.handle.cancel();
+        active.control.cancel();
         self.emit_stream_error(session_ref, message);
-        if let Err(error) = self.set_status(session_id, SessionStatus::Error) {
+        record_turn_metrics(active.started_at);
+        let status_result = self.set_status(session_id, SessionStatus::Error);
+        active.control.complete();
+        if let Err(error) = status_result {
             self.emit_stream_error(
                 session_ref,
                 format!("{message}; could not persist the terminal Session status: {error}"),
@@ -462,16 +754,18 @@ impl Inner {
     }
 
     fn finish_turn(&self, session_id: &str, turn: u64, status: SessionStatus) -> Result<bool> {
-        if self.retire_run(session_id, turn).is_none() {
+        let Some(active) = self.retire_run(session_id, turn) else {
             return Ok(false);
-        }
-        self.set_status(session_id, status)?;
+        };
+        record_turn_metrics(active.started_at);
+        let status_result = self.set_status(session_id, status);
+        active.control.complete();
+        status_result?;
         Ok(true)
     }
 }
 
-/// `tool.question` payload; `options` is omitted (not null) when absent, as
-/// the Deno shell's `undefined` field was.
+/// `tool.question` payload; `options` is omitted when absent.
 fn question_payload(
     request_id: &str,
     session_id: &str,
@@ -494,52 +788,36 @@ fn question_payload(
 /// `&self` and is safe to call from any thread.
 pub struct EhtApp {
     inner: Arc<Inner>,
-    /// Lives for the app's lifetime: `Drop` unlinks the socket, and jcode
-    /// children resolve it from `EHT_TOOL_SOCKET`. `None` only in unit tests,
-    /// which exercise the tool handlers without a child process.
-    _bridge: Option<ToolBridge>,
 }
 
-/// The Tauri layer shares one app across every command thread and the bridge
-/// handler threads, so this must hold.
+/// The Tauri layer shares one app across command threads and the SDK event
+/// worker threads, so this must hold.
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<EhtApp>();
 };
 
 impl EhtApp {
-    /// Verifies the jcode CLI, registers the MCP bridge in jcode's own home
-    /// and starts the tool bridge that serves EHT's three tools.
+    /// Connects to the user's shared jcode SDK runtime. Startup requires the
+    /// API bridge to advertise the `session_tools` capability.
     ///
     /// # Errors
     ///
-    /// Returns an error when the jcode home cannot be resolved, the `jcode`
-    /// binary is missing or older than the 0.84.0 floor, the `mcp.json`
-    /// registration cannot be written, or the tool-bridge socket cannot be
-    /// bound.
+    /// Returns an error when the shared runtime cannot connect or its API
+    /// bridge lacks `session_tools`.
     pub fn new(sink: Arc<dyn EventSink>) -> Result<Self> {
-        jcode::check_version()?;
-        ToolBridge::ensure_registration(&jcode::home()?)?;
-
-        let inner = Arc::new(Inner::new(sink));
-        let cancellation = Arc::clone(&inner);
-        let bridge = ToolBridge::start_with_cancel(
-            build_tools(&inner),
-            Arc::new(move |request_id| {
-                cancellation.cancel_question(&request_id, SessionStatus::Running);
-            }),
-        )?;
-        // OnceLock: the socket path is fixed for the app's lifetime.
-        let _ = inner.socket.set(bridge.socket_path().to_path_buf());
+        let connect: JcodeConnector = Arc::new(jcode::connect_shared_runtime);
+        let client = connect()?;
+        require_session_tools(&client)?;
+        drop(client);
         Ok(Self {
-            inner,
-            _bridge: Some(bridge),
+            inner: Arc::new(Inner::new(sink, connect)),
         })
     }
 
     /// Provider picker rows: `auto` first, then the Providers jcode reports as
-    /// authenticated, then the rest. Capabilities are the fixed jcode set
-    /// (ADR-0011).
+    /// authenticated, then the rest. Capability flags describe the SDK-backed
+    /// features and preserved UI contract (ADR-0015).
     #[must_use]
     pub fn list_providers(&self) -> Vec<ProviderView> {
         let statuses = match jcode::auth_status() {
@@ -579,7 +857,14 @@ impl EhtApp {
                     .map(|p| ProviderView {
                         id: p.id.clone(),
                         display_name: p.display_name.clone(),
-                        status: p.status.clone(),
+                        status: if p.available {
+                            format!(
+                                "{}; jcode-sdk cannot bind a new session to this Provider",
+                                p.status
+                            )
+                        } else {
+                            p.status.clone()
+                        },
                         available: p.available,
                         capabilities: JCODE_CAPABILITIES,
                         login_command: format!("{} login {}", jcode::binary(), p.id),
@@ -633,15 +918,18 @@ impl EhtApp {
             .collect()
     }
 
-    /// Creates a Session bound for life to `provider` (ADR-0002). The jcode
-    /// session id is minted by the first turn, so `native_ref` starts empty.
+    /// Creates a persistent SDK Session in the shared jcode runtime. EHT keeps
+    /// the returned native session id so it remains attachable after restart.
+    ///
+    /// Provider authentication is checked by the retained `auth status` CLI
+    /// probe. The SDK currently has no request field that binds a session to
+    /// the selected Provider; EHT reports a route mismatch before sending.
     ///
     /// # Errors
     ///
-    /// Returns an error for blank arguments, an unknown or unauthenticated
-    /// Provider (with the `jcode login` command that fixes it), project-local
-    /// `.jcode/mcp.json`, `.mcp.json`, or `.claude/mcp.json` files that shadow
-    /// EHT's `eht` MCP server (ADR-0012), or unwritable Session indexes.
+    /// Returns an error for invalid arguments, an unavailable Provider, an
+    /// unsupported session-tools capability, SDK session creation failure, or
+    /// an unwritable EHT session index.
     #[tracing::instrument(level = "info", skip(self), err(Display))]
     pub fn create_session(&self, provider: &str, workspace_path: &str) -> Result<SessionView> {
         let provider = require_arg("createSession provider", provider)?;
@@ -652,7 +940,6 @@ impl EhtApp {
             bail!("createSession: unknown provider \"{provider}\"");
         };
         if !view.available {
-            // `auto` carries no login line: jcode, not the user, picks there.
             let fix = if view.login_command.is_empty() {
                 String::new()
             } else {
@@ -665,40 +952,48 @@ impl EhtApp {
         }
 
         let workspace = self.inner.workspaces.open(workspace_path)?;
-        // A project-local MCP server also named "eht" would silently replace
-        // EHT's tools; fail before any turn can lose them.
-        tool_bridge::check_project_config(workspace.as_path())?;
-        let session = self.inner.sessions.create(provider, &workspace, "")?;
+        let client = (self.inner.connect)()?;
+        require_session_tools(&client)?;
+        let native_session =
+            client.create_session(Some(workspace.path.to_string_lossy().into_owned()))?;
+        let session =
+            self.inner
+                .sessions
+                .create(provider, &workspace, &native_session.session_id)?;
         self.inner.emit_sessions();
         SESSIONS_CREATED.add(1, &[KeyValue::new("provider", provider.to_string())]);
-        tracing::info!(session_id = %session.id, "session created");
+        tracing::info!(session_id = %session.id, native_ref = %session.native_ref, "SDK session created");
         Ok(SessionView::from(session))
     }
 
-    /// ADR-0001 native passthrough: jcode resumes from
-    /// `<jcode home>/sessions/<native_ref>.json`, which the next turn requests
-    /// with `--resume`. Resuming therefore only has to re-surface the Session.
+    /// Attaches to the native SDK session before exposing it as resumed. Existing
+    /// CLI-created native refs are passed through unchanged; incompatible refs
+    /// surface the SDK attach error rather than being silently replaced.
     ///
     /// # Errors
     ///
-    /// Returns an error for a blank or unknown Session id.
-    #[tracing::instrument(level = "info", skip(self), err(Display))]
+    /// Returns an error for a blank or unknown Session id, or when the native
+    /// session cannot be attached to the shared runtime.
     pub fn resume_session(&self, session_id: &str) -> Result<()> {
         let session_id = require_arg("resumeSession", session_id)?;
-        self.require_session(session_id)?;
+        let session = self.require_session(session_id)?;
+        if !session.native_ref.is_empty() {
+            let client = (self.inner.connect)()?;
+            client.attach_session(&session.native_ref)?;
+        }
         self.inner.emit_sessions();
         Ok(())
     }
 
-    /// Starts one turn and returns immediately; output arrives as `stream`
-    /// and `sessions` events.
+    /// Starts one SDK turn on a worker thread and returns immediately; output
+    /// arrives as `stream` and `sessions` events.
     ///
     /// # Errors
     ///
-    /// Returns an error for blank arguments, an unknown Session, or a jcode
-    /// child that cannot be spawned (missing binary, oversized prompt).
+    /// Returns an error for blank arguments, an unknown Session, a duplicate
+    /// live turn, or a persisted Fast-mode preference that the SDK cannot apply.
     #[tracing::instrument(
-        name = "turn",
+        name = "jcode.sdk.turn",
         level = "info",
         skip(self, text),
         fields(
@@ -713,37 +1008,18 @@ impl EhtApp {
         let session_id = require_arg("sendPrompt sessionId", session_id)?;
         let text = require_arg("sendPrompt text", text)?;
         let session = self.require_session(session_id)?;
+        if session.fast_mode {
+            bail!(
+                "Fast mode requires a per-turn service-tier API, which the jcode SDK does not expose; disable it before sending a prompt"
+            );
+        }
         span.record("provider", session.provider.as_str());
         span.record("model", session.model.as_deref().unwrap_or(""));
-        // A loaded Session may outlive changes to its Workspace. Recheck the
-        // project-local MCP files before every turn so EHT's bridge cannot be
-        // shadowed after Session creation.
-        tool_bridge::check_project_config(&session.workspace.path)?;
         let plan_mode = lock(&self.inner.plan_modes)
             .get(&session.id)
             .copied()
             .unwrap_or(false);
-        let run = JcodeRun {
-            prompt: text.to_string(),
-            cwd: session.workspace.path.clone(),
-            provider: (session.provider != AUTO_PROVIDER).then(|| session.provider.clone()),
-            model: session.model.clone(),
-            resume: (!session.native_ref.is_empty()).then(|| session.native_ref.clone()),
-            plan_mode,
-            fast_mode: session.fast_mode,
-            reasoning_effort: session.reasoning_effort,
-            tool_socket: self
-                .inner
-                .socket
-                .get()
-                .cloned()
-                .unwrap_or_else(PathBuf::new),
-        };
 
-        // Keep the check, status transition, spawn and registration under one
-        // lock. A second command cannot pass the check while the first turn is
-        // being wired, and tool calls can attribute to this Session before the
-        // child starts.
         let mut runs = lock(&self.inner.runs);
         if runs.contains_key(&session.id) {
             bail!("Session {} already has a running turn", session.id);
@@ -751,57 +1027,95 @@ impl EhtApp {
         let turn = self.inner.turn_seq.fetch_add(1, Ordering::Relaxed) + 1;
         span.record("turn", turn);
         self.inner.set_status(&session.id, SessionStatus::Running)?;
-        let (handle, chunks) = match jcode::spawn_run(run) {
-            Ok(run) => run,
-            Err(error) => {
-                if let Err(status_error) = self.inner.set_status(&session.id, SessionStatus::Idle) {
-                    return Err(error.context(format!(
-                        "could not restore the Session to idle after spawn failure: {status_error}"
-                    )));
-                }
-                return Err(error);
-            }
-        };
-        runs.insert(session.id.clone(), ActiveRun { turn, handle });
+        let control = Arc::new(RunControl::default());
+        let started_at = Instant::now();
+        runs.insert(
+            session.id.clone(),
+            ActiveRun {
+                turn,
+                control: Arc::clone(&control),
+                started_at,
+            },
+        );
         drop(runs);
 
         let inner = Arc::clone(&self.inner);
         let id = session.id.clone();
+        let cleanup_id = session.id.clone();
+        let prompt = text.to_string();
         let pump_span = span.clone();
-        std::thread::spawn(move || pump_span.in_scope(|| inner.pump(&id, turn, &chunks)));
+        if let Err(error) = std::thread::Builder::new()
+            .name(format!("eht-jcode-turn-{turn}"))
+            .spawn(move || {
+                pump_span.in_scope(|| {
+                    let result =
+                        drive_turn(&inner, &id, turn, &session, &prompt, plan_mode, &control);
+                    if let Err(error) = result
+                        && inner.is_current_turn(&id, turn)
+                    {
+                        let native_ref = inner.session_ref(&id);
+                        inner.fail_turn(&id, turn, &native_ref, &format!("{error:#}"));
+                    }
+                });
+            })
+        {
+            let run = lock(&self.inner.runs).remove(&cleanup_id);
+            if let Some(run) = run {
+                record_turn_metrics(run.started_at);
+                run.control.cancel();
+            }
+            if let Err(status_error) = self.inner.set_status(&cleanup_id, SessionStatus::Idle) {
+                return Err(anyhow!(error).context(format!(
+                    "could not restore the Session to idle after worker spawn failure: {status_error}"
+                )));
+            }
+            return Err(error.into());
+        }
         tracing::info!("turn started");
         Ok(())
     }
 
-    /// Kills the live turn's process group and settles the Session. A Session
-    /// that is not mid-turn is left alone.
+    /// Requests cancellation through the SDK and waits for the daemon to
+    /// release the session before making it available for another turn.
     ///
     /// # Errors
     ///
-    /// Returns an error for a blank or unknown Session id.
+    /// Returns an error for a blank or unknown Session id, or if the jcode
+    /// runtime does not stop the turn before the cancellation deadline.
     #[tracing::instrument(level = "info", skip(self), err(Display))]
     pub fn interrupt(&self, session_id: &str) -> Result<()> {
         let session_id = require_arg("interrupt", session_id)?;
         let session = self.require_session(session_id)?;
-        // Drop the map lock before killing: cancel() waits on the child.
-        let run = lock(&self.inner.runs).remove(&session.id);
+        let control = lock(&self.inner.runs)
+            .get(&session.id)
+            .map(|run| Arc::clone(&run.control));
+        let Some(control) = control else {
+            self.inner
+                .cancel_questions_for_session(&session.id, SessionStatus::Idle);
+            return Ok(());
+        };
+
+        control.cancel();
         let cancelled_questions = self
             .inner
-            .cancel_questions_for_session(&session.id, SessionStatus::Idle);
-        if let Some(run) = run {
-            tracing::info!(cancelled_questions, "interrupting running turn");
-            run.handle.cancel();
-            if cancelled_questions == 0 {
-                self.inner.set_status(&session.id, SessionStatus::Idle)?;
-            }
+            .cancel_questions_for_session(&session.id, SessionStatus::Running);
+        tracing::info!(cancelled_questions, "interrupting SDK session turn");
+        if !control.wait_for_completion(CANCEL_SETTLE_TIMEOUT + Duration::from_secs(1)) {
+            bail!("timed out waiting for jcode to release the Session after cancellation");
+        }
+        if self
+            .inner
+            .sessions
+            .get(&session.id)
+            .is_some_and(|session| session.status == SessionStatus::Error)
+        {
+            bail!("jcode did not stop the Session cleanly; it is marked Error");
         }
         Ok(())
     }
 
-    /// ADR-0004: toggles Plan Mode for one Session. jcode has no live
-    /// switch — the flag shapes the **next** turn's argv (`--tool-profile
-    /// minimal` plus `--disabled-tools`), so a turn already running is
-    /// unaffected.
+    /// ADR-0004: Plan Mode configures the next turn's SDK tool allowlist; a
+    /// running turn is unaffected.
     ///
     /// # Errors
     ///
@@ -824,8 +1138,7 @@ impl EhtApp {
         Ok(result)
     }
 
-    /// Selects the model for this Session. jcode re-reads `-m` per turn, so
-    /// the switch takes effect on the next turn.
+    /// Selects the model for the next turn through the SDK's session API.
     ///
     /// # Errors
     ///
@@ -841,14 +1154,15 @@ impl EhtApp {
         Ok(())
     }
 
-    /// Sets Fast mode and reasoning effort for this Session's next turn.
+    /// Sets supported session preferences for the next SDK turn.
     ///
-    /// Both values are persisted in one store mutation; a live child keeps its
-    /// original environment and observes changes only when the next turn starts.
+    /// The SDK does not expose per-turn `OpenAI` service-tier configuration, so
+    /// Fast mode is rejected rather than silently ignored.
     ///
     /// # Errors
     ///
-    /// Returns an error for a blank or unknown Session id, or a failed index write.
+    /// Returns an error for a blank or unknown Session id, unsupported Fast
+    /// mode, or a failed index write.
     #[tracing::instrument(level = "debug", skip(self), err(Display))]
     pub fn set_run_options(
         &self,
@@ -857,6 +1171,17 @@ impl EhtApp {
         reasoning_effort: Option<ReasoningEffort>,
     ) -> Result<SessionView> {
         let session_id = require_arg("setRunOptions sessionId", session_id)?;
+        let current = self.require_session(session_id)?;
+        if fast_mode {
+            bail!(
+                "Fast mode requires a per-turn service-tier API, which the jcode SDK does not expose"
+            );
+        }
+        if current.reasoning_effort.is_some() && reasoning_effort.is_none() {
+            bail!(
+                "the jcode SDK cannot clear a previously set reasoning-effort override; choose the explicit `none` effort instead"
+            );
+        }
         let session =
             self.inner
                 .sessions
@@ -865,28 +1190,33 @@ impl EhtApp {
         Ok(SessionView::from(session))
     }
 
-    /// Answers a pending `eht_question`, unblocking the bridge thread.
+    /// Stores an answer for the currently waiting callback, or buffers it
+    /// until the model makes its next continuation call.
     ///
     /// # Errors
     ///
-    /// Returns an error for a blank or unknown request id (already answered,
-    /// or rejected by [`EhtApp::shutdown`]).
+    /// Returns an error for a blank or unknown request id, or if the question
+    /// has already been answered or was rejected by [`EhtApp::shutdown`].
     pub fn answer_question(&self, request_id: &str, answer: &str) -> Result<()> {
         let request_id = require_arg("answerQuestion requestId", request_id)?;
-        let pending = lock(&self.inner.pending).remove(request_id);
+        let pending = lock(&self.inner.pending).get(request_id).cloned();
         let Some(pending) = pending else {
             bail!("Unknown question: {request_id}");
         };
-        // The model resumes work the moment it has the answer; jcode emits no
-        // status of its own until the turn ends.
+        if pending.answer.is_answered() {
+            bail!("Question already answered: {request_id}");
+        }
         if let Some(session) = self.inner.sessions.get(&pending.session_id)
             && session.status == SessionStatus::WaitingForInput
             && let Err(error) = self.inner.set_status(&session.id, SessionStatus::Running)
         {
+            lock(&self.inner.pending).remove(request_id);
             self.inner.reject_pending_question(&pending);
             return Err(error);
         }
-        let _ = pending.answer.send(Ok(answer.to_string()));
+        if !pending.answer.complete(Ok(answer.to_string())) {
+            bail!("Question already answered: {request_id}");
+        }
         Ok(())
     }
 
@@ -912,13 +1242,14 @@ impl EhtApp {
         }
         let replay: Vec<Value> = lock(&self.inner.pending)
             .iter()
-            .map(|(request_id, p)| {
+            .filter(|(_, pending)| !pending.answer.is_answered())
+            .map(|(request_id, pending)| {
                 question_payload(
                     request_id,
-                    &p.session_id,
-                    &p.session_ref,
-                    &p.question,
-                    p.options.as_ref(),
+                    &pending.session_id,
+                    &pending.session_ref,
+                    &pending.question,
+                    pending.options.as_ref(),
                 )
             })
             .collect();
@@ -927,17 +1258,21 @@ impl EhtApp {
         }
     }
 
-    /// Stops every live turn and rejects every pending question so no bridge
-    /// thread stays parked forever.
+    /// Stops every live SDK turn and rejects pending questions.
     pub fn shutdown(&self) {
-        let pending: Vec<PendingQuestion> =
-            lock(&self.inner.pending).drain().map(|(_, p)| p).collect();
-        for p in pending {
-            let _ = p.answer.send(Err("app shutting down".to_string()));
+        let pending: Vec<PendingQuestion> = lock(&self.inner.pending)
+            .drain()
+            .map(|(_, pending)| pending)
+            .collect();
+        for question in pending {
+            question
+                .answer
+                .complete(Err("app shutting down".to_string()));
         }
-        let runs: Vec<ActiveRun> = lock(&self.inner.runs).drain().map(|(_, r)| r).collect();
+        let runs: Vec<ActiveRun> = lock(&self.inner.runs).drain().map(|(_, run)| run).collect();
         for run in runs {
-            run.handle.cancel();
+            run.control.cancel();
+            record_turn_metrics(run.started_at);
         }
     }
 
@@ -947,8 +1282,7 @@ impl EhtApp {
         *lock(&self.inner.visibility)
     }
 
-    /// Overwrites the Visibility Mode of one category. Both arguments are
-    /// enum-typed, so the Deno shell's string validation is now the decoder's.
+    /// Overwrites the Visibility Mode of one category.
     pub fn set_visibility(&self, category: VisibilityCategory, mode: VisibilityMode) {
         lock(&self.inner.visibility).set_mode(category, mode);
     }
@@ -957,15 +1291,15 @@ impl EhtApp {
         self.inner
             .sessions
             .get(session_id)
-            .ok_or_else(|| anyhow::anyhow!("Unknown session: {session_id}"))
+            .ok_or_else(|| anyhow!("Unknown session: {session_id}"))
     }
 }
 
 impl Inner {
-    fn new(sink: Arc<dyn EventSink>) -> Self {
+    fn new(sink: Arc<dyn EventSink>, connect: JcodeConnector) -> Self {
         Self {
             sink,
-            socket: OnceLock::new(),
+            connect,
             sessions: SessionStore::new(),
             workspaces: WorkspaceStore::new(),
             pending: Mutex::new(HashMap::new()),
@@ -977,25 +1311,199 @@ impl Inner {
     }
 }
 
-/// EHT's three tools, wired to the shared state (ADR-0012). The bridge serves
-/// these to every jcode child for the app's lifetime.
-fn build_tools(inner: &Arc<Inner>) -> Vec<EhtTool> {
+const SDK_MINIMAL_TOOLS: &[&str] = &[
+    "bash",
+    "read",
+    "write",
+    "edit",
+    "replace",
+    "apply_patch",
+    "agentgrep",
+    "ls",
+];
+
+fn provider_matches_runtime(provider_id: &str, runtime_provider: &str) -> bool {
+    provider_id
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|ch| ch.to_ascii_lowercase())
+        .eq(runtime_provider
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .map(|ch| ch.to_ascii_lowercase()))
+}
+
+/// Configure session-local EHT tools. Plan Mode verifies its safe allowlist;
+/// ordinary turns inherit the runtime's default built-in inventory.
+fn configure_session_tools(
+    client: &JcodeClient,
+    native_ref: &str,
+    tools: &[EhtTool],
+    plan_mode: bool,
+) -> Result<()> {
+    let custom = tools
+        .iter()
+        .map(|tool| {
+            let parameters = tool
+                .input_schema
+                .as_object()
+                .cloned()
+                .ok_or_else(|| anyhow!("custom tool {} schema must be an object", tool.name))?;
+            Ok(SessionToolDefinition {
+                name: tool.name.clone(),
+                description: tool.description.clone(),
+                parameters,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let (enabled, disabled) = if plan_mode {
+        let available = client.list_tools(native_ref)?;
+        let mut names: Vec<String> = available
+            .iter()
+            .filter(|tool| SDK_MINIMAL_TOOLS.contains(&tool.name.as_str()))
+            .filter(|tool| !plan_mode::PLAN_MODE_DISABLED_TOOLS.contains(&tool.name.as_str()))
+            .map(|tool| tool.name.clone())
+            .collect();
+        names.extend(custom.iter().map(|tool| tool.name.clone()));
+        (
+            Some(names),
+            plan_mode::PLAN_MODE_DISABLED_TOOLS
+                .iter()
+                .map(|name| (*name).to_string())
+                .collect(),
+        )
+    } else {
+        (None, Vec::new())
+    };
+
+    client.configure_tools(
+        native_ref,
+        ToolConfiguration {
+            enabled,
+            disabled,
+            custom,
+        },
+    )?;
+    let effective = client.list_tools(native_ref)?;
+    let names: Vec<&str> = effective.iter().map(|tool| tool.name.as_str()).collect();
+    if let Some(tool) = tools
+        .iter()
+        .find(|tool| !names.contains(&tool.name.as_str()))
+    {
+        bail!(
+            "the jcode harness did not expose EHT custom tool {}",
+            tool.name
+        );
+    }
+    if plan_mode
+        && let Some(name) = plan_mode::PLAN_MODE_DISABLED_TOOLS
+            .iter()
+            .find(|name| names.contains(name))
+    {
+        bail!("Plan Mode configuration left mutating tool {name} enabled");
+    }
+    Ok(())
+}
+
+/// Attach/create, configure, and run one SDK turn. All blocking calls happen on
+/// the app's existing worker-thread boundary.
+fn drive_turn(
+    inner: &Arc<Inner>,
+    session_id: &str,
+    turn: u64,
+    session: &Session,
+    prompt: &str,
+    plan_mode: bool,
+    control: &Arc<RunControl>,
+) -> Result<()> {
+    let client = (inner.connect)()?;
+    require_session_tools(&client)?;
+
+    let (native_ref, events) = if session.native_ref.is_empty() {
+        let native = client.create_session_with_options(CreateSessionOptions {
+            working_dir: Some(session.workspace.path.to_string_lossy().into_owned()),
+            ..CreateSessionOptions::default()
+        })?;
+        let native_ref = native.session_id;
+        control.install(client.clone(), native_ref.clone());
+        inner.sessions.set_native_ref(session_id, &native_ref)?;
+        inner.emit_sessions();
+        let events = client.events(Some(&native_ref));
+        (native_ref, events)
+    } else {
+        let native_ref = session.native_ref.clone();
+        let events = client.events(Some(&native_ref));
+        control.install(client.clone(), native_ref.clone());
+        client.attach_session(&native_ref)?;
+        (native_ref, events)
+    };
+    if control.is_cancelled() {
+        inner.finish_turn(session_id, turn, SessionStatus::Idle)?;
+        return Ok(());
+    }
+
+    if let Some(model) = session.model.as_deref() {
+        client.set_model(&native_ref, model)?;
+    }
+    if let Some(effort) = session.reasoning_effort {
+        client.set_reasoning_effort(&native_ref, effort.as_str())?;
+    }
+    let runtime = client.get_runtime_info(&native_ref)?;
+    if session.provider != AUTO_PROVIDER
+        && let Some(actual) = runtime.provider.as_deref()
+        && !provider_matches_runtime(&session.provider, actual)
+    {
+        bail!(
+            "EHT selected Provider \"{}\", but the jcode SDK session is using \"{actual}\"; the SDK cannot bind a session to the selected Provider",
+            session.provider
+        );
+    }
+
+    let tools = build_tools(inner, session_id);
+    configure_session_tools(&client, &native_ref, &tools, plan_mode)?;
+    if !control.send_message(prompt)? {
+        inner.finish_turn(session_id, turn, SessionStatus::Idle)?;
+        return Ok(());
+    }
+
+    tracing::info!(session_id, turn, native_ref, "jcode SDK turn started");
+    inner.pump(
+        session_id,
+        turn,
+        control,
+        &client,
+        &native_ref,
+        events,
+        &tools,
+    );
+    Ok(())
+}
+
+/// Build EHT's session-scoped custom tool handlers.
+fn build_tools(inner: &Arc<Inner>, session_id: &str) -> Vec<EhtTool> {
     let html = Arc::clone(inner);
+    let html_session = session_id.to_string();
     let question = Arc::clone(inner);
+    let question_session = session_id.to_string();
     let plan = Arc::clone(inner);
+    let plan_session = session_id.to_string();
     vec![
         tools::html_tool(move |blocks: Vec<GridBlock>| {
             html.sink.emit(
                 "tool.html",
-                json!({ "sessionRef": html.attribution(), "blocks": blocks }),
+                json!({
+                    "sessionRef": html.session_ref(&html_session),
+                    "blocks": blocks
+                }),
             );
         }),
-        tools::question_tool(move |q: Question| question.ask_question(q)),
+        tools::question_tool(move |q: Question| question.ask_question(&question_session, q)),
         plan_mode::plan_tool(move |d: PlanDecision| {
             plan.sink.emit(
                 "tool.plan",
                 json!({
-                    "sessionRef": plan.attribution(),
+                    "sessionRef": plan.session_ref(&plan_session),
                     "title": d.title,
                     "html": d.html,
                     "options": d.options,
@@ -1010,29 +1518,21 @@ fn build_tools(inner: &Arc<Inner>) -> Vec<EhtTool> {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, reason = "test-only seams")]
 impl EhtApp {
-    /// Test seam: an app whose tool handlers are fully wired but which owns no
-    /// [`ToolBridge`], so no jcode child process is ever involved. The
-    /// production path in [`EhtApp::new`] is unchanged.
     fn new_for_tests(sink: Arc<dyn EventSink>) -> Self {
+        let connect: JcodeConnector = Arc::new(|| bail!("test has no SDK harness"));
         Self {
-            inner: Arc::new(Inner::new(sink)),
-            _bridge: None,
+            inner: Arc::new(Inner::new(sink, connect)),
         }
     }
 
-    #[cfg(unix)]
-    fn new_for_tests_with_bridge(sink: Arc<dyn EventSink>) -> Self {
-        let inner = Arc::new(Inner::new(sink));
-        let bridge = ToolBridge::start(build_tools(&inner)).unwrap();
-        let _ = inner.socket.set(bridge.socket_path().to_path_buf());
+    fn new_for_tests_with_client(sink: Arc<dyn EventSink>, client: JcodeClient) -> Self {
+        let connect: JcodeConnector = Arc::new(move || Ok(client.clone()));
         Self {
-            inner,
-            _bridge: Some(bridge),
+            inner: Arc::new(Inner::new(sink, connect)),
         }
     }
 
-    /// Test seam: a Session in a known status without going through jcode's
-    /// auth check.
+    /// Test seam: a Session in a known status without the CLI auth probe.
     fn seed_session(
         &self,
         workspace_path: &std::path::Path,
@@ -1050,10 +1550,10 @@ impl EhtApp {
         self.inner.sessions.set_status(&session.id, status).unwrap()
     }
 
-    fn tool(&self, name: &str) -> EhtTool {
-        build_tools(&self.inner)
+    fn tool(&self, name: &str, session_id: &str) -> EhtTool {
+        build_tools(&self.inner, session_id)
             .into_iter()
-            .find(|t| t.name == name)
+            .find(|tool| tool.name == name)
             .unwrap()
     }
 }
@@ -1063,10 +1563,6 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
-    #[cfg(unix)]
-    use std::io::{BufRead, BufReader, Write};
-    #[cfg(unix)]
-    use std::os::unix::net::UnixStream;
     use std::time::{Duration, Instant};
 
     #[derive(Default)]
@@ -1123,146 +1619,597 @@ mod tests {
         panic!("condition never became true");
     }
 
-    fn ask(app: &Arc<EhtApp>) -> std::thread::JoinHandle<Result<Value, String>> {
-        let tool = app.tool(tools::EHT_QUESTION_TOOL);
+    fn ask(app: &Arc<EhtApp>, session_id: &str) -> std::thread::JoinHandle<Result<Value, String>> {
+        let tool = app.tool(tools::EHT_QUESTION_TOOL, session_id);
         std::thread::spawn(move || {
             (tool.handler)(json!({ "question": "ship it?", "options": ["yes", "no"] }))
         })
     }
 
     #[cfg(unix)]
-    fn call_tool(socket: &std::path::Path, id: u64, name: &str, arguments: &Value) -> Value {
-        let stream = UnixStream::connect(socket).unwrap();
-        let mut writer = stream.try_clone().unwrap();
-        let frame = json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "tools/call",
-            "params": { "name": name, "arguments": arguments },
-        });
-        writer.write_all(frame.to_string().as_bytes()).unwrap();
-        writer.write_all(b"\n").unwrap();
-        writer.flush().unwrap();
-        stream.shutdown(std::net::Shutdown::Write).unwrap();
-        let mut reply = String::new();
-        BufReader::new(stream).read_line(&mut reply).unwrap();
-        serde_json::from_str(&reply).unwrap()
+    struct FakeHarness {
+        state: Arc<Mutex<FakeHarnessState>>,
+        client: Option<JcodeClient>,
+        server: Option<std::thread::JoinHandle<()>>,
+        _temp: tempfile::TempDir,
     }
 
-    #[test]
-    fn question_attribution_needs_exactly_one_active_session() {
-        let h = harness();
-        let tool = h.app.tool(tools::EHT_QUESTION_TOOL);
+    #[cfg(unix)]
+    #[derive(Default)]
+    struct FakeHarnessState {
+        configuration: Option<ToolConfiguration>,
+        effective_tools: Vec<String>,
+        sent_sessions: Vec<String>,
+        tool_results: Vec<(String, String, Option<String>)>,
+        attach_count: usize,
+        cancel_count: usize,
+        ignore_cancel_reply: bool,
+    }
 
-        // Zero active sessions: nothing could ever answer.
-        let err = (tool.handler)(json!({ "question": "q" })).unwrap_err();
-        assert!(err.contains("no active session"), "{err}");
+    #[cfg(unix)]
+    impl FakeHarness {
+        #[expect(
+            clippy::too_many_lines,
+            reason = "one in-process harness fixture drives the adapter's state transitions"
+        )]
+        fn start() -> Self {
+            use jcode_sdk::api::{
+                self, ApiEvent, ApiRequest, ClientFrame, ServerFrame, SessionInfo,
+                SessionToolDefinition,
+            };
+            use jcode_sdk::{ConnectOptions, JcodeClient, UnixTransport};
+            use std::io::BufReader;
+            use std::os::unix::net::UnixListener;
 
-        h.app
-            .seed_session(h.workspace.path(), "jc-1", SessionStatus::Idle);
-        let err = (tool.handler)(json!({ "question": "q" })).unwrap_err();
-        assert!(err.contains("no active session"), "{err}");
+            fn info(session_id: &str) -> SessionInfo {
+                serde_json::from_value(json!({
+                    "session_id": session_id,
+                    "status": "idle"
+                }))
+                .unwrap()
+            }
 
-        // Two active sessions: attribution would be a guess.
-        h.app
-            .seed_session(h.workspace.path(), "jc-2", SessionStatus::Running);
-        h.app
-            .seed_session(h.workspace.path(), "jc-3", SessionStatus::WaitingForInput);
-        let err = (tool.handler)(json!({ "question": "q" })).unwrap_err();
-        assert!(err.contains("2 active sessions"), "{err}");
+            fn tool(name: &str) -> SessionToolDefinition {
+                SessionToolDefinition {
+                    name: name.to_string(),
+                    description: String::new(),
+                    parameters: serde_json::Map::new(),
+                }
+            }
+
+            fn effective_tools(state: &FakeHarnessState) -> Vec<SessionToolDefinition> {
+                let builtin_names = [
+                    "bash",
+                    "read",
+                    "write",
+                    "edit",
+                    "replace",
+                    "apply_patch",
+                    "agentgrep",
+                    "ls",
+                    "glob",
+                    "grep",
+                ];
+                let mut tools: Vec<SessionToolDefinition> = builtin_names
+                    .iter()
+                    .filter(|name| {
+                        state.configuration.as_ref().is_none_or(|config| {
+                            config
+                                .enabled
+                                .as_ref()
+                                .is_none_or(|enabled| enabled.iter().any(|item| item == **name))
+                                && !config.disabled.iter().any(|item| item == **name)
+                        })
+                    })
+                    .map(|name| tool(name))
+                    .collect();
+                if let Some(config) = &state.configuration {
+                    for custom in &config.custom {
+                        if !tools.iter().any(|existing| existing.name == custom.name) {
+                            tools.push(custom.clone());
+                        }
+                    }
+                }
+                tools
+            }
+
+            fn reply<W: std::io::Write>(writer: &mut W, request_id: u64, event: ApiEvent) {
+                api::write_frame(writer, &ServerFrame::reply(request_id, event)).unwrap();
+            }
+
+            let temp = tempfile::tempdir().unwrap();
+            let socket = temp.path().join("harness.sock");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let state = Arc::new(Mutex::new(FakeHarnessState::default()));
+            let server_state = Arc::clone(&state);
+            let server = std::thread::spawn(move || {
+                let Ok((stream, _)) = listener.accept() else {
+                    return;
+                };
+                let reader = stream.try_clone().unwrap();
+                let mut reader = BufReader::new(reader);
+                let mut writer = stream;
+                while let Ok(frame) = api::read_frame::<_, ClientFrame>(&mut reader) {
+                    match frame.request {
+                        ApiRequest::Hello { .. } => reply(
+                            &mut writer,
+                            frame.id,
+                            ApiEvent::HelloOk {
+                                version: api::API_VERSION_MAJOR,
+                                server: "jcode-sdk-test-harness".to_string(),
+                                capabilities: vec!["session_tools".to_string()],
+                            },
+                        ),
+                        ApiRequest::AttachSession { session_id } => {
+                            lock(&server_state).attach_count += 1;
+                            reply(
+                                &mut writer,
+                                frame.id,
+                                ApiEvent::Attached {
+                                    session: info(&session_id),
+                                },
+                            );
+                        }
+                        ApiRequest::Ping => {
+                            reply(&mut writer, frame.id, ApiEvent::Pong);
+                        }
+                        ApiRequest::GetRuntimeInfo { session_id } => reply(
+                            &mut writer,
+                            frame.id,
+                            ApiEvent::RuntimeInfo {
+                                session_id,
+                                provider: Some("Anthropic API".to_string()),
+                                model: Some("gpt-4.1-mini".to_string()),
+                                reasoning_effort: None,
+                                routes: Vec::new(),
+                            },
+                        ),
+                        ApiRequest::ListTools { session_id } => {
+                            let mut state = lock(&server_state);
+                            let tools = effective_tools(&state);
+                            state.effective_tools =
+                                tools.iter().map(|tool| tool.name.clone()).collect();
+                            drop(state);
+                            reply(&mut writer, frame.id, ApiEvent::Tools { session_id, tools });
+                        }
+                        ApiRequest::ConfigureTools { tools, .. } => {
+                            lock(&server_state).configuration = Some(tools);
+                            reply(&mut writer, frame.id, ApiEvent::Ok);
+                        }
+                        ApiRequest::SetModel { .. } | ApiRequest::SetReasoningEffort { .. } => {
+                            reply(&mut writer, frame.id, ApiEvent::Ok);
+                        }
+                        ApiRequest::SendMessage {
+                            session_id,
+                            content,
+                            ..
+                        } => {
+                            lock(&server_state).sent_sessions.push(session_id.clone());
+                            match content.as_str() {
+                                "disconnect" => {
+                                    reply(&mut writer, frame.id, ApiEvent::Ok);
+                                    let _ = writer.shutdown(std::net::Shutdown::Both);
+                                    break;
+                                }
+                                "tool question" => {
+                                    api::write_frame(
+                                        &mut writer,
+                                        &ServerFrame::event(ApiEvent::TextDelta {
+                                            session_id: session_id.clone(),
+                                            text: "before ".to_string(),
+                                            message_id: Some("message-1".to_string()),
+                                        }),
+                                    )
+                                    .unwrap();
+                                    api::write_frame(
+                                        &mut writer,
+                                        &ServerFrame::event(ApiEvent::ToolCall {
+                                            session_id,
+                                            call_id: "call-1".to_string(),
+                                            name: "eht_question".to_string(),
+                                            input: json!({
+                                                "question": "Proceed?",
+                                                "options": ["yes", "no"]
+                                            }),
+                                        }),
+                                    )
+                                    .unwrap();
+                                }
+                                "hold" => {
+                                    api::write_frame(
+                                        &mut writer,
+                                        &ServerFrame::event(ApiEvent::TextDelta {
+                                            session_id,
+                                            text: "waiting".to_string(),
+                                            message_id: Some("message-hold".to_string()),
+                                        }),
+                                    )
+                                    .unwrap();
+                                }
+                                _ => {
+                                    let text = if content == "second turn" {
+                                        "second"
+                                    } else {
+                                        "planned"
+                                    };
+                                    api::write_frame(
+                                        &mut writer,
+                                        &ServerFrame::event(ApiEvent::TextDelta {
+                                            session_id: session_id.clone(),
+                                            text: text.to_string(),
+                                            message_id: Some("message".to_string()),
+                                        }),
+                                    )
+                                    .unwrap();
+                                    api::write_frame(
+                                        &mut writer,
+                                        &ServerFrame::event(ApiEvent::TurnDone { session_id }),
+                                    )
+                                    .unwrap();
+                                }
+                            }
+                        }
+                        ApiRequest::ToolResult {
+                            session_id,
+                            call_id,
+                            output,
+                            error,
+                        } => {
+                            lock(&server_state).tool_results.push((
+                                call_id.clone(),
+                                output.clone(),
+                                error.clone(),
+                            ));
+                            reply(&mut writer, frame.id, ApiEvent::Ok);
+                            api::write_frame(
+                                &mut writer,
+                                &ServerFrame::event(ApiEvent::ToolDone {
+                                    session_id: session_id.clone(),
+                                    call_id,
+                                    name: "eht_question".to_string(),
+                                    output,
+                                    error,
+                                }),
+                            )
+                            .unwrap();
+                            api::write_frame(
+                                &mut writer,
+                                &ServerFrame::event(ApiEvent::TextDelta {
+                                    session_id: session_id.clone(),
+                                    text: "answered".to_string(),
+                                    message_id: Some("message-1".to_string()),
+                                }),
+                            )
+                            .unwrap();
+                            api::write_frame(
+                                &mut writer,
+                                &ServerFrame::event(ApiEvent::TurnDone { session_id }),
+                            )
+                            .unwrap();
+                        }
+                        ApiRequest::Cancel { session_id } => {
+                            let ignore_reply = {
+                                let mut state = lock(&server_state);
+                                state.cancel_count += 1;
+                                state.ignore_cancel_reply
+                            };
+                            if !ignore_reply {
+                                reply(&mut writer, frame.id, ApiEvent::Ok);
+                                api::write_frame(
+                                    &mut writer,
+                                    &ServerFrame::event(ApiEvent::TurnStopped {
+                                        session_id: session_id.clone(),
+                                        reason: api::TurnStopReason::Unknown,
+                                        message: "cancelled".to_string(),
+                                        provider_stop_reason: None,
+                                    }),
+                                )
+                                .unwrap();
+                                api::write_frame(
+                                    &mut writer,
+                                    &ServerFrame::event(ApiEvent::TurnDone { session_id }),
+                                )
+                                .unwrap();
+                            }
+                        }
+                        _ => reply(&mut writer, frame.id, ApiEvent::Ok),
+                    }
+                }
+            });
+
+            let client = JcodeClient::connect_with(
+                Box::new(UnixTransport::connect(&socket).unwrap()),
+                ConnectOptions {
+                    socket_path: Some(socket),
+                    client_name: "eht-test".to_string(),
+                    request_timeout: Some(Duration::from_secs(2)),
+                    ensure_runtime: false,
+                },
+            )
+            .unwrap();
+            Self {
+                state,
+                client: Some(client),
+                server: Some(server),
+                _temp: temp,
+            }
+        }
+
+        fn client(&self) -> JcodeClient {
+            self.client.as_ref().unwrap().clone()
+        }
+    }
+
+    #[cfg(unix)]
+    impl Drop for FakeHarness {
+        fn drop(&mut self) {
+            self.client.take();
+            if let Some(server) = self.server.take() {
+                let _ = server.join();
+            }
+        }
     }
 
     #[cfg(unix)]
     #[test]
-    fn send_prompt_attributes_mcp_tools_before_spawn_returns() {
-        let _process_lock = jcode::test_process_lock();
-        let _binary = jcode::TestEnvGuard::set_binary("true");
-        let workspace = tempfile::tempdir().unwrap();
+    #[expect(
+        clippy::too_many_lines,
+        reason = "covers default, Plan Mode, and post-interrupt turn transitions"
+    )]
+    fn sdk_turns_round_trip_tools_reapply_plan_allowlist_and_cancel() {
+        let fake = FakeHarness::start();
         let sink = Arc::new(Recorder::default());
-        let app = Arc::new(EhtApp::new_for_tests_with_bridge(
-            Arc::clone(&sink) as Arc<dyn EventSink>
+        let app = Arc::new(EhtApp::new_for_tests_with_client(
+            Arc::clone(&sink) as Arc<dyn EventSink>,
+            fake.client(),
         ));
-        let session = app.seed_session(workspace.path(), "native-current", SessionStatus::Idle);
-        let socket = app.inner.socket.get().cloned().unwrap();
+        let workspace = tempfile::tempdir().unwrap();
+        let session = app.seed_session(workspace.path(), "sdk-session", SessionStatus::Idle);
 
-        let hook_app = Arc::clone(&app);
-        let hook_sink = Arc::clone(&sink);
-        jcode::set_spawn_run_hook(Some(Arc::new(move || {
-            let asking = std::thread::spawn({
-                let socket = socket.clone();
-                move || {
-                    call_tool(
-                        &socket,
-                        1,
-                        tools::EHT_QUESTION_TOOL,
-                        &json!({ "question": "ship it?", "options": ["yes", "no"] }),
-                    )
-                }
-            });
-            wait_until(|| !hook_sink.payloads("tool.question").is_empty());
-            let asked = hook_sink.payloads("tool.question").remove(0);
-            assert_eq!(asked["sessionRef"], "native-current");
-            hook_app
-                .answer_question(asked["requestId"].as_str().unwrap(), "yes")
-                .unwrap();
-            let question_reply = asking.join().unwrap();
-            assert_eq!(question_reply["result"]["isError"], false);
+        app.send_prompt(&session.id, "tool question").unwrap();
+        wait_until(|| !sink.payloads("tool.question").is_empty());
+        let question = sink.payloads("tool.question").remove(0);
+        assert_eq!(question["sessionRef"], "sdk-session");
+        assert_eq!(question["question"], "Proceed?");
+        assert_eq!(
+            app.list_sessions()[0].status,
+            SessionStatus::WaitingForInput
+        );
+        app.answer_question(question["requestId"].as_str().unwrap(), "yes")
+            .unwrap();
+        wait_until(|| app.list_sessions()[0].status == SessionStatus::Idle);
+        let first_turn: Vec<String> = sink
+            .payloads("stream")
+            .iter()
+            .filter_map(|event| event["text"].as_str().map(str::to_string))
+            .collect();
+        assert!(first_turn.iter().any(|text| text == "before "));
+        assert!(first_turn.iter().any(|text| text == "answered"));
+        {
+            let state = lock(&fake.state);
+            assert_eq!(state.tool_results.len(), 1);
+            assert_eq!(state.tool_results[0].0, "call-1");
+            assert!(state.tool_results[0].1.contains("yes"));
+            assert_eq!(state.tool_results[0].2, None);
+        }
+        {
+            let state = lock(&fake.state);
+            let config = state.configuration.as_ref().unwrap();
+            assert!(config.enabled.is_none());
+            assert!(config.disabled.is_empty());
+            for name in [
+                "bash",
+                "write",
+                "replace",
+                "eht_html",
+                "eht_question",
+                "eht_plan",
+            ] {
+                assert!(state.effective_tools.iter().any(|tool| tool == name));
+            }
+        }
 
-            let html_reply = call_tool(
-                &socket,
-                2,
-                tools::EHT_HTML_TOOL,
-                &json!({
-                    "blocks": [{
-                        "row": 0,
-                        "col": 0,
-                        "colSpan": 1,
-                        "rowSpan": 1,
-                        "contentType": "html",
-                        "content": "<p>early</p>"
-                    }]
-                }),
-            );
-            assert_eq!(html_reply["result"]["isError"], false);
-            let html = hook_sink.payloads("tool.html").pop().unwrap();
-            assert_eq!(html["sessionRef"], "native-current");
-
-            let plan_reply = call_tool(
-                &socket,
-                3,
-                plan_mode::EHT_PLAN_TOOL,
-                &json!({
-                    "title": "Early plan",
-                    "html": "<p>Plan</p>",
-                    "options": ["yes", "no", "later", "inspect", "cancel"],
-                    "choice": 1
-                }),
-            );
-            assert_eq!(plan_reply["result"]["isError"], false);
-            let plan = hook_sink.payloads("tool.plan").pop().unwrap();
-            assert_eq!(plan["sessionRef"], "native-current");
-        })));
-
-        let result = app.send_prompt(&session.id, "before-return");
-        jcode::set_spawn_run_hook(None);
-        result.unwrap();
+        app.send_prompt(&session.id, "second turn").unwrap();
         wait_until(|| {
             app.list_sessions()
-                .first()
-                .is_some_and(|session| session.status == SessionStatus::Idle)
+                .iter()
+                .any(|item| item.id == session.id && item.status == SessionStatus::Idle)
+        });
+        assert!(
+            lock(&fake.state)
+                .sent_sessions
+                .iter()
+                .all(|native_ref| native_ref == "sdk-session")
+        );
+
+        app.set_plan_mode(&session.id, true).unwrap();
+        app.send_prompt(&session.id, "plan mode").unwrap();
+        wait_until(|| {
+            app.list_sessions()
+                .iter()
+                .any(|item| item.id == session.id && item.status == SessionStatus::Idle)
+                && lock(&fake.state)
+                    .configuration
+                    .as_ref()
+                    .is_some_and(|config| config.enabled.is_some())
+        });
+        {
+            let state = lock(&fake.state);
+            let config = state.configuration.as_ref().unwrap();
+            assert!(config.disabled.contains(&"bash".to_string()));
+            assert!(config.disabled.contains(&"replace".to_string()));
+            assert!(
+                config
+                    .enabled
+                    .as_ref()
+                    .unwrap()
+                    .contains(&"read".to_string())
+            );
+            assert!(state.effective_tools.contains(&"eht_plan".to_string()));
+            for name in ["bash", "write", "replace", "edit", "apply_patch"] {
+                assert!(!state.effective_tools.iter().any(|tool| tool == name));
+            }
+        }
+
+        app.set_plan_mode(&session.id, false).unwrap();
+        app.send_prompt(&session.id, "normal after plan").unwrap();
+        wait_until(|| {
+            app.list_sessions()[0].status == SessionStatus::Idle
+                && lock(&fake.state)
+                    .configuration
+                    .as_ref()
+                    .is_some_and(|config| config.enabled.is_none())
+        });
+        {
+            let state = lock(&fake.state);
+            let config = state.configuration.as_ref().unwrap();
+            assert!(config.disabled.is_empty());
+            for name in [
+                "bash",
+                "write",
+                "replace",
+                "eht_html",
+                "eht_question",
+                "eht_plan",
+            ] {
+                assert!(state.effective_tools.iter().any(|tool| tool == name));
+            }
+        }
+        app.send_prompt(&session.id, "hold").unwrap();
+        wait_until(|| {
+            sink.payloads("stream")
+                .iter()
+                .any(|event| event["text"] == "waiting")
+        });
+        app.interrupt(&session.id).unwrap();
+        wait_until(|| lock(&fake.state).cancel_count == 1);
+        assert_eq!(app.list_sessions()[0].status, SessionStatus::Idle);
+        sink.clear();
+        app.send_prompt(&session.id, "after interrupt").unwrap();
+        wait_until(|| {
+            app.list_sessions()[0].status == SessionStatus::Idle
+                && sink
+                    .payloads("stream")
+                    .iter()
+                    .any(|event| event["text"] == "planned")
+        });
+        app.shutdown();
+    }
+    #[cfg(unix)]
+    #[test]
+    fn shutdown_does_not_wait_for_an_unanswered_cancel_request() {
+        let fake = FakeHarness::start();
+        lock(&fake.state).ignore_cancel_reply = true;
+        let sink = Arc::new(Recorder::default());
+        let app = Arc::new(EhtApp::new_for_tests_with_client(
+            Arc::clone(&sink) as Arc<dyn EventSink>,
+            fake.client(),
+        ));
+        let workspace = tempfile::tempdir().unwrap();
+        let session = app.seed_session(workspace.path(), "sdk-session", SessionStatus::Idle);
+        app.send_prompt(&session.id, "hold").unwrap();
+        wait_until(|| {
+            sink.payloads("stream")
+                .iter()
+                .any(|event| event["text"] == "waiting")
         });
 
+        let started = Instant::now();
+        app.shutdown();
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "window shutdown waited for the SDK cancellation reply"
+        );
+        wait_until(|| lock(&fake.state).cancel_count == 1);
+        drop(app);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn event_stream_ending_before_terminal_event_fails_the_turn() {
+        let fake = FakeHarness::start();
+        let sink = Arc::new(Recorder::default());
+        let app = Arc::new(EhtApp::new_for_tests_with_client(
+            Arc::clone(&sink) as Arc<dyn EventSink>,
+            fake.client(),
+        ));
+        let workspace = tempfile::tempdir().unwrap();
+        let session = app.seed_session(workspace.path(), "sdk-session", SessionStatus::Idle);
+
+        app.send_prompt(&session.id, "disconnect").unwrap();
+        wait_until(|| app.list_sessions()[0].status == SessionStatus::Error);
+
+        app.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn selected_provider_id_matches_runtime_display_name() {
+        let fake = FakeHarness::start();
+        let sink = Arc::new(Recorder::default());
+        let app = Arc::new(EhtApp::new_for_tests_with_client(
+            Arc::clone(&sink) as Arc<dyn EventSink>,
+            fake.client(),
+        ));
+        let workspace = tempfile::tempdir().unwrap();
+        let session = app
+            .inner
+            .sessions
+            .create(
+                "anthropic-api",
+                &Workspace {
+                    path: workspace.path().to_path_buf(),
+                },
+                "sdk-session",
+            )
+            .unwrap();
+
+        app.send_prompt(&session.id, "use selected provider")
+            .unwrap();
+        wait_until(|| app.list_sessions()[0].status == SessionStatus::Idle);
+
+        assert_eq!(lock(&fake.state).sent_sessions, ["sdk-session"]);
+        app.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unavailable_sdk_provider_binding_is_reported_before_the_turn_is_sent() {
+        let fake = FakeHarness::start();
+        let sink = Arc::new(Recorder::default());
+        let app = Arc::new(EhtApp::new_for_tests_with_client(
+            Arc::clone(&sink) as Arc<dyn EventSink>,
+            fake.client(),
+        ));
+        let workspace = tempfile::tempdir().unwrap();
+        let session = app
+            .inner
+            .sessions
+            .create(
+                "openai-api",
+                &Workspace {
+                    path: workspace.path().to_path_buf(),
+                },
+                "sdk-session",
+            )
+            .unwrap();
+
+        app.send_prompt(&session.id, "do not send").unwrap();
+        wait_until(|| app.list_sessions()[0].status == SessionStatus::Error);
+
+        assert!(lock(&fake.state).sent_sessions.is_empty());
         app.shutdown();
     }
 
     #[test]
     fn question_round_trips_through_the_ui_answer() {
         let h = harness();
-        h.app
+        let session = h
+            .app
             .seed_session(h.workspace.path(), "jc-1", SessionStatus::Running);
         h.sink.clear();
 
-        let asking = ask(&h.app);
+        let asking = ask(&h.app, &session.id);
         wait_until(|| !h.sink.payloads("tool.question").is_empty());
 
         let asked = h.sink.payloads("tool.question").remove(0);
@@ -1291,13 +2238,70 @@ mod tests {
     }
 
     #[test]
+    fn question_continuation_preserves_modal_and_buffers_answer() {
+        let h = harness();
+        let session = h
+            .app
+            .seed_session(h.workspace.path(), "jc-1", SessionStatus::Running);
+        let inner = Arc::clone(&h.app.inner);
+        let first_session = session.id.clone();
+        let first = std::thread::spawn(move || {
+            inner.ask_question_with_timeout(
+                &first_session,
+                Question {
+                    question: "ship it?".to_string(),
+                    options: Some(vec!["yes".to_string(), "no".to_string()]),
+                },
+                Duration::from_millis(10),
+            )
+        });
+        wait_until(|| !h.sink.payloads("tool.question").is_empty());
+        let asked = h.sink.payloads("tool.question").remove(0);
+        let request_id = asked["requestId"].as_str().unwrap().to_string();
+
+        assert!(first.join().unwrap().is_ok());
+        assert_eq!(h.sink.payloads("tool.question").len(), 1);
+        assert_eq!(
+            h.app.list_sessions()[0].status,
+            SessionStatus::WaitingForInput
+        );
+        let continuation = h.app.inner.ask_question_with_timeout(
+            &session.id,
+            Question {
+                question: "ship it?".to_string(),
+                options: Some(vec!["yes".to_string(), "no".to_string()]),
+            },
+            Duration::from_millis(10),
+        );
+        assert!(continuation.is_ok());
+        assert_eq!(h.sink.payloads("tool.question").len(), 1);
+        h.app.answer_question(&request_id, "yes").unwrap();
+
+        let answer = h
+            .app
+            .inner
+            .ask_question_with_timeout(
+                &session.id,
+                Question {
+                    question: "ship it?".to_string(),
+                    options: Some(vec!["yes".to_string(), "no".to_string()]),
+                },
+                Duration::from_millis(10),
+            )
+            .unwrap();
+        assert_eq!(answer, "yes");
+        assert_eq!(h.sink.payloads("tool.question").len(), 1);
+        assert!(lock(&h.app.inner.pending).is_empty());
+    }
+
+    #[test]
     fn interrupt_rejects_a_pending_question_and_removes_the_modal() {
         let h = harness();
         let session = h
             .app
             .seed_session(h.workspace.path(), "jc-1", SessionStatus::Running);
-        let asking = ask(&h.app);
-        wait_until(|| !lock(&h.app.inner.pending).is_empty());
+        let asking = ask(&h.app, &session.id);
+        wait_until(|| !h.sink.payloads("tool.question").is_empty());
         let asked = h.sink.payloads("tool.question").remove(0);
         let request_id = asked["requestId"].as_str().unwrap().to_string();
 
@@ -1320,9 +2324,10 @@ mod tests {
     #[test]
     fn shutdown_unblocks_a_pending_question() {
         let h = harness();
-        h.app
+        let session = h
+            .app
             .seed_session(h.workspace.path(), "jc-1", SessionStatus::Running);
-        let asking = ask(&h.app);
+        let asking = ask(&h.app, &session.id);
         wait_until(|| !lock(&h.app.inner.pending).is_empty());
 
         h.app.shutdown();
@@ -1342,8 +2347,8 @@ mod tests {
             .seed_session(h.workspace.path(), "jc-1", SessionStatus::Running);
         let session = h.app.list_sessions().remove(0);
         h.app.set_plan_mode(&session.id, true).unwrap();
-        let asking = ask(&h.app);
-        wait_until(|| !lock(&h.app.inner.pending).is_empty());
+        let asking = ask(&h.app, &session.id);
+        wait_until(|| !h.sink.payloads("tool.question").is_empty());
         h.sink.clear();
 
         h.app.stream_reconnected();
@@ -1368,32 +2373,21 @@ mod tests {
     }
 
     #[test]
-    fn set_plan_mode_echoes_the_toggle_to_the_ui() {
+    fn fast_mode_is_rejected_instead_of_silently_ignored() {
         let h = harness();
         let session = h
             .app
             .seed_session(h.workspace.path(), "jc-1", SessionStatus::Idle);
-        h.sink.clear();
-
-        let result = h.app.set_plan_mode(&session.id, true).unwrap();
 
         assert!(
-            result.enforced,
-            "jcode supports per-tool disable (ADR-0004)"
+            h.app
+                .set_run_options(&session.id, true, Some(ReasoningEffort::High))
+                .is_err()
         );
-        assert_eq!(
-            h.sink.payloads("plan.mode"),
-            vec![json!({
-                "sessionId": session.id.clone(),
-                "sessionRef": "jc-1",
-                "active": true,
-                "enforced": true
-            })]
-        );
-        assert_eq!(lock(&h.app.inner.plan_modes).get(&session.id), Some(&true));
 
-        assert!(h.app.set_plan_mode("nope", true).is_err());
-        assert!(h.app.set_plan_mode("  ", true).is_err());
+        let unchanged = h.app.list_sessions().remove(0);
+        assert!(!unchanged.fast_mode);
+        assert_eq!(unchanged.reasoning_effort, None);
     }
 
     #[test]

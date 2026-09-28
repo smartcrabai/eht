@@ -76,28 +76,6 @@ jobs:
         shell: bash
         run: cargo build -p eht-gui --release
 
-      # The hidden mcp-bridge subcommand is the app's only non-GUI entry point
-      # (ADR-0012): jcode spawns `<current_exe> mcp-bridge`, so it must serve
-      # MCP over stdio and never open a window. Both directions are pinned:
-      # no socket must fail loudly, and an unreachable parent must answer
-      # -32603 rather than complete a handshake that silently loses the tools.
-      - name: Smoke the non-GUI entry point
-        shell: bash
-        timeout-minutes: 2
-        run: |
-          set -euo pipefail
-          bridge=./target/release/eht-gui
-          if "$bridge" mcp-bridge </dev/null >/dev/null 2>/tmp/eht-bridge.err; then
-            echo "mcp-bridge must fail without EHT_TOOL_SOCKET" >&2
-            exit 1
-          fi
-          grep -q EHT_TOOL_SOCKET /tmp/eht-bridge.err
-          out=$(printf '%s\n' \
-            '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"ci","version":"0"}}}' \
-            | EHT_TOOL_SOCKET=/tmp/eht-absent.sock "$bridge" mcp-bridge)
-          echo "$out"
-          grep -q -- '-32603' <<<"$out"
-
   automerge:
     runs-on: arc-runner-smartcrabai
     needs: [test, smoke]

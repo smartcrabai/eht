@@ -461,7 +461,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let workspace = workspace_of(&dir);
         let loaded = SessionStore::new().load(&workspace).unwrap();
-        assert!(loaded.is_empty());
+        assert_eq!(loaded, Vec::<Session>::new());
     }
 
     #[test]
@@ -510,7 +510,7 @@ mod tests {
             let store = SessionStore::new();
             assert_eq!(store.load(&workspace).unwrap_err().to_string(), expected);
             // A rejected index must not leak entries into the store.
-            assert!(store.list().is_empty());
+            assert_eq!(store.list(), Vec::<Session>::new());
         }
     }
 

@@ -1761,6 +1761,7 @@ mod tests {
                                 provider: Some("Anthropic API".to_string()),
                                 model: Some("gpt-4.1-mini".to_string()),
                                 reasoning_effort: None,
+                                auth_method: None,
                                 routes: Vec::new(),
                             },
                         ),
@@ -1996,7 +1997,7 @@ mod tests {
             let state = lock(&fake.state);
             let config = state.configuration.as_ref().unwrap();
             assert!(config.enabled.is_none());
-            assert!(config.disabled.is_empty());
+            assert_eq!(config.disabled, Vec::<String>::new());
             for name in [
                 "bash",
                 "write",
@@ -2063,7 +2064,7 @@ mod tests {
         {
             let state = lock(&fake.state);
             let config = state.configuration.as_ref().unwrap();
-            assert!(config.disabled.is_empty());
+            assert_eq!(config.disabled, Vec::<String>::new());
             for name in [
                 "bash",
                 "write",
@@ -2197,7 +2198,7 @@ mod tests {
         app.send_prompt(&session.id, "do not send").unwrap();
         wait_until(|| app.list_sessions()[0].status == SessionStatus::Error);
 
-        assert!(lock(&fake.state).sent_sessions.is_empty());
+        assert_eq!(lock(&fake.state).sent_sessions, Vec::<String>::new());
         app.shutdown();
     }
 

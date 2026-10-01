@@ -332,7 +332,7 @@ mod tests {
 
         let off = apply_plan_mode(false);
         assert!(!off.enforced);
-        assert!(off.denied_tools.is_empty());
+        assert_eq!(off.denied_tools, Vec::<String>::new());
     }
 
     /// `ui/app.js` reads `deniedTools`; a `snake_case` field would read as

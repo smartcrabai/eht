@@ -100,8 +100,8 @@ mod tests {
 
     #[test]
     fn empty_and_non_matching_input_yield_nothing() {
-        assert!(spans("").is_empty());
-        assert!(spans("hello world").is_empty());
+        assert_eq!(spans(""), Vec::<(String, usize, usize)>::new());
+        assert_eq!(spans("hello world"), Vec::<(String, usize, usize)>::new());
     }
 
     #[test]
@@ -115,12 +115,18 @@ mod tests {
 
     #[test]
     fn only_whole_words_match() {
-        assert!(spans("superultracode").is_empty());
-        assert!(spans("ultracoded").is_empty());
-        assert!(spans("ultracodex").is_empty());
-        assert!(spans("ultracode_extra").is_empty());
-        assert!(spans("x_ultracode").is_empty());
-        assert!(spans("1ultracode").is_empty());
+        assert_eq!(
+            spans("superultracode"),
+            Vec::<(String, usize, usize)>::new()
+        );
+        assert_eq!(spans("ultracoded"), Vec::<(String, usize, usize)>::new());
+        assert_eq!(spans("ultracodex"), Vec::<(String, usize, usize)>::new());
+        assert_eq!(
+            spans("ultracode_extra"),
+            Vec::<(String, usize, usize)>::new()
+        );
+        assert_eq!(spans("x_ultracode"), Vec::<(String, usize, usize)>::new());
+        assert_eq!(spans("1ultracode"), Vec::<(String, usize, usize)>::new());
         assert_eq!(spans("ultracode!"), vec![("ultracode".to_owned(), 0, 9)]);
         assert_eq!(spans("(workflowz)"), vec![("workflowz".to_owned(), 1, 10)]);
     }

@@ -83,8 +83,14 @@ mod tests {
 
     #[test]
     fn valid_block_has_no_errors() {
-        assert!(validate_grid_block(&block(0, 0, 1, 1)).is_empty());
-        assert!(validate_grid_block(&block(7, 3, 2, 4)).is_empty());
+        assert_eq!(
+            validate_grid_block(&block(0, 0, 1, 1)),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            validate_grid_block(&block(7, 3, 2, 4)),
+            Vec::<String>::new()
+        );
     }
 
     #[test]
@@ -112,7 +118,7 @@ mod tests {
     fn non_ascii_content_is_valid() {
         let mut b = block(0, 0, 1, 1);
         b.content = "こんにちは 🌸".to_owned();
-        assert!(validate_grid_block(&b).is_empty());
+        assert_eq!(validate_grid_block(&b), Vec::<String>::new());
     }
 
     #[test]
@@ -135,7 +141,7 @@ mod tests {
     fn adjacent_blocks_do_not_overlap() {
         // Touching edges on both axes: half-open intervals must not intersect.
         let grid = vec![block(0, 0, 2, 2), block(2, 0, 1, 2), block(0, 2, 2, 1)];
-        assert!(validate_grid(&grid).is_empty());
+        assert_eq!(validate_grid(&grid), Vec::<String>::new());
     }
 
     #[test]
@@ -157,7 +163,7 @@ mod tests {
     fn overlap_needs_both_axes_to_intersect() {
         // Rows intersect, cols do not.
         let grid = vec![block(0, 0, 3, 1), block(1, 5, 3, 1)];
-        assert!(validate_grid(&grid).is_empty());
+        assert_eq!(validate_grid(&grid), Vec::<String>::new());
     }
 
     #[test]
@@ -180,11 +186,11 @@ mod tests {
             block(0, 0, 1, 1),
         ];
         // Widened arithmetic: block 0 covers the far corner, block 1 the origin.
-        assert!(validate_grid(&grid).is_empty());
+        assert_eq!(validate_grid(&grid), Vec::<String>::new());
     }
 
     #[test]
     fn empty_grid_is_valid() {
-        assert!(validate_grid(&[]).is_empty());
+        assert_eq!(validate_grid(&[]), Vec::<String>::new());
     }
 }

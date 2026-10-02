@@ -40,7 +40,7 @@ tracing = "0.1.44"
 tracing-opentelemetry = "0.34.0"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt", "registry"] }
 uuid = { version = "1.23.3", features = ["v4"] }
-jcode-sdk = { git = "https://github.com/1jehuang/jcode", tag = "v0.89.1" }
+jcode-sdk = { git = "https://github.com/1jehuang/jcode", tag = "v0.89.2" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

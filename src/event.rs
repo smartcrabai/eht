@@ -217,12 +217,14 @@ mod tests {
         assert_eq!(
             turn.push(ApiEvent::TurnDone {
                 session_id: "s".into(),
+                pending_soft_interrupts: None,
             }),
             Some(StreamChunk::Done("final".into()))
         );
         assert_eq!(
             turn.push(ApiEvent::TurnDone {
                 session_id: "s".into(),
+                pending_soft_interrupts: None,
             }),
             None
         );

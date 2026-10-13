@@ -1844,7 +1844,10 @@ mod tests {
                                     .unwrap();
                                     api::write_frame(
                                         &mut writer,
-                                        &ServerFrame::event(ApiEvent::TurnDone { session_id }),
+                                        &ServerFrame::event(ApiEvent::TurnDone {
+                                            session_id,
+                                            pending_soft_interrupts: None,
+                                        }),
                                     )
                                     .unwrap();
                                 }
@@ -1884,7 +1887,10 @@ mod tests {
                             .unwrap();
                             api::write_frame(
                                 &mut writer,
-                                &ServerFrame::event(ApiEvent::TurnDone { session_id }),
+                                &ServerFrame::event(ApiEvent::TurnDone {
+                                    session_id,
+                                    pending_soft_interrupts: None,
+                                }),
                             )
                             .unwrap();
                         }
@@ -1908,7 +1914,10 @@ mod tests {
                                 .unwrap();
                                 api::write_frame(
                                     &mut writer,
-                                    &ServerFrame::event(ApiEvent::TurnDone { session_id }),
+                                    &ServerFrame::event(ApiEvent::TurnDone {
+                                        session_id,
+                                        pending_soft_interrupts: None,
+                                    }),
                                 )
                                 .unwrap();
                             }

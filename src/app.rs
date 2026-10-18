@@ -1934,6 +1934,7 @@ mod tests {
                     client_name: "eht-test".to_string(),
                     request_timeout: Some(Duration::from_secs(2)),
                     ensure_runtime: false,
+                    supports_user_response: false,
                 },
             )
             .unwrap();

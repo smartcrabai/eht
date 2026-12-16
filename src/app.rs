@@ -1762,6 +1762,7 @@ mod tests {
                                 model: Some("gpt-4.1-mini".to_string()),
                                 reasoning_effort: None,
                                 auth_method: None,
+                                account_label: None,
                                 routes: Vec::new(),
                             },
                         ),
@@ -1846,6 +1847,8 @@ mod tests {
                                         &mut writer,
                                         &ServerFrame::event(ApiEvent::TurnDone {
                                             session_id,
+                                            success: None,
+                                            stop_reason: None,
                                             pending_soft_interrupts: None,
                                         }),
                                     )
@@ -1889,6 +1892,8 @@ mod tests {
                                 &mut writer,
                                 &ServerFrame::event(ApiEvent::TurnDone {
                                     session_id,
+                                    success: None,
+                                    stop_reason: None,
                                     pending_soft_interrupts: None,
                                 }),
                             )
@@ -1916,6 +1921,8 @@ mod tests {
                                     &mut writer,
                                     &ServerFrame::event(ApiEvent::TurnDone {
                                         session_id,
+                                        success: None,
+                                        stop_reason: None,
                                         pending_soft_interrupts: None,
                                     }),
                                 )

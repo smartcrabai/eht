@@ -217,6 +217,8 @@ mod tests {
         assert_eq!(
             turn.push(ApiEvent::TurnDone {
                 session_id: "s".into(),
+                success: None,
+                stop_reason: None,
                 pending_soft_interrupts: None,
             }),
             Some(StreamChunk::Done("final".into()))
@@ -224,6 +226,8 @@ mod tests {
         assert_eq!(
             turn.push(ApiEvent::TurnDone {
                 session_id: "s".into(),
+                success: None,
+                stop_reason: None,
                 pending_soft_interrupts: None,
             }),
             None

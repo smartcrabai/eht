@@ -12,6 +12,7 @@ pub mod jcode;
 pub mod plan_mode;
 pub mod session;
 pub mod skill_state;
+pub mod spec_review;
 pub mod telemetry;
 pub mod tools;
 pub mod tui;

@@ -20,10 +20,12 @@ const MAX_REQUEST: usize = 64 * 1024;
 /// A page the server can render.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Page {
-    /// An open `eht_question`; the form posts its answer back.
+    /// An open `eht_question`; the form posts its answer back. `image_png`
+    /// is a base64 PNG rendered above the question (spec review, PR6).
     Question {
         question: String,
         options: Option<Vec<String>>,
+        image_png: Option<String>,
     },
     /// A self-contained HTML document (card content from `eht_html`/`eht_plan`).
     Html(String),
@@ -170,9 +172,15 @@ fn route(
     }
     match (method, segments.get(1).copied(), segments.get(2).copied()) {
         ("GET", Some("q"), Some(id)) => match lock(pages).get(id).cloned() {
-            Some(Page::Question { question, options }) => {
-                respond_html(&question_page(&question, options.as_deref()))
-            }
+            Some(Page::Question {
+                question,
+                options,
+                image_png,
+            }) => respond_html(&question_page(
+                &question,
+                options.as_deref(),
+                image_png.as_deref(),
+            )),
             _ => respond("404 Not Found", "text/plain", "unknown question".as_bytes()),
         },
         ("POST", Some("q"), Some(id)) => {
@@ -204,7 +212,7 @@ fn route(
     }
 }
 
-fn question_page(question: &str, options: Option<&[String]>) -> String {
+fn question_page(question: &str, options: Option<&[String]>, image_png: Option<&str>) -> String {
     let mut html = format!(
         "<!doctype html><meta charset=utf-8><title>question</title>\
          <body style='font-family:sans-serif;background:#1a1b26;color:#c0caf5;max-width:42em;margin:2em auto'>\
@@ -212,6 +220,14 @@ fn question_page(question: &str, options: Option<&[String]>) -> String {
          <p style='white-space:pre-wrap;font-size:1.1em'>{}</p>",
         escape(question)
     );
+    if let Some(png) = image_png {
+        use std::fmt::Write as _;
+        let _ = write!(
+            html,
+            "<img alt='spec diagram' src='data:image/png;base64,{png}' \
+             style='max-width:100%;border:1px solid #414868;border-radius:6px'>"
+        );
+    }
     if let Some(options) = options {
         html.push_str("<p>");
         for option in options {
@@ -383,6 +399,7 @@ mod tests {
             Page::Question {
                 question: "Pick <one>".into(),
                 options: Some(vec!["a".into(), "b c".into()]),
+                image_png: None,
             },
         );
         let url = server.question_url("q1");

@@ -1,0 +1,10 @@
+EHT contains code ported from smartcrabai/cruise
+(https://github.com/smartcrabai/cruise), licensed under the Apache License,
+Version 2.0:
+
+- scripts/render_quint.cjs (from scripts/formal/render_quint.cjs)
+- src/spec_review.rs (process supervision and Quint/Alloy tool pipeline
+  adapted from src/formal_verify/ and src/quint_workflow/)
+
+A copy of the Apache License, Version 2.0, is at
+https://www.apache.org/licenses/LICENSE-2.0

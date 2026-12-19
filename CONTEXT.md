@@ -61,6 +61,10 @@ They do not imply provider selection or native Plan Mode support; those remain
 distinct limitations.
 _Avoid_: Provider-specific guarantee
 
+**Spec approval** — with `modes.quint`/`modes.alloy`, PlanGoal planning
+requires a verified formal spec approved by the user (diagram PNG for Quint,
+source for Alloy) before the plan (ADR-0019).
+
 **Session Mode** — `interactive` (default) or `plangoal`; the latter adds a
 read-only planning phase on the plan model until the user approves a plan,
 which starts a SKILL.state run (ADR-0018).

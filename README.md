@@ -135,7 +135,11 @@ eht [workspace]   # default: the current directory
 `/new [provider]` creates a Session, `/mode interactive|plangoal` switches
 the Session mode, `/help` lists every command. In PlanGoal mode turns are
 read-only planning rounds on the plan model until you approve a presented
-plan; the approval starts a SKILL.state run that drives itself to done. Enter sends
+plan; the approval starts a SKILL.state run that drives itself to done. With
+`modes.quint` or `modes.alloy` in `config.yaml`, planning first requires a
+formal spec: EHT verifies it and shows the rendered state machine (Quint) or
+the verified source (Alloy) in the browser for your approval or revision
+feedback. Enter sends
 the prompt to the focused Session, Tab switches Sessions, Ctrl-C interrupts a
 running turn, Ctrl-E expands folded output, and Ctrl-D quits. Open questions
 appear as a popup: arrow keys pick an option, or type a free answer.

@@ -143,6 +143,8 @@ struct PendingQuestion {
     request_id: String,
     session_id: String,
     session_ref: String,
+    /// Base64 PNG shown above the question in the browser (spec review).
+    image_png: Option<String>,
     question: String,
     options: Option<Vec<String>>,
     answer: Arc<QuestionAnswer>,
@@ -494,24 +496,11 @@ impl Inner {
             .get(&session.id)
             .copied()
             .unwrap_or(false);
-        // PlanGoal planning phase: until a SKILL.state run exists, turns are
-        // read-only goal-setting with the plan model (PR5).
-        let skill_exists = lock(&self.skill_runs).contains_key(&session.id);
-        if self.mode_of(&session.id) == DefaultMode::PlanGoal && !skill_exists {
+        if self.mode_of(&session.id) == DefaultMode::PlanGoal
+            && !lock(&self.skill_runs).contains_key(&session.id)
+        {
             plan_mode = true;
-            let cfg = config::load(self.config_dir.as_deref(), Some(&session.workspace.path))
-                .unwrap_or_default();
-            if let Some(plan_model) = cfg.models.plan.or(cfg.models.default) {
-                session.model = Some(plan_model);
-            }
-            let grilling = if cfg.modes.grilling.unwrap_or(false) {
-                " Interrogate the user with eht_question until the goal, scope, constraints, and acceptance criteria are unambiguous before presenting any plan."
-            } else {
-                ""
-            };
-            text = format!(
-                "You are in the goal-setting phase of a PlanGoal session. Pin down the goal and approach with the user; do not write code or modify files. When the goal and plan are concrete, present them with eht_plan — the user decides.{grilling}\n\nThe user's input: {text}"
-            );
+            self.apply_plangoal_transform(&mut session, &mut text);
         }
         let text = text.as_str();
 
@@ -568,6 +557,121 @@ impl Inner {
         }
         tracing::info!("turn started");
         Ok(())
+    }
+
+    /// `PlanGoal` planning phase: read-only goal-setting on the plan model.
+    /// Rewrites the prompt with the preamble and overrides the turn's model.
+    fn apply_plangoal_transform(&self, session: &mut Session, text: &mut String) {
+        let cfg = config::load(self.config_dir.as_deref(), Some(&session.workspace.path))
+            .unwrap_or_default();
+        if let Some(plan_model) = cfg.models.plan.or(cfg.models.default) {
+            session.model = Some(plan_model);
+        }
+        let grilling = if cfg.modes.grilling.unwrap_or(false) {
+            " Interrogate the user with eht_question until the goal, scope, constraints, and acceptance criteria are unambiguous before presenting any plan."
+        } else {
+            ""
+        };
+        let languages: Vec<&str> = [
+            cfg.modes.quint.unwrap_or(false).then_some("Quint"),
+            cfg.modes.alloy.unwrap_or(false).then_some("Alloy"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        let spec = if languages.is_empty() {
+            String::new()
+        } else {
+            format!(
+                " Before presenting the plan, write a {} specification of the plan's core state machine or invariants and submit it with eht_spec; iterate on the user's feedback until they approve, then present the plan.",
+                languages.join(" or ")
+            )
+        };
+        *text = format!(
+            "You are in the goal-setting phase of a PlanGoal session. Pin down the goal and approach with the user; do not write code or modify files. When the goal and plan are concrete, present them with eht_plan — the user decides.{grilling}{spec}\n\nThe user's input: {text}"
+        );
+    }
+
+    /// The `eht_spec` handler: gate check, verify/render, then the user
+    /// review through the question machinery. Approved returns the receipt;
+    /// anything else is revision feedback the model reads as the tool error.
+    fn present_spec(
+        self: &Arc<Self>,
+        session_id: &str,
+        input: &crate::spec_review::SpecInput,
+    ) -> Result<Value, String> {
+        use crate::spec_review::{SpecLanguage, base64_encode, verify};
+
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| format!("eht_spec: unknown session {session_id}"))?;
+        let cfg = config::load(self.config_dir.as_deref(), Some(&session.workspace.path))
+            .unwrap_or_default();
+        let enabled = match input.language {
+            SpecLanguage::Quint => cfg.modes.quint.unwrap_or(false),
+            SpecLanguage::Alloy => cfg.modes.alloy.unwrap_or(false),
+        };
+        if !enabled {
+            return Err(format!(
+                "eht_spec: {:?} specs are not enabled (modes.{} in config.yaml);                  do not submit one — present the plan directly",
+                input.language,
+                match input.language {
+                    SpecLanguage::Quint => "quint",
+                    SpecLanguage::Alloy => "alloy",
+                }
+            ));
+        }
+
+        let review = verify(input.language, &input.source)?;
+        let png = review.png.as_ref().map(|bytes| base64_encode(bytes));
+        let spec_ref = format!("{:?}", input.language).to_lowercase();
+        let session_ref = session.native_ref.clone();
+        let mut payload = json!({
+            "sessionRef": session_ref,
+            "language": spec_ref,
+            "summary": input.summary,
+            "log": review.log,
+        });
+        if let Some(server) = self.browser_server() {
+            payload["browserUrl"] = json!(server.card_url(&session_ref));
+        }
+        self.sink.emit("tool.spec", payload);
+
+        let question_text = match input.language {
+            SpecLanguage::Quint => format!(
+                "Approve this Quint specification of the plan?\n\n{}\n\n                 The diagram shows the verified state machine. Choose Approve,                  or type what must change.",
+                input.summary
+            ),
+            // Alloy has no state-machine diagram (ADR-0019): the source is
+            // the review artifact, inlined for the browser page.
+            SpecLanguage::Alloy => format!(
+                "Approve this Alloy specification of the plan?\n\n{}\n\n```\n{}\n```\n\n                 Choose Approve, or type what must change.",
+                input.summary,
+                input.source.chars().take(8192).collect::<String>()
+            ),
+        };
+        let answer = self.ask_question_inner(
+            session_id,
+            Question {
+                question: question_text,
+                options: Some(vec!["Approve".to_string()]),
+            },
+            QUESTION_CONTINUATION_TIMEOUT,
+            png,
+        )?;
+        if answer.trim() == "Approve" {
+            Ok(json!({
+                "ok": true,
+                "approved": true,
+                "log": review.log,
+            }))
+        } else {
+            Err(format!(
+                "The user requested changes to the spec: {answer}\n\
+                 Revise the spec and resubmit with eht_spec."
+            ))
+        }
     }
 
     /// The `eht_plan` handler: show the plan, then block on the user's
@@ -821,6 +925,18 @@ impl Inner {
         q: Question,
         timeout: Duration,
     ) -> Result<String, String> {
+        self.ask_question_inner(session_id, q, timeout, None)
+    }
+
+    /// `image_png` is a base64 review PNG shown above the question in the
+    /// browser (PR6); ordinary questions pass `None`.
+    fn ask_question_inner(
+        self: &Arc<Self>,
+        session_id: &str,
+        q: Question,
+        timeout: Duration,
+        image_png: Option<String>,
+    ) -> Result<String, String> {
         let session = self
             .sessions
             .get(session_id)
@@ -845,6 +961,7 @@ impl Inner {
                     request_id: uuid::Uuid::new_v4().to_string(),
                     session_id: session_id.to_string(),
                     session_ref: session.native_ref,
+                    image_png,
                     question: question.clone(),
                     options: options.clone(),
                     answer: Arc::default(),
@@ -870,6 +987,7 @@ impl Inner {
                 server.publish(
                     &pending.request_id,
                     Page::Question {
+                        image_png: pending.image_png.clone(),
                         question: pending.question.clone(),
                         options: pending.options.clone(),
                     },
@@ -1965,6 +2083,22 @@ fn build_tools(inner: &Arc<Inner>, session_id: &str) -> Vec<EhtTool> {
             plan.present_plan(&plan_session, proposal)
         }),
     ];
+    // `eht_spec` is registered only when a gate is on: the schema otherwise
+    // costs prompt tokens in every session without ever being usable.
+    let spec_enabled = inner
+        .sessions
+        .get(session_id)
+        .and_then(|session| {
+            config::load(inner.config_dir.as_deref(), Some(&session.workspace.path)).ok()
+        })
+        .is_some_and(|cfg| cfg.modes.quint.unwrap_or(false) || cfg.modes.alloy.unwrap_or(false));
+    if spec_enabled {
+        let spec = Arc::clone(inner);
+        let spec_session = session_id.to_string();
+        list.push(crate::spec_review::spec_tool(move |input| {
+            spec.present_spec(&spec_session, &input)
+        }));
+    }
     if lock(&inner.skill_runs)
         .get(session_id)
         .is_some_and(|run| *lock(&run.phase) == RunPhase::Active)
@@ -2354,6 +2488,22 @@ mod tests {
                                             session_id,
                                             text: "waiting".to_string(),
                                             message_id: Some("message-hold".to_string()),
+                                        }),
+                                    )
+                                    .unwrap();
+                                }
+                                _ if content.contains("write the spec") => {
+                                    api::write_frame(
+                                        &mut writer,
+                                        &ServerFrame::event(ApiEvent::ToolCall {
+                                            session_id,
+                                            call_id: "spec-call-1".to_string(),
+                                            name: "eht_spec".to_string(),
+                                            input: json!({
+                                                "language": "quint",
+                                                "source": "module counter {\n  var n: int\n  var diagram: { state: str, via: str }\n  action init = all {\n    n' = 0,\n    diagram' = { state: \"zero\", via: \"init\" },\n  }\n  action step = all {\n    n' = n + 1,\n    diagram' = { state: if (n >= 1) \"many\" else \"one\", via: \"step\" },\n  }\n  run counterTest = init.then(step).then(step)\n}\n",
+                                                "summary": "counter reaches many",
+                                            }),
                                         }),
                                     )
                                     .unwrap();
@@ -2958,6 +3108,54 @@ mod tests {
                     out
                 }
             ),
+        );
+        app.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spec_approval_flows_through_the_question() {
+        if !crate::spec_review::quint_tools_available() {
+            eprintln!("pinned Quint tools not installed; skipping");
+            return;
+        }
+        let fake = FakeHarness::start();
+        let sink = Arc::new(Recorder::default());
+        let app = Arc::new(EhtApp::new_for_tests_with_client(
+            Arc::clone(&sink) as Arc<dyn EventSink>,
+            fake.client(),
+        ));
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(workspace.path().join(".eht")).unwrap();
+        std::fs::write(
+            workspace.path().join(".eht/config.yaml"),
+            "modes:\n  quint: true\n",
+        )
+        .unwrap();
+        let session = app.seed_session(workspace.path(), "sdk-session", SessionStatus::Idle);
+
+        app.send_prompt(&session.id, "write the spec first")
+            .unwrap();
+        wait_until(|| !sink.payloads("tool.spec").is_empty());
+        wait_until(|| !sink.payloads("tool.question").is_empty());
+        let asked = sink.payloads("tool.question").remove(0);
+        let request_id = asked["requestId"].as_str().unwrap().to_string();
+        assert!(
+            asked["question"]
+                .as_str()
+                .unwrap()
+                .contains("Approve this Quint specification"),
+            "{asked}"
+        );
+        app.answer_question(&request_id, "Approve").unwrap();
+        wait_until(|| app.list_sessions()[0].status == SessionStatus::Idle);
+        let spec_payloads = sink.payloads("tool.spec");
+        assert!(
+            spec_payloads[0]["log"]
+                .as_str()
+                .unwrap()
+                .contains("passing"),
+            "{spec_payloads:?}"
         );
         app.shutdown();
     }

@@ -61,6 +61,10 @@ They do not imply provider selection or native Plan Mode support; those remain
 distinct limitations.
 _Avoid_: Provider-specific guarantee
 
+**Hook** — a YAML-configured gate (`pre_tool`) or observer (`post_tool`)
+around EHT-executed custom tools, contract-compatible with jcode's HOOKS.md
+(ADR-0024); gate failures fail open.
+
 **Routing** — one opt-in Jev classification at skill-run start picks the
 run's model from `routing.candidates` (ADR-0023); failure never blocks.
 

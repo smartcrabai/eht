@@ -8,6 +8,7 @@ pub mod browser;
 pub mod config;
 pub mod domain;
 pub mod event;
+pub mod hooks;
 pub mod jcode;
 pub mod plan_mode;
 pub mod routing;

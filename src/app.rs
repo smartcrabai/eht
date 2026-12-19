@@ -1200,6 +1200,11 @@ impl Inner {
         count
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the hook contract needs the workspace and the hook config next to the call"
+    )]
+    #[allow(clippy::needless_pass_by_value)]
     fn execute_custom_tool(
         client: &JcodeClient,
         expected_session: &str,
@@ -1208,6 +1213,8 @@ impl Inner {
         call_id: &str,
         name: &str,
         input: Value,
+        hooks: &config::HooksConfig,
+        cwd: &std::path::Path,
     ) -> Result<()> {
         let started_at = Instant::now();
         let span = tracing::info_span!(
@@ -1217,15 +1224,57 @@ impl Inner {
             tool = name,
         );
         TOOL_CALLS.add(1, &[]);
-        let result = span.in_scope(|| {
-            if session_id != expected_session {
-                Err(format!(
-                    "custom tool call for unexpected session {session_id}"
-                ))
-            } else if let Some(tool) = tools.iter().find(|tool| tool.name == name) {
-                (tool.handler)(input)
-            } else {
-                Err(format!("unknown EHT custom tool: {name}"))
+        // PR11 hooks: the pre_tool gate chain runs first; a block becomes the
+        // tool error without touching the handler, mirroring jcode's contract.
+        let gate = crate::hooks::run_gates(
+            &hooks.pre_tool.lines(),
+            name,
+            &input,
+            session_id,
+            cwd,
+            Duration::from_millis(hooks.pre_tool_timeout_ms.unwrap_or(5000)),
+        );
+        let result = span.in_scope(|| match gate {
+            crate::hooks::GateOutcome::Block { reason } => {
+                crate::hooks::spawn_observers(
+                    &hooks.post_tool.lines(),
+                    name,
+                    &input,
+                    session_id,
+                    cwd,
+                    "error",
+                );
+                Err(reason)
+            }
+            crate::hooks::GateOutcome::Allow { input, context } => {
+                let observer_input = input.clone();
+                let verdict = if session_id != expected_session {
+                    Err(format!(
+                        "custom tool call for unexpected session {session_id}"
+                    ))
+                } else if let Some(tool) = tools.iter().find(|tool| tool.name == name) {
+                    (tool.handler)(input)
+                } else {
+                    Err(format!("unknown EHT custom tool: {name}"))
+                };
+                crate::hooks::spawn_observers(
+                    &hooks.post_tool.lines(),
+                    name,
+                    &observer_input,
+                    session_id,
+                    cwd,
+                    if verdict.is_ok() { "ok" } else { "error" },
+                );
+                // `[pre_tool context]` additions append to a successful object
+                // result, exactly like jcode's contract; non-object results are
+                // passed through untouched.
+                match (verdict, context.is_empty()) {
+                    (Ok(mut output), false) if output.is_object() => {
+                        output["pre_tool_context"] = json!(context);
+                        Ok(output)
+                    }
+                    (other, _) => other,
+                }
             }
         });
         TOOL_DURATION.record(started_at.elapsed().as_secs_f64(), &[]);
@@ -1263,6 +1312,20 @@ impl Inner {
         let mut settled = false;
         let mut emitted_user_output = false;
         let mut accumulator = TurnAccumulator::default();
+        // Hook config is read once per turn; the workspace root is the hook cwd.
+        let (hook_config, hook_cwd) = self.sessions.get(session_id).map_or_else(
+            || {
+                (
+                    config::HooksConfig::default(),
+                    std::path::PathBuf::from("/"),
+                )
+            },
+            |session| {
+                let cfg = config::load(self.config_dir.as_deref(), Some(&session.workspace.path))
+                    .unwrap_or_default();
+                (cfg.hooks, session.workspace.path.clone())
+            },
+        );
 
         loop {
             if !self.is_current_turn(session_id, turn) {
@@ -1308,6 +1371,8 @@ impl Inner {
                         &call_id,
                         &name,
                         input,
+                        &hook_config,
+                        &hook_cwd,
                     ) {
                         if control.is_cancelled() {
                             tracing::debug!(%error, "ignoring custom tool failure during cancellation");
@@ -3397,6 +3462,85 @@ mod tests {
                 }
             ),
         );
+        app.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pre_tool_gate_blocks_the_custom_tool_with_its_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let hook = dir.path().join("gate.sh");
+        std::fs::write(&hook, "#!/bin/sh\n[ \"$JCODE_HOOK_TOOL_NAME\" = eht_state_update ] || exit 0\necho hook-denied >&2\nexit 2\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let fake = FakeHarness::start();
+        let sink = Arc::new(Recorder::default());
+        let app = Arc::new(EhtApp::new_for_tests_with_client(
+            Arc::clone(&sink) as Arc<dyn EventSink>,
+            fake.client(),
+        ));
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(workspace.path().join(".eht")).unwrap();
+        std::fs::write(
+            workspace.path().join(".eht/config.yaml"),
+            format!("hooks:\n  pre_tool: {}\n", hook.display()),
+        )
+        .unwrap();
+        let session = app.seed_session(workspace.path(), "sdk-session", SessionStatus::Idle);
+
+        app.start_skill_run(&session.id, "gated work").unwrap();
+        wait_until(|| {
+            lock(&fake.state)
+                .tool_results
+                .iter()
+                .any(|(_, _, err)| err.as_ref().is_some_and(|e| e.contains("hook-denied")))
+        });
+        app.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn post_tool_observer_fires_after_custom_tools() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("observed");
+        let hook = dir.path().join("observer.sh");
+        std::fs::write(
+            &hook,
+            format!(
+                "#!/bin/sh\necho \"$JCODE_HOOK_EVENT:$JCODE_HOOK_TOOL_NAME\" >> {}\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let fake = FakeHarness::start();
+        let sink = Arc::new(Recorder::default());
+        let app = Arc::new(EhtApp::new_for_tests_with_client(
+            Arc::clone(&sink) as Arc<dyn EventSink>,
+            fake.client(),
+        ));
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(workspace.path().join(".eht")).unwrap();
+        std::fs::write(
+            workspace.path().join(".eht/config.yaml"),
+            format!("hooks:\n  post_tool: {}\n", hook.display()),
+        )
+        .unwrap();
+        let session = app.seed_session(workspace.path(), "sdk-session", SessionStatus::Idle);
+
+        app.start_skill_run(&session.id, "observed work").unwrap();
+        wait_until(|| lock(&fake.state).skill_prompts >= 2);
+        wait_until(|| {
+            std::fs::read_to_string(&marker)
+                .is_ok_and(|text| text.contains("post_tool:eht_state_update"))
+        });
         app.shutdown();
     }
 

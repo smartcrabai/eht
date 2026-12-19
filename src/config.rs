@@ -21,6 +21,7 @@ const CONFIG_FILE: &str = "config.yaml";
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub models: ModelsConfig,
+    pub hooks: HooksConfig,
     pub routing: RoutingConfig,
     pub modes: ModesConfig,
     pub ui: UiConfig,
@@ -40,6 +41,46 @@ pub struct ModelsConfig {
     pub advisor: Option<String>,
     /// Reasoning effort for new Sessions; unset keeps the jcode default.
     pub reasoning_effort: Option<ReasoningEffort>,
+}
+
+/// One hook command line or several in declaration order; both YAML shapes
+/// (`hook: "cmd"` and `hook: ["cmd1", "cmd2"]`) mean the same.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(untagged)]
+pub enum HookCommands {
+    /// No hook configured.
+    #[default]
+    None,
+    /// One command line.
+    One(String),
+    /// Several command lines in declaration order.
+    Many(Vec<String>),
+}
+
+impl HookCommands {
+    /// The command lines as a flat list, empty entries included — the runner
+    /// skips blanks exactly like jcode does.
+    #[must_use]
+    pub fn lines(&self) -> Vec<String> {
+        match self {
+            Self::None => Vec::new(),
+            Self::One(line) => vec![line.clone()],
+            Self::Many(lines) => lines.clone(),
+        }
+    }
+}
+
+/// Lifecycle hooks around EHT-executed custom tools (PR11, ADR-0024); the
+/// contract mirrors jcode's HOOKS.md.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HooksConfig {
+    /// Synchronous gate before every custom tool; exit 2 or a JSON deny blocks.
+    pub pre_tool: HookCommands,
+    /// Fire-and-forget observer after every custom tool.
+    pub post_tool: HookCommands,
+    /// Gate timeout in milliseconds; unset uses 5000.
+    pub pre_tool_timeout_ms: Option<u64>,
 }
 
 /// Jev model routing (PR10): unset or empty `candidates` disables routing.
@@ -115,6 +156,22 @@ impl Config {
             routing: RoutingConfig {
                 candidates: over.routing.candidates.or(self.routing.candidates),
                 jev: over.routing.jev.or(self.routing.jev),
+            },
+            hooks: HooksConfig {
+                pre_tool: if matches!(over.hooks.pre_tool, HookCommands::None) {
+                    self.hooks.pre_tool
+                } else {
+                    over.hooks.pre_tool
+                },
+                post_tool: if matches!(over.hooks.post_tool, HookCommands::None) {
+                    self.hooks.post_tool
+                } else {
+                    over.hooks.post_tool
+                },
+                pre_tool_timeout_ms: over
+                    .hooks
+                    .pre_tool_timeout_ms
+                    .or(self.hooks.pre_tool_timeout_ms),
             },
             models: ModelsConfig {
                 default: over.models.default.or(self.models.default),

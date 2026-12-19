@@ -148,7 +148,9 @@ children); cancelling the parent turn cancels its children. With
 the work before completion — reference only, never blocking. With
 `routing.candidates` and `OPENROUTER_API_KEY` set, one Jev classification picks
 each skill run's model before it starts (paid per call, opt-in only); failure
-keeps the default. Enter sends
+keeps the default. `hooks.pre_tool`/`hooks.post_tool` mirror jcode's hook
+contract for the custom tools EHT executes itself: gates block or rewrite,
+observers are fire-and-forget, failures fail open. Enter sends
 the prompt to the focused Session, Tab switches Sessions, Ctrl-C interrupts a
 running turn, Ctrl-E expands folded output, and Ctrl-D quits. Open questions
 appear as a popup: arrow keys pick an option, or type a free answer.

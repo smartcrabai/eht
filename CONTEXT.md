@@ -61,6 +61,10 @@ They do not imply provider selection or native Plan Mode support; those remain
 distinct limitations.
 _Avoid_: Provider-specific guarantee
 
+**Workflow** — model-written JavaScript orchestrating concurrent subagents
+through `eht_workflow` (ADR-0025); deterministic, approved before running,
+resumable, started by the `ultracode` magic word or a saved workflow name.
+
 **Hook** — a YAML-configured gate (`pre_tool`) or observer (`post_tool`)
 around EHT-executed custom tools, contract-compatible with jcode's HOOKS.md
 (ADR-0024); gate failures fail open.

@@ -20,3 +20,4 @@ pub mod telemetry;
 pub mod tools;
 pub mod tui;
 pub mod types;
+pub mod workflow;

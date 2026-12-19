@@ -357,6 +357,8 @@ struct Inner {
     config_dir: Option<PathBuf>,
     /// Lazily started terminal-browser page server; `None` when it cannot bind.
     browser_once: std::sync::OnceLock<Option<Arc<BrowserServer>>>,
+    /// Workflow names the user approved with "don't ask again" (per process).
+    workflow_approved: Mutex<std::collections::HashSet<String>>,
     subagent_slots: crate::subagent::SubagentSlots,
     /// Active SKILL.state runs by Session id.
     skill_runs: Mutex<HashMap<String, Arc<RunState>>>,
@@ -525,6 +527,16 @@ impl Inner {
             plan_mode = true;
             self.apply_plangoal_transform(&mut session, &mut text);
         }
+        // Dynamic Workflows (PR12): the `ultracode` Magic Word asks the model
+        // to orchestrate the task as a workflow through `eht_workflow`.
+        if crate::domain::magic_words::find_magic_words(&text)
+            .iter()
+            .any(|hit| hit.word == "ultracode")
+        {
+            text = format!(
+                "The user invoked ultracode. Orchestrate this task as a dynamic workflow:                  write JavaScript starting with `export const meta` and run it with the                  eht_workflow tool. Inside the script use agent(prompt, options) for                  self-contained subtasks, pipeline/parallel for concurrency, and phase()                  to structure progress. The script must be deterministic (no Date.now,                  Math.random, bare new Date(), or import()). Saved workflows live in                  .eht/workflows/ and ~/.config/eht/workflows/; the built-in deep-research                  workflow is available as `deep-research`.\n\nThe user's input: {text}"
+            );
+        }
         let text = text.as_str();
 
         let mut runs = lock(&self.runs);
@@ -613,6 +625,157 @@ impl Inner {
         *text = format!(
             "You are in the goal-setting phase of a PlanGoal session. Pin down the goal and approach with the user; do not write code or modify files. When the goal and plan are concrete, present them with eht_plan — the user decides.{grilling}{spec}\n\nThe user's input: {text}"
         );
+    }
+
+    /// The `eht_workflow` handler: validate, approve, run (PR12). Approval
+    /// goes through the question machinery: Yes / Yes, don't ask again /
+    /// View script / No. "Don't ask again" is remembered per workflow name
+    /// for the lifetime of this app process.
+    /// The pre-run approval question loop; `false` declines. Viewing the
+    /// script publishes it to the browser page and re-asks.
+    fn approve_workflow(
+        self: &Arc<Self>,
+        session_id: &str,
+        meta: &crate::workflow::WorkflowMeta,
+        script: &str,
+    ) -> Result<bool, String> {
+        let remembered = lock(&self.workflow_approved).contains(&meta.name);
+        if remembered {
+            return Ok(true);
+        }
+        {
+            let mut question_text = format!(
+                "Run workflow '{}' ({})?",
+                meta.name,
+                if meta.description.is_empty() {
+                    "no description"
+                } else {
+                    &meta.description
+                }
+            );
+            loop {
+                let answer = self.ask_question(
+                    session_id,
+                    Question {
+                        question: question_text.clone(),
+                        options: Some(vec![
+                            "Yes".to_string(),
+                            "Yes, don't ask again".to_string(),
+                            "View script".to_string(),
+                            "No".to_string(),
+                        ]),
+                    },
+                )?;
+                match answer.trim() {
+                    "Yes" => break,
+                    "Yes, don't ask again" => {
+                        lock(&self.workflow_approved).insert(meta.name.clone());
+                        break;
+                    }
+                    "View script" => {
+                        if let Some(server) = self.browser_server() {
+                            let session_ref = self.session_ref(session_id);
+                            server.publish(
+                                &session_ref,
+                                Page::Html(format!(
+                                    "<!doctype html><meta charset=utf-8><title>{}</title><body style=\"font-family:monospace;background:#1a1b26;color:#c0caf5;padding:2em\"><h2>{}</h2><pre>{}</pre>",
+                                    meta.name,
+                                    meta.name,
+                                    script
+                                        .replace('&', "&amp;")
+                                        .replace('<', "&lt;")
+                                )),
+                            );
+                        }
+                        question_text.push_str("\n\n(script shown in the browser page)");
+                    }
+                    _ => return Ok(false),
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn run_workflow_tool(
+        self: &Arc<Self>,
+        session_id: &str,
+        script: &str,
+        args: &Value,
+    ) -> Result<Value, String> {
+        let (rewritten, meta) = crate::workflow::validate_script(script)?;
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| format!("no Session with id {session_id}"))?;
+        if !self.approve_workflow(session_id, &meta, script)? {
+            return Ok(json!({"ok": false, "declined": true}));
+        }
+
+        let workspace = session.workspace.path.clone();
+        let state_dir = workspace.join(".eht/state").join(&session.id);
+        let connect = Arc::clone(&self.connect);
+        let wf_workspace = workspace.clone();
+        let cfg = config::load(self.config_dir.as_deref(), Some(&workspace)).unwrap_or_default();
+        let subagent_model = cfg.models.subagent;
+        let sink = Arc::clone(&self.sink);
+        let session_ref = self.session_ref(session_id);
+        let context = crate::workflow::WorkflowContext {
+            state_dir,
+            workspace: wf_workspace.clone(),
+            run_agent: Arc::new(move |prompt, model, stall| {
+                let client = connect().map_err(|e| e.to_string())?;
+                let outcome = crate::subagent::run_child_session(
+                    &client,
+                    Some(wf_workspace.to_string_lossy().into_owned()),
+                    model.or(subagent_model.as_deref()),
+                    prompt,
+                    false,
+                    stall,
+                    &|| false,
+                )?;
+                if outcome.cancelled {
+                    return Err("agent cancelled".to_string());
+                }
+                Ok(outcome.text)
+            }),
+            emit: Arc::new(move |event, payload| {
+                sink.emit(
+                    event,
+                    json!({
+                        "sessionRef": session_ref,
+                        "data": payload,
+                    }),
+                );
+            }),
+        };
+        let control_cancelled = {
+            let runs = lock(&self.runs);
+            runs.get(session_id).map(|run| Arc::clone(&run.control))
+        };
+        let cancelled: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+            control_cancelled
+                .as_ref()
+                .is_some_and(|control| control.is_cancelled())
+        });
+        let report = crate::workflow::run_script(&rewritten, args, context, &meta, cancelled)?;
+        if report.large {
+            self.sink.emit(
+                "workflow.warning",
+                json!({
+                    "sessionRef": self.session_ref(session_id),
+                    "message": format!(
+                        "Large workflow: {} agents dispatched (threshold 25)",
+                        report.agents_dispatched
+                    ),
+                }),
+            );
+        }
+        Ok(json!({
+            "ok": true,
+            "outcome": report.outcome,
+            "agents": report.agents_dispatched,
+            "replayed": report.agents_replayed,
+        }))
     }
 
     /// One Jev classification for a run about to start; `None` keeps the
@@ -2063,6 +2226,7 @@ impl Inner {
             sessions: SessionStore::new(),
             workspaces: WorkspaceStore::new(),
             browser_once: std::sync::OnceLock::new(),
+            workflow_approved: Mutex::new(std::collections::HashSet::new()),
             subagent_slots: crate::subagent::SubagentSlots::new(2),
             pending: Mutex::new(HashMap::new()),
             runs: Mutex::new(HashMap::new()),
@@ -2267,6 +2431,7 @@ fn drive_turn(
 }
 
 /// Build EHT's session-scoped custom tool handlers.
+#[allow(clippy::too_many_lines)]
 fn build_tools(inner: &Arc<Inner>, session_id: &str) -> Vec<EhtTool> {
     let html = Arc::clone(inner);
     let html_session = session_id.to_string();
@@ -2315,6 +2480,49 @@ fn build_tools(inner: &Arc<Inner>, session_id: &str) -> Vec<EhtTool> {
         list.push(crate::spec_review::spec_tool(move |input| {
             spec.present_spec(&spec_session, &input)
         }));
+    }
+    {
+        let wf = Arc::clone(inner);
+        let wf_session = session_id.to_string();
+        list.push(EhtTool {
+            name: "eht_workflow".to_string(),
+            description: concat!(
+                "Run a dynamic workflow: JavaScript orchestrating concurrent `agent()` ",
+                "subagent calls. The script starts with `export const meta` and is ",
+                "user-approved before it runs. Deterministic only: no Date.now, ",
+                "Math.random, bare new Date(), or import()."
+            )
+            .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "required": ["script"],
+                "properties": {
+                    "script": {"type": "string", "description": "The workflow source"},
+                    "name": {"type": "string", "description": "A saved workflow name instead of inline source"},
+                    "args": {"type": "object", "description": "The `args` global"}
+                }
+            }),
+            handler: Arc::new(move |input| {
+                let args = input.get("args").cloned().unwrap_or_else(|| json!({}));
+                let inline = input.get("script").and_then(Value::as_str);
+                let source = match (inline, input.get("name").and_then(Value::as_str)) {
+                    (Some(script), _) => script.to_string(),
+                    (None, Some(name)) => {
+                        let session = wf
+                            .sessions
+                            .get(&wf_session)
+                            .ok_or_else(|| format!("no Session with id {wf_session}"))?;
+                        crate::workflow::load_named(
+                            name,
+                            &session.workspace.path,
+                            wf.config_dir.as_deref(),
+                        )?
+                    }
+                    _ => return Err("eht_workflow needs `script` or `name`".to_string()),
+                };
+                wf.run_workflow_tool(&wf_session, &source, &args)
+            }),
+        });
     }
     if lock(&inner.skill_runs)
         .get(session_id)
@@ -2805,6 +3013,27 @@ mod tests {
                                         ApiEvent::TurnDone {
                                             session_id: session_id.clone(),
                                             success: Some(true),
+                                            stop_reason: None,
+                                            pending_soft_interrupts: None,
+                                        },
+                                    ] {
+                                        api::write_frame(&mut writer, &ServerFrame::event(event))
+                                            .unwrap();
+                                    }
+                                }
+                                _ if content.contains("run a workflow") => {
+                                    let script = "export const meta = {\"name\":\"t\"}\nconst r = await agent('child task inside workflow');\nreturn r;";
+                                    let tool_input = json!({"script": script});
+                                    for event in [
+                                        ApiEvent::ToolCall {
+                                            session_id: session_id.clone(),
+                                            call_id: "wf-call-1".to_string(),
+                                            name: "eht_workflow".to_string(),
+                                            input: tool_input,
+                                        },
+                                        ApiEvent::TurnDone {
+                                            session_id: session_id.clone(),
+                                            success: None,
                                             stop_reason: None,
                                             pending_soft_interrupts: None,
                                         },
@@ -3462,6 +3691,40 @@ mod tests {
                 }
             ),
         );
+        app.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workflow_runs_end_to_end_after_approval() {
+        let fake = FakeHarness::start();
+        let sink = Arc::new(Recorder::default());
+        let app = Arc::new(EhtApp::new_for_tests_with_client(
+            Arc::clone(&sink) as Arc<dyn EventSink>,
+            fake.client(),
+        ));
+        let workspace = tempfile::tempdir().unwrap();
+        let session = app.seed_session(workspace.path(), "sdk-session", SessionStatus::Idle);
+
+        app.send_prompt(&session.id, "please run a workflow")
+            .unwrap();
+        // Approval question for the workflow appears; approve it.
+        wait_until(|| !sink.payloads("tool.question").is_empty());
+        let asked = sink.payloads("tool.question").remove(0);
+        let request_id = asked["requestId"].as_str().unwrap().to_string();
+        app.answer_question(&request_id, "Yes").unwrap();
+        wait_until(|| {
+            lock(&fake.state).tool_results.iter().any(|(_, output, _)| {
+                output.contains("\"ok\":true") || output.contains("child report")
+            })
+        });
+        wait_until(|| app.list_sessions()[0].status == SessionStatus::Idle);
+        let results = lock(&fake.state).tool_results.clone();
+        let wf_result = results
+            .iter()
+            .find(|(_, output, _)| output.contains("child report"))
+            .unwrap_or_else(|| panic!("workflow tool result missing: {results:?}"));
+        assert!(wf_result.1.contains("agents"), "{:?}", wf_result.1);
         app.shutdown();
     }
 

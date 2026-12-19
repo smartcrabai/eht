@@ -1,0 +1,204 @@
+//! YAML configuration: a user file and an optional per-Workspace file.
+//!
+//! - User: `$XDG_CONFIG_HOME/eht/config.yaml`, else `~/.config/eht/config.yaml`.
+//! - Workspace: `<workspace>/.eht/config.yaml`.
+//!
+//! Every field is optional; a Workspace value replaces the user value field by
+//! field. Unknown keys and mistyped values are errors that name the file, so a
+//! typo never silently falls back to a default.
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result};
+use serde::Deserialize;
+
+use crate::types::{ReasoningEffort, VisibilityMode, VisibilitySettings};
+
+const CONFIG_FILE: &str = "config.yaml";
+
+/// One parsed `config.yaml`, or the merge of several.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct Config {
+    pub models: ModelsConfig,
+    pub ui: UiConfig,
+}
+
+/// Models applied to newly created Sessions.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModelsConfig {
+    /// Model id for new Sessions; unset keeps the jcode session default.
+    pub default: Option<String>,
+    /// Reasoning effort for new Sessions; unset keeps the jcode default.
+    pub reasoning_effort: Option<ReasoningEffort>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct UiConfig {
+    pub visibility: VisibilityConfig,
+}
+
+/// Initial Visibility Mode per category (CONTEXT.md).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct VisibilityConfig {
+    pub tool_call: Option<VisibilityMode>,
+    pub user_output: Option<VisibilityMode>,
+    pub thought: Option<VisibilityMode>,
+    pub rolling_max_lines: Option<u32>,
+}
+
+impl Config {
+    /// Field-wise merge: every value set in `over` replaces the one in `self`.
+    #[must_use]
+    pub fn merge(self, over: Self) -> Self {
+        let visibility = over.ui.visibility;
+        let base = self.ui.visibility;
+        Self {
+            models: ModelsConfig {
+                default: over.models.default.or(self.models.default),
+                reasoning_effort: over
+                    .models
+                    .reasoning_effort
+                    .or(self.models.reasoning_effort),
+            },
+            ui: UiConfig {
+                visibility: VisibilityConfig {
+                    tool_call: visibility.tool_call.or(base.tool_call),
+                    user_output: visibility.user_output.or(base.user_output),
+                    thought: visibility.thought.or(base.thought),
+                    rolling_max_lines: visibility.rolling_max_lines.or(base.rolling_max_lines),
+                },
+            },
+        }
+    }
+
+    /// The built-in Visibility defaults with the configured overrides applied.
+    #[must_use]
+    pub fn visibility(&self) -> VisibilitySettings {
+        let defaults = VisibilitySettings::default();
+        let configured = &self.ui.visibility;
+        VisibilitySettings {
+            tool_call: configured.tool_call.unwrap_or(defaults.tool_call),
+            user_output: configured.user_output.unwrap_or(defaults.user_output),
+            thought: configured.thought.unwrap_or(defaults.thought),
+            rolling_max_lines: configured
+                .rolling_max_lines
+                .unwrap_or(defaults.rolling_max_lines),
+        }
+    }
+}
+
+/// `$XDG_CONFIG_HOME/eht`, else `~/.config/eht`; `None` without a home.
+#[must_use]
+pub fn user_config_dir() -> Option<PathBuf> {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .or_else(|| home::home_dir().map(|home| home.join(".config")))
+        .map(|dir| dir.join("eht"))
+}
+
+/// Parse one `config.yaml`; a missing file is an empty config.
+///
+/// # Errors
+///
+/// Returns an error naming the file when it is unreadable, is not valid YAML,
+/// or contains an unknown key or a mistyped value.
+pub fn load_file(path: &Path) -> Result<Config> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Config::default()),
+        Err(err) => {
+            return Err(anyhow::Error::new(err).context(format!("reading {}", path.display())));
+        }
+    };
+    if raw.trim().is_empty() {
+        return Ok(Config::default());
+    }
+    serde_saphyr::from_str(&raw).with_context(|| format!("invalid config {}", path.display()))
+}
+
+/// The user config merged with an optional Workspace config.
+///
+/// # Errors
+///
+/// Returns the first error from [`load_file`].
+pub fn load(user_dir: Option<&Path>, workspace: Option<&Path>) -> Result<Config> {
+    let user = match user_dir {
+        Some(dir) => load_file(&dir.join(CONFIG_FILE))?,
+        None => Config::default(),
+    };
+    let Some(workspace) = workspace else {
+        return Ok(user);
+    };
+    Ok(user.merge(load_file(&workspace.join(".eht").join(CONFIG_FILE))?))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    fn write(dir: &Path, rel: &str, body: &str) {
+        let path = dir.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, body).unwrap();
+    }
+
+    #[test]
+    fn workspace_values_override_user_values_field_by_field() {
+        let user = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        write(
+            user.path(),
+            "config.yaml",
+            "models:\n  default: user-model\n  reasoning_effort: high\nui:\n  visibility:\n    thought: full\n",
+        );
+        write(
+            ws.path(),
+            ".eht/config.yaml",
+            "models:\n  default: ws-model\n",
+        );
+
+        let config = load(Some(user.path()), Some(ws.path())).unwrap();
+        assert_eq!(config.models.default.as_deref(), Some("ws-model"));
+        assert_eq!(config.models.reasoning_effort, Some(ReasoningEffort::High));
+        assert_eq!(config.visibility().thought, VisibilityMode::Full);
+        assert_eq!(
+            config.visibility().tool_call,
+            VisibilitySettings::default().tool_call
+        );
+    }
+
+    #[test]
+    fn missing_and_empty_files_are_empty_configs() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(load(Some(dir.path()), Some(dir.path())).unwrap(), Config::default());
+        write(dir.path(), "config.yaml", "\n");
+        assert_eq!(load(Some(dir.path()), None).unwrap(), Config::default());
+        assert_eq!(load(None, None).unwrap(), Config::default());
+    }
+
+    #[test]
+    fn unknown_keys_and_wrong_types_name_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        for body in [
+            "modles:\n  default: x\n",
+            "models:\n  defualt: x\n",
+            "models:\n  reasoning_effort: extreme\n",
+            "ui:\n  visibility:\n    rolling_max_lines: many\n",
+        ] {
+            write(dir.path(), "config.yaml", body);
+            let err = load(Some(dir.path()), None).unwrap_err();
+            let message = format!("{err:#}");
+            assert!(
+                message.contains(&dir.path().join("config.yaml").display().to_string()),
+                "{body}: {message}"
+            );
+        }
+    }
+}

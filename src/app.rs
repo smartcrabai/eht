@@ -11,6 +11,7 @@
 //! - ADR-0015: EHT tools are per-session custom SDK tools, not home MCP servers.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -22,6 +23,7 @@ use opentelemetry::metrics::{Counter, Histogram};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::config;
 use crate::event::{StreamChunk, TurnAccumulator};
 use crate::jcode;
 use crate::plan_mode::{self, PlanDecision, PlanModeResult};
@@ -340,6 +342,8 @@ struct ActiveRun {
 struct Inner {
     sink: Arc<dyn EventSink>,
     connect: JcodeConnector,
+    /// User config directory; `None` in tests and without a home directory.
+    config_dir: Option<PathBuf>,
     sessions: SessionStore,
     workspaces: WorkspaceStore,
     pending: Mutex<HashMap<String, PendingQuestion>>,
@@ -806,12 +810,16 @@ impl EhtApp {
     /// Returns an error when the shared runtime cannot connect or its API
     /// bridge lacks `session_tools`.
     pub fn new(sink: Arc<dyn EventSink>) -> Result<Self> {
+        let config_dir = config::user_config_dir();
+        let visibility = config::load(config_dir.as_deref(), None)?.visibility();
         let connect: JcodeConnector = Arc::new(jcode::connect_shared_runtime);
         let client = connect()?;
         require_session_tools(&client)?;
         drop(client);
+        let inner = Inner::new(sink, connect, config_dir);
+        *lock(&inner.visibility) = visibility;
         Ok(Self {
-            inner: Arc::new(Inner::new(sink, connect)),
+            inner: Arc::new(inner),
         })
     }
 
@@ -952,14 +960,26 @@ impl EhtApp {
         }
 
         let workspace = self.inner.workspaces.open(workspace_path)?;
+        let models =
+            config::load(self.inner.config_dir.as_deref(), Some(&workspace.path))?.models;
         let client = (self.inner.connect)()?;
         require_session_tools(&client)?;
         let native_session =
             client.create_session(Some(workspace.path.to_string_lossy().into_owned()))?;
-        let session =
+        let mut session =
             self.inner
                 .sessions
                 .create(provider, &workspace, &native_session.session_id)?;
+        if models.default.is_some() {
+            session = self.inner.sessions.set_model(&session.id, models.default)?;
+        }
+        if models.reasoning_effort.is_some() {
+            session = self.inner.sessions.set_run_options(
+                &session.id,
+                false,
+                models.reasoning_effort,
+            )?;
+        }
         self.inner.emit_sessions();
         SESSIONS_CREATED.add(1, &[KeyValue::new("provider", provider.to_string())]);
         tracing::info!(session_id = %session.id, native_ref = %session.native_ref, "SDK session created");
@@ -1296,10 +1316,11 @@ impl EhtApp {
 }
 
 impl Inner {
-    fn new(sink: Arc<dyn EventSink>, connect: JcodeConnector) -> Self {
+    fn new(sink: Arc<dyn EventSink>, connect: JcodeConnector, config_dir: Option<PathBuf>) -> Self {
         Self {
             sink,
             connect,
+            config_dir,
             sessions: SessionStore::new(),
             workspaces: WorkspaceStore::new(),
             pending: Mutex::new(HashMap::new()),
@@ -1521,14 +1542,14 @@ impl EhtApp {
     fn new_for_tests(sink: Arc<dyn EventSink>) -> Self {
         let connect: JcodeConnector = Arc::new(|| bail!("test has no SDK harness"));
         Self {
-            inner: Arc::new(Inner::new(sink, connect)),
+            inner: Arc::new(Inner::new(sink, connect, None)),
         }
     }
 
     fn new_for_tests_with_client(sink: Arc<dyn EventSink>, client: JcodeClient) -> Self {
         let connect: JcodeConnector = Arc::new(move || Ok(client.clone()));
         Self {
-            inner: Arc::new(Inner::new(sink, connect)),
+            inner: Arc::new(Inner::new(sink, connect, None)),
         }
     }
 

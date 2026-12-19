@@ -88,6 +88,24 @@ are session-scoped to EHT and are not exposed to plain jcode TUI sessions.
   existing override back to inherited default, so EHT disables that reset and
   offers explicit `None` instead.
 
+## Configuration
+
+EHT reads `$XDG_CONFIG_HOME/eht/config.yaml` (default `~/.config/eht/config.yaml`)
+and then `<workspace>/.eht/config.yaml`; a Workspace value replaces the user
+value field by field. Unknown keys and mistyped values are errors.
+
+```yaml
+models:
+  default: claude-opus-4-5     # model for new Sessions
+  reasoning_effort: high       # none|minimal|low|medium|high|xhigh|max
+ui:
+  visibility:                  # hidden|rolling|full
+    tool_call: rolling
+    user_output: rolling
+    thought: hidden
+    rolling_max_lines: 50
+```
+
 ## Telemetry
 
 EHT exports logs, traces, and metrics over OTLP **only when some `OTEL_*`

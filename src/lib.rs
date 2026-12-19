@@ -4,6 +4,7 @@
 //! sessions are driven through the jcode Rust SDK.
 
 pub mod app;
+pub mod config;
 pub mod domain;
 pub mod event;
 pub mod jcode;

@@ -1,0 +1,607 @@
+//! Dev-only in-process jcode harness used by integration tests and the
+//! `eht-fake-harness` binary for PTY verification. Not part of the product
+//! surface: no SDK costs, no real model calls, deterministic canned replies.
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::missing_panics_doc)]
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use jcode_sdk::{JcodeClient, ToolConfiguration};
+use serde_json::json;
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+#[cfg(unix)]
+pub struct FakeHarness {
+    /// Canned behavior knobs and recorded interactions.
+    pub state: Arc<Mutex<FakeHarnessState>>,
+    client: Option<JcodeClient>,
+    stop: Arc<AtomicBool>,
+    server: Option<std::thread::JoinHandle<()>>,
+    _temp: Option<tempfile::TempDir>,
+}
+
+#[cfg(unix)]
+#[derive(Default)]
+pub struct FakeHarnessState {
+    /// Recorded tool configuration.
+    pub configuration: Option<ToolConfiguration>,
+    /// Effective tool names advertised.
+    pub effective_tools: Vec<String>,
+    /// Sessions that received messages.
+    pub sent_sessions: Vec<String>,
+    /// Recorded tool results: (call id, output, error).
+    pub tool_results: Vec<(String, String, Option<String>)>,
+    /// Attach calls seen.
+    pub attach_count: usize,
+    /// Cancel calls seen.
+    pub cancel_count: usize,
+    /// Test hook: swallow cancel replies.
+    pub ignore_cancel_reply: bool,
+    /// Skill-run prompts seen.
+    pub skill_prompts: usize,
+    /// Models set per session.
+    pub models_set: Vec<String>,
+}
+
+#[cfg(unix)]
+impl FakeHarness {
+    #[must_use]
+    pub fn start() -> Self {
+        Self::start_in_tempdir()
+    }
+
+    /// Serve on an explicit socket path instead of a temporary directory;
+    /// used by the `eht-fake-harness` binary so a real EHT process finds
+    /// it at `$TMPDIR/jcode-api.sock`.
+    #[must_use]
+    pub fn start_at(socket: &std::path::Path) -> Self {
+        Self::start_with(socket.to_path_buf(), None)
+    }
+
+    fn start_in_tempdir() -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        let socket = temp.path().join("harness.sock");
+        Self::start_with(socket, Some(temp))
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one in-process harness fixture drives the adapter's state transitions"
+    )]
+    fn start_with(socket: std::path::PathBuf, temp: Option<tempfile::TempDir>) -> Self {
+        use jcode_sdk::api::{
+            self, ApiEvent, ApiRequest, ClientFrame, ServerFrame, SessionInfo,
+            SessionToolDefinition,
+        };
+        use jcode_sdk::{ConnectOptions, JcodeClient, UnixTransport};
+        use std::io::BufReader;
+        use std::os::unix::net::UnixListener;
+
+        fn info(session_id: &str) -> SessionInfo {
+            serde_json::from_value(json!({
+                "session_id": session_id,
+                "status": "idle"
+            }))
+            .unwrap()
+        }
+
+        fn tool(name: &str) -> SessionToolDefinition {
+            SessionToolDefinition {
+                name: name.to_string(),
+                description: String::new(),
+                parameters: serde_json::Map::new(),
+            }
+        }
+
+        fn effective_tools(state: &FakeHarnessState) -> Vec<SessionToolDefinition> {
+            let builtin_names = [
+                "bash",
+                "read",
+                "write",
+                "edit",
+                "replace",
+                "apply_patch",
+                "agentgrep",
+                "ls",
+                "glob",
+                "grep",
+            ];
+            let mut tools: Vec<SessionToolDefinition> = builtin_names
+                .iter()
+                .filter(|name| {
+                    state.configuration.as_ref().is_none_or(|config| {
+                        config
+                            .enabled
+                            .as_ref()
+                            .is_none_or(|enabled| enabled.iter().any(|item| item == **name))
+                            && !config.disabled.iter().any(|item| item == **name)
+                    })
+                })
+                .map(|name| tool(name))
+                .collect();
+            if let Some(config) = &state.configuration {
+                for custom in &config.custom {
+                    if !tools.iter().any(|existing| existing.name == custom.name) {
+                        tools.push(custom.clone());
+                    }
+                }
+            }
+            tools
+        }
+
+        fn reply<W: std::io::Write>(writer: &mut W, request_id: u64, event: ApiEvent) {
+            api::write_frame(writer, &ServerFrame::reply(request_id, event)).unwrap();
+        }
+
+        let listener = UnixListener::bind(&socket).unwrap();
+        let child_delay = std::env::var("EHT_FAKE_CHILD_DELAY_MS")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .map_or(Duration::ZERO, Duration::from_millis);
+        let state = Arc::new(Mutex::new(FakeHarnessState::default()));
+        let server_state = Arc::clone(&state);
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = Arc::clone(&stop);
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            loop {
+                let (stream, _) = match listener.accept() {
+                    Ok(pair) => pair,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        if server_stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                let server_state = Arc::clone(&server_state);
+                std::thread::spawn(move || {
+                    // macOS propagates the listener's nonblocking flag to accepted
+                    // sockets; the frame protocol needs blocking reads.
+                    stream.set_nonblocking(false).unwrap();
+                    let reader = stream.try_clone().unwrap();
+                    let mut reader = BufReader::new(reader);
+                    let writer = Arc::new(Mutex::new(stream));
+                    while let Ok(frame) = api::read_frame::<_, ClientFrame>(&mut reader) {
+                        match frame.request {
+                            ApiRequest::Hello { .. } => reply(
+                                &mut *lock(&writer),
+                                frame.id,
+                                ApiEvent::HelloOk {
+                                    version: api::API_VERSION_MAJOR,
+                                    server: "jcode-sdk-test-harness".to_string(),
+                                    capabilities: vec![
+                                        "session_tools".to_string(),
+                                        "session_tool_policy".to_string(),
+                                    ],
+                                },
+                            ),
+                            ApiRequest::CreateSession { .. } => {
+                                let count = lock(&server_state).sent_sessions.len();
+                                reply(
+                                    &mut *lock(&writer),
+                                    frame.id,
+                                    ApiEvent::Attached {
+                                        session: info(&format!("child-{count}")),
+                                    },
+                                );
+                            }
+                            ApiRequest::ArchiveSession { .. }
+                            | ApiRequest::Clear { .. }
+                            | ApiRequest::SetReasoningEffort { .. } => {
+                                reply(&mut *lock(&writer), frame.id, ApiEvent::Ok);
+                            }
+                            ApiRequest::AttachSession { session_id } => {
+                                lock(&server_state).attach_count += 1;
+                                reply(
+                                    &mut *lock(&writer),
+                                    frame.id,
+                                    ApiEvent::Attached {
+                                        session: info(&session_id),
+                                    },
+                                );
+                            }
+                            ApiRequest::Ping => {
+                                reply(&mut *lock(&writer), frame.id, ApiEvent::Pong);
+                            }
+                            ApiRequest::GetRuntimeInfo { session_id } => reply(
+                                &mut *lock(&writer),
+                                frame.id,
+                                ApiEvent::RuntimeInfo {
+                                    session_id,
+                                    provider: Some("Anthropic API".to_string()),
+                                    model: Some("gpt-4.1-mini".to_string()),
+                                    reasoning_effort: None,
+                                    auth_method: None,
+                                    account_label: None,
+                                    routes: Vec::new(),
+                                },
+                            ),
+                            ApiRequest::ListTools { session_id } => {
+                                let mut state = lock(&server_state);
+                                let tools = effective_tools(&state);
+                                state.effective_tools =
+                                    tools.iter().map(|tool| tool.name.clone()).collect();
+                                drop(state);
+                                reply(
+                                    &mut *lock(&writer),
+                                    frame.id,
+                                    ApiEvent::Tools { session_id, tools },
+                                );
+                            }
+                            ApiRequest::ConfigureTools { tools, .. } => {
+                                lock(&server_state).configuration = Some(tools);
+                                reply(&mut *lock(&writer), frame.id, ApiEvent::Ok);
+                            }
+                            ApiRequest::SetModel { model, .. } => {
+                                lock(&server_state).models_set.push(model);
+                                reply(&mut *lock(&writer), frame.id, ApiEvent::Ok);
+                            }
+                            ApiRequest::SendMessage {
+                                session_id,
+                                content,
+                                ..
+                            } => {
+                                lock(&server_state).sent_sessions.push(session_id.clone());
+                                match content.as_str() {
+                                    "disconnect" => {
+                                        reply(&mut *lock(&writer), frame.id, ApiEvent::Ok);
+                                        let _ = lock(&writer).shutdown(std::net::Shutdown::Both);
+                                        break;
+                                    }
+                                    "tool question" => {
+                                        api::write_frame(
+                                            &mut *lock(&writer),
+                                            &ServerFrame::event(ApiEvent::TextDelta {
+                                                session_id: session_id.clone(),
+                                                text: "before ".to_string(),
+                                                message_id: Some("message-1".to_string()),
+                                            }),
+                                        )
+                                        .unwrap();
+                                        api::write_frame(
+                                            &mut *lock(&writer),
+                                            &ServerFrame::event(ApiEvent::ToolCall {
+                                                session_id,
+                                                call_id: "call-1".to_string(),
+                                                name: "eht_question".to_string(),
+                                                input: json!({
+                                                    "question": "Proceed?",
+                                                    "options": ["yes", "no"]
+                                                }),
+                                            }),
+                                        )
+                                        .unwrap();
+                                    }
+                                    "hold" => {
+                                        api::write_frame(
+                                            &mut *lock(&writer),
+                                            &ServerFrame::event(ApiEvent::TextDelta {
+                                                session_id,
+                                                text: "waiting".to_string(),
+                                                message_id: Some("message-hold".to_string()),
+                                            }),
+                                        )
+                                        .unwrap();
+                                    }
+                                    _ if content.contains("read-only advisor") => {
+                                        for event in [
+                                            ApiEvent::TextDelta {
+                                                session_id: session_id.clone(),
+                                                text: "advisor says fine".to_string(),
+                                                message_id: Some("advisor-msg".to_string()),
+                                            },
+                                            ApiEvent::TurnDone {
+                                                session_id: session_id.clone(),
+                                                success: Some(true),
+                                                stop_reason: None,
+                                                pending_soft_interrupts: None,
+                                            },
+                                        ] {
+                                            api::write_frame(
+                                                &mut *lock(&writer),
+                                                &ServerFrame::event(event),
+                                            )
+                                            .unwrap();
+                                        }
+                                    }
+                                    _ if content.contains("run a workflow") => {
+                                        let script = "export const meta = {\"name\":\"t\"}\nconst r = await agent('child task inside workflow');\nreturn r;";
+                                        let tool_input = json!({"script": script});
+                                        for event in [
+                                            ApiEvent::ToolCall {
+                                                session_id: session_id.clone(),
+                                                call_id: "wf-call-1".to_string(),
+                                                name: "eht_workflow".to_string(),
+                                                input: tool_input,
+                                            },
+                                            ApiEvent::TurnDone {
+                                                session_id: session_id.clone(),
+                                                success: None,
+                                                stop_reason: None,
+                                                pending_soft_interrupts: None,
+                                            },
+                                        ] {
+                                            api::write_frame(
+                                                &mut *lock(&writer),
+                                                &ServerFrame::event(event),
+                                            )
+                                            .unwrap();
+                                        }
+                                    }
+                                    _ if content.contains("use a subagent") => {
+                                        api::write_frame(
+                                            &mut *lock(&writer),
+                                            &ServerFrame::event(ApiEvent::ToolCall {
+                                                session_id,
+                                                call_id: "subagent-call-1".to_string(),
+                                                name: "eht_subagent".to_string(),
+                                                input: json!({
+                                                    "task": "child task: explore the repo",
+                                                }),
+                                            }),
+                                        )
+                                        .unwrap();
+                                    }
+                                    _ if content.contains("child task") => {
+                                        let events = [
+                                            ApiEvent::TextDelta {
+                                                session_id: session_id.clone(),
+                                                text: "child report".to_string(),
+                                                message_id: Some("child-msg".to_string()),
+                                            },
+                                            ApiEvent::TurnDone {
+                                                session_id: session_id.clone(),
+                                                success: Some(true),
+                                                stop_reason: None,
+                                                pending_soft_interrupts: None,
+                                            },
+                                        ];
+                                        if child_delay.is_zero() {
+                                            for event in events {
+                                                api::write_frame(
+                                                    &mut *lock(&writer),
+                                                    &ServerFrame::event(event),
+                                                )
+                                                .unwrap();
+                                            }
+                                        } else {
+                                            // A slow child, so PTY verification can
+                                            // operate a live workflow: the reply is
+                                            // written off-thread, keeping Cancel and
+                                            // every other request responsive.
+                                            let writer = Arc::clone(&writer);
+                                            std::thread::spawn(move || {
+                                                std::thread::sleep(child_delay);
+                                                for event in events {
+                                                    api::write_frame(
+                                                        &mut *lock(&writer),
+                                                        &ServerFrame::event(event),
+                                                    )
+                                                    .unwrap();
+                                                }
+                                            });
+                                        }
+                                    }
+                                    _ if content.contains("write the spec") => {
+                                        api::write_frame(
+                                    &mut *lock(&writer),
+                                    &ServerFrame::event(ApiEvent::ToolCall {
+                                        session_id,
+                                        call_id: "spec-call-1".to_string(),
+                                        name: "eht_spec".to_string(),
+                                        input: json!({
+                                            "language": "quint",
+                                            "source": "module counter {\n  var n: int\n  var diagram: { state: str, via: str }\n  action init = all {\n    n' = 0,\n    diagram' = { state: \"zero\", via: \"init\" },\n  }\n  action step = all {\n    n' = n + 1,\n    diagram' = { state: if (n >= 1) \"many\" else \"one\", via: \"step\" },\n  }\n  run counterTest = init.then(step).then(step)\n}\n",
+                                            "summary": "counter reaches many",
+                                        }),
+                                    }),
+                                )
+                                .unwrap();
+                                    }
+                                    _ if content.contains("goal-setting phase") => {
+                                        api::write_frame(
+                                            &mut *lock(&writer),
+                                            &ServerFrame::event(ApiEvent::ToolCall {
+                                                session_id,
+                                                call_id: "plan-call-1".to_string(),
+                                                name: "eht_plan".to_string(),
+                                                input: json!({
+                                                    "title": "Build X",
+                                                    "html": "<p>plan</p>",
+                                                    "options": ["a1", "b2", "c3", "d4", "e5"],
+                                                }),
+                                            }),
+                                        )
+                                        .unwrap();
+                                    }
+                                    _ if content.contains("SKILL.state") => {
+                                        let skill_step = {
+                                            let mut state = lock(&server_state);
+                                            state.skill_prompts += 1;
+                                            state.skill_prompts
+                                        };
+                                        let (patch, status) = if skill_step >= 2 {
+                                            (
+                                                json!({"tests": {"cmd": "cargo test", "status": "passing"}}),
+                                                "done",
+                                            )
+                                        } else {
+                                            (json!({"decisions": ["d1"]}), "continue")
+                                        };
+                                        api::write_frame(
+                                            &mut *lock(&writer),
+                                            &ServerFrame::event(ApiEvent::TextDelta {
+                                                session_id: session_id.clone(),
+                                                text: format!("step {skill_step}"),
+                                                message_id: Some(format!("skill-{skill_step}")),
+                                            }),
+                                        )
+                                        .unwrap();
+                                        api::write_frame(
+                                            &mut *lock(&writer),
+                                            &ServerFrame::event(ApiEvent::ToolCall {
+                                                session_id,
+                                                call_id: format!("skill-call-{skill_step}"),
+                                                name: "eht_state_update".to_string(),
+                                                input: json!({
+                                                    "state_patch": patch,
+                                                    "status": status,
+                                                }),
+                                            }),
+                                        )
+                                        .unwrap();
+                                    }
+                                    _ => {
+                                        let text = if content == "second turn" {
+                                            "second"
+                                        } else {
+                                            "planned"
+                                        };
+                                        api::write_frame(
+                                            &mut *lock(&writer),
+                                            &ServerFrame::event(ApiEvent::TextDelta {
+                                                session_id: session_id.clone(),
+                                                text: text.to_string(),
+                                                message_id: Some("message".to_string()),
+                                            }),
+                                        )
+                                        .unwrap();
+                                        api::write_frame(
+                                            &mut *lock(&writer),
+                                            &ServerFrame::event(ApiEvent::TurnDone {
+                                                session_id,
+                                                success: None,
+                                                stop_reason: None,
+                                                pending_soft_interrupts: None,
+                                            }),
+                                        )
+                                        .unwrap();
+                                    }
+                                }
+                            }
+                            ApiRequest::ToolResult {
+                                session_id,
+                                call_id,
+                                output,
+                                error,
+                            } => {
+                                lock(&server_state).tool_results.push((
+                                    call_id.clone(),
+                                    output.clone(),
+                                    error.clone(),
+                                ));
+                                reply(&mut *lock(&writer), frame.id, ApiEvent::Ok);
+                                api::write_frame(
+                                    &mut *lock(&writer),
+                                    &ServerFrame::event(ApiEvent::ToolDone {
+                                        session_id: session_id.clone(),
+                                        call_id,
+                                        name: "eht_question".to_string(),
+                                        output,
+                                        error,
+                                    }),
+                                )
+                                .unwrap();
+                                api::write_frame(
+                                    &mut *lock(&writer),
+                                    &ServerFrame::event(ApiEvent::TextDelta {
+                                        session_id: session_id.clone(),
+                                        text: "answered".to_string(),
+                                        message_id: Some("message-1".to_string()),
+                                    }),
+                                )
+                                .unwrap();
+                                api::write_frame(
+                                    &mut *lock(&writer),
+                                    &ServerFrame::event(ApiEvent::TurnDone {
+                                        session_id,
+                                        success: None,
+                                        stop_reason: None,
+                                        pending_soft_interrupts: None,
+                                    }),
+                                )
+                                .unwrap();
+                            }
+                            ApiRequest::Cancel { session_id } => {
+                                let ignore_reply = {
+                                    let mut state = lock(&server_state);
+                                    state.cancel_count += 1;
+                                    state.ignore_cancel_reply
+                                };
+                                if !ignore_reply {
+                                    reply(&mut *lock(&writer), frame.id, ApiEvent::Ok);
+                                    api::write_frame(
+                                        &mut *lock(&writer),
+                                        &ServerFrame::event(ApiEvent::TurnStopped {
+                                            session_id: session_id.clone(),
+                                            reason: api::TurnStopReason::Unknown,
+                                            message: "cancelled".to_string(),
+                                            provider_stop_reason: None,
+                                        }),
+                                    )
+                                    .unwrap();
+                                    api::write_frame(
+                                        &mut *lock(&writer),
+                                        &ServerFrame::event(ApiEvent::TurnDone {
+                                            session_id,
+                                            success: None,
+                                            stop_reason: None,
+                                            pending_soft_interrupts: None,
+                                        }),
+                                    )
+                                    .unwrap();
+                                }
+                            }
+                            _ => reply(&mut *lock(&writer), frame.id, ApiEvent::Ok),
+                        }
+                    }
+                });
+            }
+        });
+
+        let client = JcodeClient::connect_with(
+            Box::new(UnixTransport::connect(&socket).unwrap()),
+            ConnectOptions {
+                socket_path: Some(socket),
+                client_name: "eht-test".to_string(),
+                request_timeout: Some(Duration::from_secs(2)),
+                ensure_runtime: false,
+                supports_user_response: false,
+                supports_inline_html: false,
+            },
+        )
+        .unwrap();
+        Self {
+            state,
+            client: Some(client),
+            server: Some(server),
+            stop,
+            _temp: temp,
+        }
+    }
+
+    #[must_use]
+    pub fn client(&self) -> JcodeClient {
+        self.client.as_ref().unwrap().clone()
+    }
+}
+
+#[cfg(unix)]
+impl Drop for FakeHarness {
+    fn drop(&mut self) {
+        self.client.take();
+        self.stop.store(true, Ordering::Relaxed);
+        if let Some(server) = self.server.take() {
+            let _ = server.join();
+        }
+    }
+}

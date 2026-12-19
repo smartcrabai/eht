@@ -17,6 +17,8 @@ pub mod skill_state;
 pub mod spec_review;
 pub mod subagent;
 pub mod telemetry;
+#[doc(hidden)]
+pub mod testharness;
 pub mod tools;
 pub mod tui;
 pub mod types;

@@ -905,6 +905,7 @@ mod tests {
                     attempts: 1,
                     result: None,
                     error: None,
+                    tool_calls: Vec::new(),
                 })
                 .collect(),
             outcome: None,

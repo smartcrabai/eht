@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 
@@ -59,6 +59,25 @@ pub fn load_named(
             return Ok(source);
         }
     }
+    // Plugin distribution, mirroring Claude Code's plugin layout: a plugin
+    // ships its scripts in a `workflows/` directory at the plugin root.
+    // Project plugins win over user plugins, first plugin alphabetically
+    // wins on a name clash.
+    for plugins in [
+        workspace.join(".eht/plugins"),
+        config_dir.map_or_else(PathBuf::new, |dir| dir.join("plugins")),
+    ] {
+        if let Ok(entries) = std::fs::read_dir(&plugins) {
+            let mut dirs: Vec<_> = entries.flatten().map(|entry| entry.path()).collect();
+            dirs.sort();
+            for plugin in dirs {
+                let candidate = plugin.join("workflows").join(&file);
+                if let Ok(source) = std::fs::read_to_string(&candidate) {
+                    return Ok(source);
+                }
+            }
+        }
+    }
     if name == "deep-research" {
         return Ok(DEEP_RESEARCH.to_string());
     }
@@ -77,6 +96,8 @@ pub struct WorkflowLimits {
     pub agent_cap: usize,
     /// Agents above this count trigger the large-workflow warning: 25.
     pub large_warning: usize,
+    /// One usage-limit probe wait; the run retries twice before failing.
+    pub usage_probe: Duration,
 }
 
 impl Default for WorkflowLimits {
@@ -90,6 +111,7 @@ impl Default for WorkflowLimits {
             batch_cap: 4096,
             agent_cap: 1000,
             large_warning: 25,
+            usage_probe: Duration::from_secs(60),
         }
     }
 }
@@ -319,10 +341,19 @@ impl WorkflowSlots {
     }
 }
 
-/// One agent task in, the report text out. The last argument polls
+/// One agent task in, the report text out. The fourth argument polls
 /// cancellation: turn cancel, run stop, or this agent's own stop/restart.
+/// The last is the child observer: tool-call state and first-output signals.
 pub(crate) type AgentRunner = Arc<
-    dyn Fn(&str, Option<&str>, Duration, &dyn Fn() -> bool) -> Result<String, String> + Send + Sync,
+    dyn Fn(
+            &str,
+            Option<&str>,
+            Duration,
+            &dyn Fn() -> bool,
+            &(dyn Fn(crate::subagent::ChildObservation) + Sync),
+        ) -> Result<String, String>
+        + Send
+        + Sync,
 >;
 
 /// The replay lookup: outer `Some` means a saved record matched, the inner
@@ -403,6 +434,15 @@ pub(crate) struct AgentControl {
 /// The cap for a stored agent result, mirroring the subagent report bound.
 const AGENT_RESULT_CAP: usize = 32 * 1024;
 
+/// One tool call of an agent, shown in the agent detail.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct WorkflowToolCallView {
+    /// The tool name.
+    pub name: String,
+    /// `running`, `done`, or `failed`.
+    pub state: String,
+}
+
 /// One agent row of the `/workflows` view.
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct WorkflowAgentView {
@@ -422,6 +462,8 @@ pub struct WorkflowAgentView {
     pub result: Option<String>,
     /// The last error when failed or stopped.
     pub error: Option<String>,
+    /// Recent tool calls, oldest first, capped.
+    pub tool_calls: Vec<WorkflowToolCallView>,
 }
 
 pub(crate) struct WorkflowAgentEntry {
@@ -441,6 +483,8 @@ pub(crate) struct WorkflowAgentEntry {
     pub result: Option<String>,
     /// The last error.
     pub error: Option<String>,
+    /// Recent tool calls by call id, oldest first, capped at 32.
+    pub tool_calls: Vec<(String, WorkflowToolCallView)>,
     /// User controls shared with the worker.
     pub control: Arc<AgentControl>,
 }
@@ -456,6 +500,11 @@ impl WorkflowAgentEntry {
             attempts: self.attempts,
             result: self.result.clone(),
             error: self.error.clone(),
+            tool_calls: self
+                .tool_calls
+                .iter()
+                .map(|(_, call)| call.clone())
+                .collect(),
         }
     }
 }
@@ -504,7 +553,27 @@ pub struct WorkflowRun {
     phases: Mutex<Vec<String>>,
     /// The final outcome text when finished.
     outcome: Mutex<Option<String>>,
+    /// Prompt-cache stagger: one leader per generation key, followers hold
+    /// until the leader's output begins or the hold cap elapses.
+    stagger: Mutex<HashMap<String, StaggerEntry>>,
 }
+
+/// One prompt-cache generation leader.
+pub(crate) struct StaggerEntry {
+    /// The leader agent's dispatch order.
+    pub leader_seq: usize,
+    /// The leader's first output arrived: followers may start.
+    pub output_began: bool,
+    /// The leader finished (any outcome): followers stop waiting.
+    pub done: bool,
+    /// When the leader started, for the hold cap.
+    pub since: std::time::Instant,
+}
+
+/// Prompt-cache hold cap: how long a follower waits for the leader's first
+/// output before starting anyway. Claude Code caps its own hold; the exact
+/// upstream value is undocumented, so eht uses five seconds.
+const STAGGER_CAP: Duration = Duration::from_secs(5);
 
 impl WorkflowRun {
     /// A new run in the running state.
@@ -528,6 +597,7 @@ impl WorkflowRun {
             stop: std::sync::atomic::AtomicBool::new(false),
             status: Mutex::new(WorkflowRunStatus::Running),
             agents: Mutex::new(Vec::new()),
+            stagger: Mutex::new(HashMap::new()),
             current_phase: Mutex::new(None),
             phases: Mutex::new(Vec::new()),
             outcome: Mutex::new(None),
@@ -567,6 +637,7 @@ impl WorkflowRun {
     ) -> Arc<AgentControl> {
         let control = Arc::new(AgentControl::default());
         let entry = WorkflowAgentEntry {
+            tool_calls: Vec::new(),
             seq,
             phase: self.phase(),
             label,
@@ -647,6 +718,8 @@ pub struct WorkflowContext {
     pub emit: EventEmitter,
     /// The run's live state for the `/workflows` view.
     pub run: Arc<WorkflowRun>,
+    /// Concurrency, caps, and the usage-limit probe interval.
+    pub limits: WorkflowLimits,
 }
 
 /// The run summary: counts and the final script result.
@@ -701,6 +774,7 @@ fn run_one_attempt(
     prompt: &str,
     options: &AgentOptions,
     cancelled: &(dyn Fn() -> bool + Sync),
+    observer: &(dyn Fn(crate::subagent::ChildObservation) + Sync),
 ) -> Result<String, String> {
     let effective_prompt = match &options.schema {
         Some(schema) => format!(
@@ -713,6 +787,7 @@ fn run_one_attempt(
         options.model.as_deref(),
         options.stall,
         cancelled,
+        observer,
     )?;
     if let Some(schema) = &options.schema {
         let parsed: Value = serde_json::from_str(text.trim())
@@ -793,6 +868,52 @@ pub(crate) fn run_agent_call(
             return None;
         }
     };
+    // Prompt-cache stagger: agents sharing a generation (same model and
+    // schema, hence the same prompt prefix) hold for their leader's first
+    // output, so they read the cache the leader writes instead of each
+    // paying a cold write. The first agent of a generation never waits.
+    let stagger_key = format!(
+        "{}|{}",
+        options.model.as_deref().unwrap_or(""),
+        options
+            .schema
+            .as_ref()
+            .map_or_else(String::new, Value::to_string)
+    );
+    {
+        let mut map = lock(&run.stagger);
+        let renew = match map.get(&stagger_key) {
+            Some(entry) => entry.done,
+            None => true,
+        };
+        if renew {
+            map.insert(
+                stagger_key.clone(),
+                StaggerEntry {
+                    leader_seq: seq,
+                    output_began: false,
+                    done: false,
+                    since: Instant::now(),
+                },
+            );
+        }
+    }
+    let hold_start = Instant::now();
+    loop {
+        let hold = {
+            let map = lock(&run.stagger);
+            map.get(&stagger_key).is_some_and(|entry| {
+                entry.leader_seq != seq
+                    && !entry.output_began
+                    && !entry.done
+                    && entry.since.elapsed() < STAGGER_CAP
+            })
+        };
+        if !hold || gone() || hold_start.elapsed() >= STAGGER_CAP {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
     if slots.acquire(&gone).is_err() {
         run.update_agent(seq, |entry| {
             entry.status = WorkflowAgentStatus::Stopped;
@@ -800,8 +921,51 @@ pub(crate) fn run_agent_call(
         return None;
     }
     let _guard = SlotGuard(slots);
+    // The child observer: tool-call state for the agent detail, and the
+    // first-output signal that releases staggered followers.
+    let observer_key = stagger_key.clone();
+    let observer_run = Arc::clone(run);
+    let observer = move |observation: crate::subagent::ChildObservation| match observation {
+        crate::subagent::ChildObservation::OutputBegan => {
+            let mut map = lock(&observer_run.stagger);
+            if let Some(entry) = map.get_mut(&observer_key)
+                && entry.leader_seq == seq
+            {
+                entry.output_began = true;
+            }
+        }
+        crate::subagent::ChildObservation::Tool {
+            call_id,
+            name,
+            state,
+        } => {
+            let label = match state {
+                crate::subagent::ChildToolState::Running => "running",
+                crate::subagent::ChildToolState::Done => "done",
+                crate::subagent::ChildToolState::Failed => "failed",
+            };
+            observer_run.update_agent(seq, |entry| {
+                if let Some(existing) = entry.tool_calls.iter_mut().find(|(id, _)| *id == call_id) {
+                    existing.1.state = label.to_string();
+                } else {
+                    entry.tool_calls.push((
+                        call_id.clone(),
+                        WorkflowToolCallView {
+                            name: name.clone(),
+                            state: label.to_string(),
+                        },
+                    ));
+                    if entry.tool_calls.len() > 32 {
+                        let overflow = entry.tool_calls.len() - 32;
+                        entry.tool_calls.drain(..overflow);
+                    }
+                }
+            });
+        }
+    };
     let mut outcome = None;
     let mut failures = 0_u32;
+    let mut usage_waits = 0_u32;
     let mut last_error = String::new();
     loop {
         if cancelled() || control.cancel.load(AtomicOrdering::Relaxed) || failures >= 5 {
@@ -816,7 +980,7 @@ pub(crate) fn run_agent_call(
             entry.status = WorkflowAgentStatus::Running;
             entry.attempts += 1;
         });
-        match run_one_attempt(context, prompt, &options, &attempt_cancelled) {
+        match run_one_attempt(context, prompt, &options, &attempt_cancelled, &observer) {
             Ok(text) => {
                 outcome = Some(text);
                 break;
@@ -834,6 +998,58 @@ pub(crate) fn run_agent_call(
                 if control.cancel.load(AtomicOrdering::Relaxed) || cancelled() {
                     last_error = error;
                     break;
+                }
+                // Usage limits pause the run instead of burning retries:
+                // Claude Code waits for the reset and continues. The reset
+                // time is not knowable through the SDK, so eht probes twice
+                // with a fixed one-minute pause and then gives up.
+                let lower = error.to_lowercase();
+                let usage_limited = [
+                    "usage limit",
+                    "usage_limit",
+                    "insufficient_quota",
+                    "quota exceeded",
+                    "credit balance",
+                    "out of credits",
+                ]
+                .iter()
+                .any(|needle| lower.contains(needle));
+                if usage_limited && usage_waits >= 2 {
+                    // Probes exhausted: the limit outlasted the wait budget,
+                    // so the agent fails instead of burning retries on the
+                    // same answer.
+                    last_error = error;
+                    break;
+                }
+                if usage_limited && usage_waits < 2 {
+                    usage_waits += 1;
+                    // Only clear the pause afterwards when this wait set it:
+                    // a user's own pause outranks the probe.
+                    let was_paused = run.pause.swap(true, AtomicOrdering::Relaxed);
+                    if run.status() == WorkflowRunStatus::Running {
+                        run.set_status(WorkflowRunStatus::Paused);
+                    }
+                    run.update_agent(seq, |entry| {
+                        entry.error = Some(format!("paused at usage limit (wait {usage_waits}/2)"));
+                    });
+                    (context.emit)(
+                        "workflow.run",
+                        json!({"usage_limit": true, "seq": seq, "wait": usage_waits}),
+                    );
+                    let wait_start = Instant::now();
+                    while wait_start.elapsed() < limits.usage_probe
+                        && !cancelled()
+                        && !control.cancel.load(AtomicOrdering::Relaxed)
+                    {
+                        std::thread::sleep(Duration::from_millis(100));
+                    }
+                    if !was_paused {
+                        run.pause.store(false, AtomicOrdering::Relaxed);
+                        if run.status() == WorkflowRunStatus::Paused {
+                            run.set_status(WorkflowRunStatus::Running);
+                        }
+                    }
+                    continue;
                 }
                 failures += 1;
                 last_error.clone_from(&error);
@@ -860,6 +1076,15 @@ pub(crate) fn run_agent_call(
             entry.error = Some(last_error.clone());
         }
     });
+    // A finished leader releases any follower still holding for it.
+    {
+        let mut map = lock(&run.stagger);
+        if let Some(entry) = map.get_mut(&stagger_key)
+            && entry.leader_seq == seq
+        {
+            entry.done = true;
+        }
+    }
     lock(ledger).record(seq, prompt, outcome.clone());
     outcome
 }
@@ -955,7 +1180,7 @@ pub(crate) fn run_script(
     use rquickjs::prelude::Func;
     use rquickjs::{AsyncContext, AsyncRuntime, Function};
 
-    let limits = WorkflowLimits::default();
+    let limits = context.limits.clone();
     let rewritten = script.to_string();
     let args = args.clone();
     let ledger_path = context
@@ -1217,12 +1442,13 @@ mod tests {
         WorkflowContext {
             workspace: PathBuf::from("/tmp"),
             state_dir: tempfile::tempdir().unwrap().keep(),
-            run_agent: Arc::new(move |prompt, _model, _stall, _cancelled| {
+            run_agent: Arc::new(move |prompt, _model, _stall, _cancelled, _observer| {
                 std::thread::sleep(Duration::from_millis(delay_ms));
                 Ok(format!("answer to {prompt}"))
             }),
             emit: Arc::new(|_event, _payload| {}),
             run: test_run(),
+            limits: WorkflowLimits::default(),
         }
     }
 
@@ -1325,7 +1551,7 @@ mod tests {
         let context = WorkflowContext {
             workspace: PathBuf::from("/tmp"),
             state_dir: tempfile::tempdir().unwrap().keep(),
-            run_agent: Arc::new(move |_prompt, _model, _stall, _cancelled| {
+            run_agent: Arc::new(move |_prompt, _model, _stall, _cancelled, _observer| {
                 // First answer fails the schema, second passes.
                 if calls2.fetch_add(1, Ordering::Relaxed) == 0 {
                     Ok("not json".to_string())
@@ -1335,6 +1561,7 @@ mod tests {
             }),
             emit: Arc::new(|_event, _payload| {}),
             run: test_run(),
+            limits: WorkflowLimits::default(),
         };
         let script = format!(
             "{META}\nconst r = await agent('structured', {{ schema: {{ type: 'object', properties: {{ x: {{ type: 'integer' }} }}, required: ['x'] }} }});\nreturn r;"
@@ -1349,11 +1576,12 @@ mod tests {
         let context = WorkflowContext {
             workspace: PathBuf::from("/tmp"),
             state_dir: tempfile::tempdir().unwrap().keep(),
-            run_agent: Arc::new(|_prompt, _model, _stall, _cancelled| {
+            run_agent: Arc::new(|_prompt, _model, _stall, _cancelled, _observer| {
                 Err("child exploded".to_string())
             }),
             emit: Arc::new(|_event, _payload| {}),
             run: test_run(),
+            limits: WorkflowLimits::default(),
         };
         let script = format!(
             "{META}\nconst r = await agent('doomed');\nreturn r === null ? 'was-null' : 'was-not';"
@@ -1389,12 +1617,13 @@ mod tests {
         let context = WorkflowContext {
             workspace: PathBuf::from("/tmp"),
             state_dir: tempfile::tempdir().unwrap().keep(),
-            run_agent: Arc::new(move |prompt, _model, _stall, _cancelled| {
+            run_agent: Arc::new(move |prompt, _model, _stall, _cancelled, _observer| {
                 started2.fetch_add(1, Ordering::Relaxed);
                 Ok(format!("answer to {prompt}"))
             }),
             emit: Arc::new(|_event, _payload| {}),
             run: Arc::clone(&run_handle),
+            limits: WorkflowLimits::default(),
         };
         let script = format!(
             "{META}\nconst a = await agent('first');\nconst b = await agent('second');\nreturn b;"
@@ -1434,7 +1663,7 @@ mod tests {
         let context = WorkflowContext {
             workspace: PathBuf::from("/tmp"),
             state_dir: tempfile::tempdir().unwrap().keep(),
-            run_agent: Arc::new(move |_prompt, _model, _stall, cancelled| {
+            run_agent: Arc::new(move |_prompt, _model, _stall, cancelled, _observer| {
                 attempts2.fetch_add(1, Ordering::Relaxed);
                 // The child blocks until its cancellation closure fires,
                 // exactly like the SDK-driven child session.
@@ -1445,6 +1674,7 @@ mod tests {
             }),
             emit: Arc::new(|_event, _payload| {}),
             run: Arc::clone(&run_handle),
+            limits: WorkflowLimits::default(),
         };
         let script = format!(
             "{META}\nconst r = await agent('doomed');\nreturn r === null ? 'null' : 'not';"
@@ -1472,7 +1702,7 @@ mod tests {
         let context = WorkflowContext {
             workspace: PathBuf::from("/tmp"),
             state_dir: tempfile::tempdir().unwrap().keep(),
-            run_agent: Arc::new(move |_prompt, _model, _stall, cancelled| {
+            run_agent: Arc::new(move |_prompt, _model, _stall, cancelled, _observer| {
                 let call = calls2.fetch_add(1, Ordering::Relaxed);
                 if call == 0 {
                     // The first attempt blocks until the restart cancels it.
@@ -1485,6 +1715,7 @@ mod tests {
             }),
             emit: Arc::new(|_event, _payload| {}),
             run: Arc::clone(&run_handle),
+            limits: WorkflowLimits::default(),
         };
         let script = format!("{META}\nconst r = await agent('flaky');\nreturn r;");
         let engine = run_in_background(&script, context);
@@ -1511,7 +1742,7 @@ mod tests {
         let context = WorkflowContext {
             workspace: PathBuf::from("/tmp"),
             state_dir: tempfile::tempdir().unwrap().keep(),
-            run_agent: Arc::new(move |_prompt, _model, _stall, cancelled| {
+            run_agent: Arc::new(move |_prompt, _model, _stall, cancelled, _observer| {
                 while !cancelled() {
                     std::thread::sleep(Duration::from_millis(10));
                 }
@@ -1519,6 +1750,7 @@ mod tests {
             }),
             emit: Arc::new(|_event, _payload| {}),
             run: Arc::clone(&run_handle),
+            limits: WorkflowLimits::default(),
         };
         let script = format!("{META}\nconst r = await agent('blocking');\nreturn r;");
         let engine = run_in_background(&script, context);
@@ -1564,12 +1796,13 @@ mod tests {
         let make_context = |calls: Arc<AtomicUsize>| WorkflowContext {
             workspace: PathBuf::from("/tmp"),
             state_dir: state_dir.clone(),
-            run_agent: Arc::new(move |prompt, _model, _stall, _cancelled| {
+            run_agent: Arc::new(move |prompt, _model, _stall, _cancelled, _observer| {
                 calls.fetch_add(1, Ordering::Relaxed);
                 Ok(format!("answer to {prompt}"))
             }),
             emit: Arc::new(|_event, _payload| {}),
             run: test_run(),
+            limits: WorkflowLimits::default(),
         };
         let script = format!("{META}\nconst r = await agent('same prompt');\nreturn r;");
         let first = run(&script, make_context(Arc::clone(&calls))).unwrap();
@@ -1650,5 +1883,174 @@ mod tests {
         }))
         .unwrap();
         assert!(options.schema.is_some());
+    }
+
+    #[test]
+    fn tool_calls_are_recorded_in_the_agent_view() {
+        let context = WorkflowContext {
+            workspace: PathBuf::from("/tmp"),
+            state_dir: tempfile::tempdir().unwrap().keep(),
+            run_agent: Arc::new(move |_prompt, _model, _stall, _cancelled, observer| {
+                use crate::subagent::{ChildObservation, ChildToolState};
+                observer(ChildObservation::Tool {
+                    call_id: "c1".to_string(),
+                    name: "bash".to_string(),
+                    state: ChildToolState::Running,
+                });
+                observer(ChildObservation::Tool {
+                    call_id: "c1".to_string(),
+                    name: "bash".to_string(),
+                    state: ChildToolState::Done,
+                });
+                observer(ChildObservation::Tool {
+                    call_id: "c2".to_string(),
+                    name: "read".to_string(),
+                    state: ChildToolState::Failed,
+                });
+                Ok("done".to_string())
+            }),
+            emit: Arc::new(|_event, _payload| {}),
+            run: test_run(),
+            limits: WorkflowLimits::default(),
+        };
+        let run_handle = Arc::clone(&context.run);
+        let script = format!("{META}\nconst r = await agent('x');\nreturn r;");
+        let report = run(&script, context).unwrap();
+        assert!(report.outcome.contains("done"), "{}", report.outcome);
+        let view = run_handle.view();
+        let agent = view.agents.first().unwrap();
+        let states: Vec<_> = agent
+            .tool_calls
+            .iter()
+            .map(|call| (call.name.as_str(), call.state.as_str()))
+            .collect();
+        assert_eq!(states, [("bash", "done"), ("read", "failed")], "{states:?}");
+    }
+
+    #[test]
+    fn usage_limit_pauses_the_run_and_recovers_without_burning_retries() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls2 = Arc::clone(&calls);
+        let paused_seen = Arc::new(AtomicUsize::new(0));
+        let paused_seen2 = Arc::clone(&paused_seen);
+        let context = WorkflowContext {
+            workspace: PathBuf::from("/tmp"),
+            state_dir: tempfile::tempdir().unwrap().keep(),
+            run_agent: Arc::new(move |_prompt, _model, _stall, _cancelled, _observer| {
+                if calls2.fetch_add(1, Ordering::Relaxed) == 0 {
+                    Err("Error: usage_limit_reached for this period".to_string())
+                } else {
+                    Ok("recovered".to_string())
+                }
+            }),
+            emit: Arc::new(move |event, payload| {
+                if event == "workflow.run" && payload.get("usage_limit").is_some() {
+                    paused_seen2.fetch_add(1, Ordering::Relaxed);
+                }
+            }),
+            run: test_run(),
+            limits: WorkflowLimits {
+                usage_probe: Duration::from_millis(50),
+                ..WorkflowLimits::default()
+            },
+        };
+        let run_handle = Arc::clone(&context.run);
+        let script = format!("{META}\nconst r = await agent('x');\nreturn r;");
+        let report = run(&script, context).unwrap();
+        assert!(report.outcome.contains("recovered"), "{}", report.outcome);
+        assert_eq!(calls.load(Ordering::Relaxed), 2, "one retry after the wait");
+        assert_eq!(
+            paused_seen.load(Ordering::Relaxed),
+            1,
+            "pause event emitted"
+        );
+        assert_eq!(run_handle.status(), WorkflowRunStatus::Done);
+    }
+
+    #[test]
+    fn usage_limit_gives_up_after_two_probes() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls2 = Arc::clone(&calls);
+        let context = WorkflowContext {
+            workspace: PathBuf::from("/tmp"),
+            state_dir: tempfile::tempdir().unwrap().keep(),
+            run_agent: Arc::new(move |_prompt, _model, _stall, _cancelled, _observer| {
+                calls2.fetch_add(1, Ordering::Relaxed);
+                Err("insufficient_quota".to_string())
+            }),
+            emit: Arc::new(|_event, _payload| {}),
+            run: test_run(),
+            limits: WorkflowLimits {
+                usage_probe: Duration::from_millis(20),
+                ..WorkflowLimits::default()
+            },
+        };
+        let script =
+            format!("{META}\nconst r = await agent('x');\nreturn r === null ? 'null' : 'not';");
+        let report = run(&script, context).unwrap();
+        assert!(report.outcome.contains("null"), "{}", report.outcome);
+        // Two probes plus one final attempt that converts into a failure.
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    fn staggered_follower_waits_for_the_leaders_first_output() {
+        // Exact, timing-free ordering: the leader flips a shared flag right
+        // before its first output; the follower snapshots the flag when its
+        // own turn starts. Without the stagger hold the follower dispatches
+        // immediately, long before the leader's 300ms output.
+        use std::sync::atomic::AtomicBool;
+        let output_began = Arc::new(AtomicBool::new(false));
+        let output_began2 = Arc::clone(&output_began);
+        let follower_saw_output = Arc::new(AtomicBool::new(true));
+        let follower_saw_output2 = Arc::clone(&follower_saw_output);
+        let context = WorkflowContext {
+            workspace: PathBuf::from("/tmp"),
+            state_dir: tempfile::tempdir().unwrap().keep(),
+            run_agent: Arc::new(move |prompt, _model, _stall, _cancelled, observer| {
+                if prompt.contains("leader") {
+                    std::thread::sleep(Duration::from_millis(300));
+                    output_began2.store(true, Ordering::Relaxed);
+                    observer(crate::subagent::ChildObservation::OutputBegan);
+                    Ok("leader done".to_string())
+                } else {
+                    follower_saw_output2
+                        .store(output_began.load(Ordering::Relaxed), Ordering::Relaxed);
+                    Ok("follower done".to_string())
+                }
+            }),
+            emit: Arc::new(|_event, _payload| {}),
+            run: test_run(),
+            limits: WorkflowLimits::default(),
+        };
+        let script = format!(
+            "{META}\nconst rs = await parallel([\n  () => agent('leader x', {{ model: 'm1' }}),\n  () => agent('follower x', {{ model: 'm1' }}),\n]);\nreturn rs.length;"
+        );
+        let report = run(&script, context).unwrap();
+        assert!(report.outcome.contains('2'), "{}", report.outcome);
+        assert!(
+            follower_saw_output.load(Ordering::Relaxed),
+            "the follower started before the leader's first output"
+        );
+    }
+
+    #[test]
+    fn plugin_workflow_loads_from_the_plugin_layout() {
+        let workspace = tempfile::tempdir().unwrap();
+        let plugin = workspace.path().join(".eht/plugins/team-pack/workflows");
+        std::fs::create_dir_all(&plugin).unwrap();
+        std::fs::write(plugin.join("audit.js"), "export const meta = {}").unwrap();
+        let source = load_named("audit", workspace.path(), None).unwrap();
+        assert!(source.contains("meta"), "{source}");
+        // Project workflows still win over plugins.
+        let project = workspace.path().join(".eht/workflows");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(
+            project.join("audit.js"),
+            r#"export const meta = {"name":"project"}"#,
+        )
+        .unwrap();
+        let source = load_named("audit", workspace.path(), None).unwrap();
+        assert!(source.contains("project"), "{source}");
     }
 }

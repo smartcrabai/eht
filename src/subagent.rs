@@ -114,6 +114,7 @@ fn run_child(
         false,
         SUBAGENT_TIMEOUT,
         parent_cancelled,
+        &|_| {},
     )
 }
 
@@ -124,6 +125,7 @@ fn run_child(
 /// # Errors
 ///
 /// Returns an error for SDK failures; cancellation is an outcome.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn run_child_session(
     client: &JcodeClient,
     working_dir: Option<String>,
@@ -132,6 +134,7 @@ pub(crate) fn run_child_session(
     read_only: bool,
     timeout: Duration,
     parent_cancelled: &dyn Fn() -> bool,
+    observer: &(dyn Fn(ChildObservation) + Sync),
 ) -> Result<SubagentOutcome, String> {
     let options = jcode_sdk::CreateSessionOptions {
         working_dir,
@@ -142,11 +145,46 @@ pub(crate) fn run_child_session(
         .create_session_with_options(options)
         .map_err(|e| format!("could not create the child session: {e}"))?;
     let child_ref = child.session_id.clone();
-    let result = drive_child(client, &child_ref, model, task, timeout, parent_cancelled);
+    let result = drive_child(
+        client,
+        &child_ref,
+        model,
+        task,
+        timeout,
+        parent_cancelled,
+        observer,
+    );
     // Best-effort: the runtime sweeps archived sessions; a failure here must
     // never fail the parent's task.
     let _ = client.archive_session(&child_ref);
     result
+}
+
+/// What a workflow or subagent consumer observes about a child turn.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ChildObservation {
+    /// The first output delta arrived: a prompt-cache leader is now readable.
+    OutputBegan,
+    /// A tool call changed state.
+    Tool {
+        /// The call correlation id.
+        call_id: String,
+        /// The tool name.
+        name: String,
+        /// Whether it is running, finished, or failed.
+        state: ChildToolState,
+    },
+}
+
+/// Lifecycle state of one tool call in a child session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ChildToolState {
+    /// Executing right now.
+    Running,
+    /// Finished successfully.
+    Done,
+    /// Finished with an error.
+    Failed,
 }
 
 fn drive_child(
@@ -156,6 +194,7 @@ fn drive_child(
     task: &str,
     timeout: Duration,
     parent_cancelled: &dyn Fn() -> bool,
+    observer: &(dyn Fn(ChildObservation) + Sync),
 ) -> Result<SubagentOutcome, String> {
     if let Some(model) = model {
         client
@@ -170,6 +209,7 @@ fn drive_child(
     let deadline = Instant::now() + timeout;
     let mut text = String::new();
     let mut cancelled = false;
+    let mut output_began = false;
     loop {
         if !cancelled && parent_cancelled() {
             let _ = client.cancel(child_ref);
@@ -188,6 +228,33 @@ fn drive_child(
                 if text.len() < 32 * 1024 {
                     text.push_str(&delta);
                 }
+                if !output_began {
+                    output_began = true;
+                    observer(ChildObservation::OutputBegan);
+                }
+            }
+            Some(jcode_sdk::ApiEvent::ToolExec { call_id, name, .. }) => {
+                observer(ChildObservation::Tool {
+                    call_id,
+                    name,
+                    state: ChildToolState::Running,
+                });
+            }
+            Some(jcode_sdk::ApiEvent::ToolDone {
+                call_id,
+                name,
+                error,
+                ..
+            }) => {
+                observer(ChildObservation::Tool {
+                    call_id,
+                    name,
+                    state: if error.is_some() {
+                        ChildToolState::Failed
+                    } else {
+                        ChildToolState::Done
+                    },
+                });
             }
             Some(jcode_sdk::ApiEvent::TurnDone { success, .. }) => {
                 return Ok(SubagentOutcome {

@@ -38,8 +38,18 @@ one-line progress summary sits in the footer while a run is active, the
 task-panel counterpart. Agents dispatched outside any `phase()` group under
 "(no phase)".
 
-Remaining deviations, all rooted in missing jcode machinery: the agent
-detail has no per-tool-call list (child-session events stream past the
-driver without being captured); no usage-limit auto-pause or reset-time
-display (no API surface for either); no plugin distribution; no
-prompt-cache stagger. `workflow.qnt` pins the caps.
+Implemented since: the agent detail lists per-tool-call state
+(`ToolExec`/`ToolDone` captured through a child observer, capped at 32);
+usage-limit errors pause the run and probe twice before failing; plugins
+distribute scripts through `.eht/plugins/<plugin>/workflows/` (project or
+user config root, Claude Code's plugin layout); a prompt-cache stagger
+holds same-generation followers (same model and schema) until the
+leader's first output.
+
+Remaining deviations: the usage-limit reset time is unknowable through
+the SDK, so the pause is two fixed one-minute probes instead of
+reset-aware waiting (tests shrink the probe through
+`WorkflowLimits::usage_probe`); the stagger hold cap is five seconds
+because Claude Code's own cap is undocumented; plugin distribution reads
+the directory layout only, without a plugin manifest or marketplace.
+`workflow.qnt` pins the caps.

@@ -177,6 +177,21 @@ fn draw_workflows(frame: &mut Frame<'_>, model: &Model, area: Rect) {
                 for line in agent.prompt.chars().take(cap).collect::<String>().lines() {
                     lines.push(Line::from(format!("  {line}")));
                 }
+                if !agent.tool_calls.is_empty() {
+                    lines.push(Line::default());
+                    lines.push(Line::from("tool calls:".dark_gray()));
+                    for call in &agent.tool_calls {
+                        let color = match call.state.as_str() {
+                            "running" => Color::Yellow,
+                            "failed" => Color::Red,
+                            _ => Color::Green,
+                        };
+                        lines.push(Line::from(vec![
+                            Span::raw(format!("  {}", call.name)),
+                            Span::styled(format!(" · {}", call.state), color),
+                        ]));
+                    }
+                }
                 if let Some(error) = &agent.error {
                     lines.push(Line::default());
                     lines.push(Line::styled("error:".to_string(), Color::Red));

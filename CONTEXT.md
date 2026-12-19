@@ -61,6 +61,10 @@ They do not imply provider selection or native Plan Mode support; those remain
 distinct limitations.
 _Avoid_: Provider-specific guarantee
 
+**Advisor** — a read-only child session on `models.advisor` invoked before
+plan approval and before completion; reference-only, failure never blocks
+(ADR-0022).
+
 **Subagent** — a child SDK session with its own model for self-contained
 subtasks, spawned through `eht_subagent`; capped, cancelled with the parent,
 no swarm (ADR-0021).

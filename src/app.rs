@@ -593,6 +593,46 @@ impl Inner {
         );
     }
 
+    /// The advisor (PR9): a read-only child session on `models.advisor`,
+    /// invoked before plan approval and before completion. Every failure is
+    /// swallowed into `None` — the advisor never blocks the main flow.
+    fn advisor_opinion(
+        self: &Arc<Self>,
+        workspace: &std::path::Path,
+        subject: &str,
+        content: &str,
+    ) -> Option<String> {
+        let cfg = config::load(self.config_dir.as_deref(), Some(workspace)).ok()?;
+        let model = cfg.models.advisor?;
+        let client = (self.connect)().ok()?;
+        let prompt = format!(
+            "You are a read-only advisor reviewing {subject}. Give a short, concrete assessment: \
+             risks, gaps, and whether it is sound. Do not write code.\n\n{content}"
+        );
+        let outcome = crate::subagent::run_child_session(
+            &client,
+            Some(workspace.to_string_lossy().into_owned()),
+            Some(&model),
+            &prompt,
+            true,
+            std::time::Duration::from_mins(5),
+            &|| false,
+        )
+        .ok()?;
+        if outcome.cancelled || outcome.text.trim().is_empty() {
+            return None;
+        }
+        let text: String = outcome.text.chars().take(4096).collect();
+        self.sink.emit(
+            "tool.advisor",
+            json!({
+                "subject": subject,
+                "opinion": text,
+            }),
+        );
+        Some(text)
+    }
+
     /// The `eht_subagent` handler: child session in the same workspace with
     /// the configured subagent model, cancelled with the parent turn (PR8).
     fn run_subagent_task(self: &Arc<Self>, session_id: &str, task: &str) -> Result<Value, String> {
@@ -750,10 +790,21 @@ impl Inner {
                 "browserUrl": browser_url,
             }),
         );
+        let mut question_text = format!("Plan: {} — approve?", proposal.title);
+        if let Some(session) = self.sessions.get(session_id)
+            && let Some(opinion) = self.advisor_opinion(
+                &session.workspace.path,
+                "the plan the user is about to approve",
+                &format!("{}\n\n{}", proposal.title, proposal.html),
+            )
+        {
+            use std::fmt::Write as _;
+            let _ = write!(question_text, "\n\nAdvisor (reference only):\n{opinion}");
+        }
         let answer = self.ask_question(
             session_id,
             Question {
-                question: format!("Plan: {} — approve?", proposal.title),
+                question: question_text,
                 options: Some(proposal.options.clone()),
             },
         )?;
@@ -2257,10 +2308,28 @@ fn handle_state_update(
                 *lock(&run.updated_this_turn) = true;
                 return Err(feedback);
             }
+            // The advisor reviews the completed run for reference before it
+            // closes (PR9); failure never blocks completion.
+            let advisor = if status == StepStatus::Done {
+                inner.sessions.get(session_id).and_then(|session| {
+                    let state = run.store.state().unwrap_or_default();
+                    inner.advisor_opinion(
+                        &session.workspace.path,
+                        "the completed work before it closes",
+                        &serde_json::to_string_pretty(&state).unwrap_or_default(),
+                    )
+                })
+            } else {
+                None
+            };
             *lock(&run.updated_this_turn) = true;
             *lock(&run.last_status) = Some(status);
             inner.emit_skill_state(session_id, &run);
-            Ok(json!({ "applied": true, "status": status.as_str() }))
+            Ok(json!({
+                "applied": true,
+                "status": status.as_str(),
+                "advisor": advisor,
+            }))
         }
         Err(error) => {
             let retries = run.retries.fetch_add(1, Ordering::Relaxed) + 1;
@@ -2503,7 +2572,10 @@ mod tests {
                             ApiEvent::HelloOk {
                                 version: api::API_VERSION_MAJOR,
                                 server: "jcode-sdk-test-harness".to_string(),
-                                capabilities: vec!["session_tools".to_string()],
+                                capabilities: vec![
+                                    "session_tools".to_string(),
+                                    "session_tool_policy".to_string(),
+                                ],
                             },
                         ),
                         ApiRequest::CreateSession { .. } => {
@@ -2609,6 +2681,24 @@ mod tests {
                                         }),
                                     )
                                     .unwrap();
+                                }
+                                _ if content.contains("read-only advisor") => {
+                                    for event in [
+                                        ApiEvent::TextDelta {
+                                            session_id: session_id.clone(),
+                                            text: "advisor says fine".to_string(),
+                                            message_id: Some("advisor-msg".to_string()),
+                                        },
+                                        ApiEvent::TurnDone {
+                                            session_id: session_id.clone(),
+                                            success: Some(true),
+                                            stop_reason: None,
+                                            pending_soft_interrupts: None,
+                                        },
+                                    ] {
+                                        api::write_frame(&mut writer, &ServerFrame::event(event))
+                                            .unwrap();
+                                    }
                                 }
                                 _ if content.contains("use a subagent") => {
                                     api::write_frame(
@@ -3259,6 +3349,51 @@ mod tests {
                 }
             ),
         );
+        app.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn advisor_runs_before_completion_without_blocking() {
+        let fake = FakeHarness::start();
+        let sink = Arc::new(Recorder::default());
+        let app = Arc::new(EhtApp::new_for_tests_with_client(
+            Arc::clone(&sink) as Arc<dyn EventSink>,
+            fake.client(),
+        ));
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(workspace.path().join(".eht")).unwrap();
+        std::fs::write(
+            workspace.path().join(".eht/config.yaml"),
+            "models:\n  advisor: advisor-model\n",
+        )
+        .unwrap();
+        let session = app.seed_session(workspace.path(), "sdk-session", SessionStatus::Idle);
+
+        app.start_skill_run(&session.id, "finish something")
+            .unwrap();
+        wait_until(|| lock(&fake.state).skill_prompts >= 2);
+        wait_until(|| app.list_sessions()[0].status == SessionStatus::Idle);
+        let opinions = sink.payloads("tool.advisor");
+        assert!(
+            opinions.iter().any(|payload| payload["opinion"]
+                .as_str()
+                .is_some_and(|text| text.contains("advisor says fine"))),
+            "the advisor opinion must be in the transcript: {opinions:?}"
+        );
+        assert!(
+            lock(&fake.state)
+                .models_set
+                .iter()
+                .any(|m| m == "advisor-model"),
+            "the advisor child must use the configured model"
+        );
+        let run = lock(&app.inner.skill_runs)
+            .get(&session.id)
+            .cloned()
+            .unwrap();
+        // The advisor never blocks: the run still completes.
+        assert_eq!(*lock(&run.phase), crate::skill_state::RunPhase::Done);
         app.shutdown();
     }
 

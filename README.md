@@ -143,7 +143,9 @@ feedback. `modes.finish` lists shell commands (the test run) that must pass
 before a SKILL.state run may report done — red output goes back to the model
 with a bounded retry budget. The model can delegate self-contained subtasks to
 `eht_subagent` child sessions (`models.subagent`, capped at two concurrent
-children); cancelling the parent turn cancels its children. Enter sends
+children); cancelling the parent turn cancels its children. With
+`models.advisor` set, a read-only advisor reviews the plan before approval and
+the work before completion — reference only, never blocking. Enter sends
 the prompt to the focused Session, Tab switches Sessions, Ctrl-C interrupts a
 running turn, Ctrl-E expands folded output, and Ctrl-D quits. Open questions
 appear as a popup: arrow keys pick an option, or type a free answer.

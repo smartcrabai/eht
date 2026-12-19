@@ -106,17 +106,46 @@ fn run_child(
     task: &str,
     parent_cancelled: &dyn Fn() -> bool,
 ) -> Result<SubagentOutcome, String> {
-    let child = client
-        .create_session(working_dir)
-        .map_err(|e| format!("eht_subagent: could not create the child session: {e}"))?;
-    let child_ref = child.session_id.clone();
-    let cleanup = |client: &JcodeClient| {
-        // Best-effort: the runtime sweeps archived sessions; a failure here
-        // must never fail the parent's task.
-        let _ = client.archive_session(&child_ref);
+    run_child_session(
+        client,
+        working_dir,
+        model,
+        task,
+        false,
+        SUBAGENT_TIMEOUT,
+        parent_cancelled,
+    )
+}
+
+/// One child session driven to completion: created, optionally read-only and
+/// model-overridden, fed one prompt, archived afterwards. Shared by
+/// `eht_subagent` and the advisor (PR9).
+///
+/// # Errors
+///
+/// Returns an error for SDK failures; cancellation is an outcome.
+pub(crate) fn run_child_session(
+    client: &JcodeClient,
+    working_dir: Option<String>,
+    model: Option<&str>,
+    task: &str,
+    read_only: bool,
+    timeout: Duration,
+    parent_cancelled: &dyn Fn() -> bool,
+) -> Result<SubagentOutcome, String> {
+    let options = jcode_sdk::CreateSessionOptions {
+        working_dir,
+        read_only,
+        ..Default::default()
     };
-    let result = drive_child(client, &child_ref, model, task, parent_cancelled);
-    cleanup(client);
+    let child = client
+        .create_session_with_options(options)
+        .map_err(|e| format!("could not create the child session: {e}"))?;
+    let child_ref = child.session_id.clone();
+    let result = drive_child(client, &child_ref, model, task, timeout, parent_cancelled);
+    // Best-effort: the runtime sweeps archived sessions; a failure here must
+    // never fail the parent's task.
+    let _ = client.archive_session(&child_ref);
     result
 }
 
@@ -125,6 +154,7 @@ fn drive_child(
     child_ref: &str,
     model: Option<&str>,
     task: &str,
+    timeout: Duration,
     parent_cancelled: &dyn Fn() -> bool,
 ) -> Result<SubagentOutcome, String> {
     if let Some(model) = model {
@@ -137,7 +167,7 @@ fn drive_child(
         .send_message(child_ref, task, Vec::new(), None)
         .map_err(|e| format!("eht_subagent: could not send the task: {e}"))?;
 
-    let deadline = Instant::now() + SUBAGENT_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let mut text = String::new();
     let mut cancelled = false;
     loop {

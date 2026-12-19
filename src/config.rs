@@ -33,10 +33,10 @@ pub struct ModelsConfig {
     pub default: Option<String>,
     /// Model for the planning phase of `PlanGoal`; unset uses `default`.
     pub plan: Option<String>,
-    /// Model for the read-only advisor Session; unset uses `default`.
-    pub advisor: Option<String>,
-    /// Model for subagent Sessions; unset uses `default`.
+    /// Model for `eht_subagent` child sessions; unset uses the parent's.
     pub subagent: Option<String>,
+    /// Model for the read-only advisor; unset disables the advisor.
+    pub advisor: Option<String>,
     /// Reasoning effort for new Sessions; unset keeps the jcode default.
     pub reasoning_effort: Option<ReasoningEffort>,
 }
@@ -104,8 +104,8 @@ impl Config {
             models: ModelsConfig {
                 default: over.models.default.or(self.models.default),
                 plan: over.models.plan.or(self.models.plan),
-                advisor: over.models.advisor.or(self.models.advisor),
                 subagent: over.models.subagent.or(self.models.subagent),
+                advisor: over.models.advisor.or(self.models.advisor),
                 reasoning_effort: over
                     .models
                     .reasoning_effort

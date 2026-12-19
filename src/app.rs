@@ -357,6 +357,7 @@ struct Inner {
     config_dir: Option<PathBuf>,
     /// Lazily started terminal-browser page server; `None` when it cannot bind.
     browser_once: std::sync::OnceLock<Option<Arc<BrowserServer>>>,
+    subagent_slots: crate::subagent::SubagentSlots,
     /// Active SKILL.state runs by Session id.
     skill_runs: Mutex<HashMap<String, Arc<RunState>>>,
     /// Session mode (`Interactive` / `PlanGoal`); absent means the config default.
@@ -590,6 +591,52 @@ impl Inner {
         *text = format!(
             "You are in the goal-setting phase of a PlanGoal session. Pin down the goal and approach with the user; do not write code or modify files. When the goal and plan are concrete, present them with eht_plan — the user decides.{grilling}{spec}\n\nThe user's input: {text}"
         );
+    }
+
+    /// The `eht_subagent` handler: child session in the same workspace with
+    /// the configured subagent model, cancelled with the parent turn (PR8).
+    fn run_subagent_task(self: &Arc<Self>, session_id: &str, task: &str) -> Result<Value, String> {
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| format!("eht_subagent: unknown session {session_id}"))?;
+        let cfg = config::load(self.config_dir.as_deref(), Some(&session.workspace.path))
+            .unwrap_or_default();
+        let model = cfg.models.subagent.or(session.model.clone());
+        let client = (self.connect)().map_err(|e| format!("eht_subagent: {e:#}"))?;
+        let control = lock(&self.runs)
+            .get(session_id)
+            .map(|run| Arc::clone(&run.control));
+        let parent_cancelled = move || {
+            control
+                .as_ref()
+                .is_some_and(|control| control.is_cancelled())
+        };
+        self.sink.emit(
+            "tool.subagent",
+            json!({
+                "sessionRef": session.native_ref,
+                "task": task,
+            }),
+        );
+        let outcome = crate::subagent::run_subagent(
+            &client,
+            Some(session.workspace.path.to_string_lossy().into_owned()),
+            model.as_deref(),
+            task,
+            &self.subagent_slots,
+            &parent_cancelled,
+        )?;
+        if outcome.cancelled {
+            return Err(format!(
+                "the subagent was cancelled before finishing; partial report:\n{}",
+                outcome.text.chars().take(8192).collect::<String>()
+            ));
+        }
+        Ok(json!({
+            "ok": true,
+            "report": outcome.text,
+        }))
     }
 
     /// The `eht_spec` handler: gate check, verify/render, then the user
@@ -1852,6 +1899,7 @@ impl Inner {
             sessions: SessionStore::new(),
             workspaces: WorkspaceStore::new(),
             browser_once: std::sync::OnceLock::new(),
+            subagent_slots: crate::subagent::SubagentSlots::new(2),
             pending: Mutex::new(HashMap::new()),
             runs: Mutex::new(HashMap::new()),
             plan_modes: Mutex::new(HashMap::new()),
@@ -2082,6 +2130,11 @@ fn build_tools(inner: &Arc<Inner>, session_id: &str) -> Vec<EhtTool> {
         plan_mode::plan_tool(move |proposal: PlanProposal| {
             plan.present_plan(&plan_session, proposal)
         }),
+        {
+            let sub = Arc::clone(inner);
+            let sub_session = session_id.to_string();
+            crate::subagent::subagent_tool(move |task| sub.run_subagent_task(&sub_session, task))
+        },
     ];
     // `eht_spec` is registered only when a gate is on: the schema otherwise
     // costs prompt tokens in every session without ever being usable.
@@ -2453,6 +2506,21 @@ mod tests {
                                 capabilities: vec!["session_tools".to_string()],
                             },
                         ),
+                        ApiRequest::CreateSession { .. } => {
+                            let count = lock(&server_state).sent_sessions.len();
+                            reply(
+                                &mut writer,
+                                frame.id,
+                                ApiEvent::Attached {
+                                    session: info(&format!("child-{count}")),
+                                },
+                            );
+                        }
+                        ApiRequest::ArchiveSession { .. }
+                        | ApiRequest::Clear { .. }
+                        | ApiRequest::SetReasoningEffort { .. } => {
+                            reply(&mut writer, frame.id, ApiEvent::Ok);
+                        }
                         ApiRequest::AttachSession { session_id } => {
                             lock(&server_state).attach_count += 1;
                             reply(
@@ -2493,9 +2561,6 @@ mod tests {
                         }
                         ApiRequest::SetModel { model, .. } => {
                             lock(&server_state).models_set.push(model);
-                            reply(&mut writer, frame.id, ApiEvent::Ok);
-                        }
-                        ApiRequest::SetReasoningEffort { .. } => {
                             reply(&mut writer, frame.id, ApiEvent::Ok);
                         }
                         ApiRequest::SendMessage {
@@ -2544,6 +2609,38 @@ mod tests {
                                         }),
                                     )
                                     .unwrap();
+                                }
+                                _ if content.contains("use a subagent") => {
+                                    api::write_frame(
+                                        &mut writer,
+                                        &ServerFrame::event(ApiEvent::ToolCall {
+                                            session_id,
+                                            call_id: "subagent-call-1".to_string(),
+                                            name: "eht_subagent".to_string(),
+                                            input: json!({
+                                                "task": "child task: explore the repo",
+                                            }),
+                                        }),
+                                    )
+                                    .unwrap();
+                                }
+                                _ if content.contains("child task") => {
+                                    for event in [
+                                        ApiEvent::TextDelta {
+                                            session_id: session_id.clone(),
+                                            text: "child report".to_string(),
+                                            message_id: Some("child-msg".to_string()),
+                                        },
+                                        ApiEvent::TurnDone {
+                                            session_id: session_id.clone(),
+                                            success: Some(true),
+                                            stop_reason: None,
+                                            pending_soft_interrupts: None,
+                                        },
+                                    ] {
+                                        api::write_frame(&mut writer, &ServerFrame::event(event))
+                                            .unwrap();
+                                    }
                                 }
                                 _ if content.contains("write the spec") => {
                                     api::write_frame(
@@ -3161,6 +3258,34 @@ mod tests {
                     out
                 }
             ),
+        );
+        app.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn subagent_returns_the_child_report() {
+        let fake = FakeHarness::start();
+        let sink = Arc::new(Recorder::default());
+        let app = Arc::new(EhtApp::new_for_tests_with_client(
+            Arc::clone(&sink) as Arc<dyn EventSink>,
+            fake.client(),
+        ));
+        let workspace = tempfile::tempdir().unwrap();
+        let session = app.seed_session(workspace.path(), "sdk-session", SessionStatus::Idle);
+
+        app.send_prompt(&session.id, "use a subagent").unwrap();
+        wait_until(|| app.list_sessions()[0].status == SessionStatus::Idle);
+        let results = lock(&fake.state).tool_results.clone();
+        assert!(
+            results
+                .iter()
+                .any(|(_, output, _)| output.contains("child report")),
+            "the child's report must reach the parent as the tool result: {results:?}"
+        );
+        assert!(
+            !sink.payloads("tool.subagent").is_empty(),
+            "the transcript must carry the subagent invocation"
         );
         app.shutdown();
     }

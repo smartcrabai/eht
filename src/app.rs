@@ -25,9 +25,10 @@ use serde_json::{Map, Value, json};
 
 use crate::browser::{BrowserServer, Page};
 use crate::config;
+use crate::config::DefaultMode;
 use crate::event::{StreamChunk, TurnAccumulator};
 use crate::jcode;
-use crate::plan_mode::{self, PlanDecision, PlanModeResult};
+use crate::plan_mode::{self, PlanModeResult, PlanProposal};
 use crate::session::{SessionStore, WorkspaceStore};
 use crate::skill_state::{RunPhase, RunState, SkillStore, StepStatus, coding_spec, step_prompt};
 use crate::tools::{self, EhtTool, Question};
@@ -356,6 +357,10 @@ struct Inner {
     browser_once: std::sync::OnceLock<Option<Arc<BrowserServer>>>,
     /// Active SKILL.state runs by Session id.
     skill_runs: Mutex<HashMap<String, Arc<RunState>>>,
+    /// Session mode (`Interactive` / `PlanGoal`); absent means the config default.
+    modes: Mutex<HashMap<String, DefaultMode>>,
+    /// Plans the user approved, consumed when the approving turn ends.
+    plan_approvals: Mutex<HashMap<String, PlanApproval>>,
     sessions: SessionStore,
     workspaces: WorkspaceStore,
     pending: Mutex<HashMap<String, PendingQuestion>>,
@@ -390,7 +395,248 @@ fn require_session_tools(client: &JcodeClient) -> Result<()> {
     Ok(())
 }
 
+/// A plan the user approved; consumed once to seed the SKILL.state run.
+pub struct PlanApproval {
+    title: String,
+    html: String,
+    label: String,
+}
+
 impl Inner {
+    fn require_session(&self, session_id: &str) -> Result<Session> {
+        self.sessions
+            .get(session_id)
+            .ok_or_else(|| anyhow!("Unknown session: {session_id}"))
+    }
+
+    /// Activate a SKILL.state run on a Session with the built-in coding spec
+    /// and drive the first step. `goal` becomes both the initial state goal
+    /// and the first observation. Activation fails when a run exists already.
+    pub(crate) fn start_skill_run(self: &Arc<Self>, session_id: &str, goal: &str) -> Result<()> {
+        let session = self.require_session(session_id)?;
+        let spec = coding_spec();
+        let initial = json!({ "goal": goal });
+        let store = SkillStore::activate(&session.workspace.path, &session.id, &spec, &initial)
+            .map_err(|message| anyhow!(message))?;
+        let run = Arc::new(RunState::new(store));
+        lock(&self.skill_runs).insert(session.id.clone(), Arc::clone(&run));
+        self.emit_skill_state(&session.id, &run);
+        let prompt = step_prompt(run.store.spec(), &initial, goal);
+        if let Err(error) = self.send_prompt_inner(&session.id, &prompt) {
+            lock(&self.skill_runs).remove(&session.id);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Resume a run whose files survive an app restart: the spec hash is
+    /// verified before anything is trusted. The SDK history is gone by then,
+    /// which the protocol already assumes — every step starts cleared.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the Session is unknown, already running, has no
+    /// valid skill files, or the first step cannot be sent.
+    pub(crate) fn resume_skill_run(self: &Arc<Self>, session_id: &str) -> Result<()> {
+        let session = self.require_session(session_id)?;
+        if lock(&self.skill_runs).contains_key(&session.id) {
+            bail!("Session {} already has an active skill run", session.id);
+        }
+        let store = SkillStore::open(&session.workspace.path, &session.id)
+            .map_err(|message| anyhow!(message))?
+            .ok_or_else(|| anyhow!("Session {} has no skill run to resume", session.id))?;
+        let state = store.state().map_err(|message| anyhow!(message))?;
+        let run = Arc::new(RunState::new(store));
+        lock(&self.skill_runs).insert(session.id.clone(), Arc::clone(&run));
+        self.emit_skill_state(&session.id, &run);
+        let prompt = step_prompt(
+            run.store.spec(),
+            &state,
+            "The run resumes after a restart; continue from the state.",
+        );
+        if let Err(error) = self.send_prompt_inner(&session.id, &prompt) {
+            lock(&self.skill_runs).remove(&session.id);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// The effective mode of one Session: explicit override, else the
+    /// configured default.
+    fn mode_of(&self, session_id: &str) -> DefaultMode {
+        if let Some(mode) = lock(&self.modes).get(session_id).copied() {
+            return mode;
+        }
+        self.sessions
+            .get(session_id)
+            .and_then(|session| {
+                config::load(self.config_dir.as_deref(), Some(&session.workspace.path)).ok()
+            })
+            .and_then(|cfg| cfg.modes.default)
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn send_prompt_inner(self: &Arc<Self>, session_id: &str, text: &str) -> Result<()> {
+        let span = tracing::Span::current();
+        let session_id = require_arg("sendPrompt sessionId", session_id)?;
+        let text = require_arg("sendPrompt text", text)?;
+        let session = self.require_session(session_id)?;
+        if session.fast_mode {
+            bail!(
+                "Fast mode requires a per-turn service-tier API, which the jcode SDK does not expose; disable it before sending a prompt"
+            );
+        }
+        span.record("provider", session.provider.as_str());
+        span.record("model", session.model.as_deref().unwrap_or(""));
+        let mut session = session;
+        let mut text = text.to_string();
+        let mut plan_mode = lock(&self.plan_modes)
+            .get(&session.id)
+            .copied()
+            .unwrap_or(false);
+        // PlanGoal planning phase: until a SKILL.state run exists, turns are
+        // read-only goal-setting with the plan model (PR5).
+        let skill_exists = lock(&self.skill_runs).contains_key(&session.id);
+        if self.mode_of(&session.id) == DefaultMode::PlanGoal && !skill_exists {
+            plan_mode = true;
+            let cfg = config::load(self.config_dir.as_deref(), Some(&session.workspace.path))
+                .unwrap_or_default();
+            if let Some(plan_model) = cfg.models.plan.or(cfg.models.default) {
+                session.model = Some(plan_model);
+            }
+            let grilling = if cfg.modes.grilling.unwrap_or(false) {
+                " Interrogate the user with eht_question until the goal, scope, constraints, and acceptance criteria are unambiguous before presenting any plan."
+            } else {
+                ""
+            };
+            text = format!(
+                "You are in the goal-setting phase of a PlanGoal session. Pin down the goal and approach with the user; do not write code or modify files. When the goal and plan are concrete, present them with eht_plan — the user decides.{grilling}\n\nThe user's input: {text}"
+            );
+        }
+        let text = text.as_str();
+
+        let mut runs = lock(&self.runs);
+        if runs.contains_key(&session.id) {
+            bail!("Session {} already has a running turn", session.id);
+        }
+        let turn = self.turn_seq.fetch_add(1, Ordering::Relaxed) + 1;
+        span.record("turn", turn);
+        self.set_status(&session.id, SessionStatus::Running)?;
+        let control = Arc::new(RunControl::default());
+        let started_at = Instant::now();
+        runs.insert(
+            session.id.clone(),
+            ActiveRun {
+                turn,
+                control: Arc::clone(&control),
+                started_at,
+            },
+        );
+        drop(runs);
+
+        let inner = Arc::clone(self);
+        let id = session.id.clone();
+        let cleanup_id = session.id.clone();
+        let prompt = text.to_string();
+        let pump_span = span.clone();
+        if let Err(error) = std::thread::Builder::new()
+            .name(format!("eht-jcode-turn-{turn}"))
+            .spawn(move || {
+                pump_span.in_scope(|| {
+                    let result =
+                        drive_turn(&inner, &id, turn, &session, &prompt, plan_mode, &control);
+                    if let Err(error) = result
+                        && inner.is_current_turn(&id, turn)
+                    {
+                        let native_ref = inner.session_ref(&id);
+                        inner.fail_turn(&id, turn, &native_ref, &format!("{error:#}"));
+                    }
+                });
+            })
+        {
+            let run = lock(&self.runs).remove(&cleanup_id);
+            if let Some(run) = run {
+                record_turn_metrics(run.started_at);
+                run.control.cancel();
+            }
+            if let Err(status_error) = self.set_status(&cleanup_id, SessionStatus::Idle) {
+                return Err(anyhow!(error).context(format!(
+                    "could not restore the Session to idle after worker spawn failure: {status_error}"
+                )));
+            }
+            return Err(error.into());
+        }
+        tracing::info!("turn started");
+        Ok(())
+    }
+
+    /// The `eht_plan` handler: show the plan, then block on the user's
+    /// verdict through the same continuation-safe question machinery as
+    /// `eht_question`. Picking an option approves the plan for execution;
+    /// free text goes back to the model as revision feedback.
+    fn present_plan(
+        self: &Arc<Self>,
+        session_id: &str,
+        proposal: PlanProposal,
+    ) -> Result<Value, String> {
+        let session_ref = self.session_ref(session_id);
+        if let Some(server) = self.browser_server() {
+            server.publish(
+                &session_ref,
+                Page::Html(plan_document(&proposal.title, &proposal.html)),
+            );
+        }
+        let browser_url = self
+            .browser_server()
+            .map(|server| server.card_url(&session_ref));
+        self.sink.emit(
+            "tool.plan",
+            json!({
+                "sessionRef": session_ref,
+                "title": proposal.title,
+                "html": proposal.html,
+                "options": proposal.options,
+                "browserUrl": browser_url,
+            }),
+        );
+        let answer = self.ask_question(
+            session_id,
+            Question {
+                question: format!("Plan: {} — approve?", proposal.title),
+                options: Some(proposal.options.clone()),
+            },
+        )?;
+        let picked = proposal
+            .options
+            .iter()
+            .position(|option| *option == answer.trim());
+        match picked {
+            Some(index) => {
+                let choice = u8::try_from(index + 1).unwrap_or(1);
+                let label = proposal.options[index].clone();
+                lock(&self.plan_approvals).insert(
+                    session_id.to_string(),
+                    PlanApproval {
+                        title: proposal.title,
+                        html: proposal.html,
+                        label: label.clone(),
+                    },
+                );
+                Ok(json!({
+                    "ok": true,
+                    "approved": true,
+                    "choice": choice,
+                    "label": label,
+                }))
+            }
+            None => Ok(json!({
+                "ok": true,
+                "approved": false,
+                "feedback": answer,
+            })),
+        }
+    }
+
     fn emit_skill_state(&self, session_id: &str, run: &RunState) {
         let phase = *lock(&run.phase);
         self.sink.emit(
@@ -1233,53 +1479,23 @@ impl EhtApp {
     /// Activate a SKILL.state run on a Session with the built-in coding spec
     /// and drive the first step. `goal` becomes both the initial state goal
     /// and the first observation. Activation fails when a run exists already.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the Session is unknown, a run exists already, or
+    /// the first step cannot be sent.
     pub fn start_skill_run(&self, session_id: &str, goal: &str) -> Result<()> {
-        let session = self.require_session(session_id)?;
-        let spec = coding_spec();
-        let initial = json!({ "goal": goal });
-        let store = SkillStore::activate(&session.workspace.path, &session.id, &spec, &initial)
-            .map_err(|message| anyhow!(message))?;
-        let run = Arc::new(RunState::new(store));
-        lock(&self.inner.skill_runs).insert(session.id.clone(), Arc::clone(&run));
-        self.inner.emit_skill_state(&session.id, &run);
-        let prompt = step_prompt(run.store.spec(), &initial, goal);
-        if let Err(error) = self.send_prompt_inner(&session.id, &prompt) {
-            lock(&self.inner.skill_runs).remove(&session.id);
-            return Err(error);
-        }
-        Ok(())
+        self.inner.start_skill_run(session_id, goal)
     }
 
-    /// Resume a run whose files survive an app restart: the spec hash is
-    /// verified before anything is trusted. The SDK history is gone by then,
-    /// which the protocol already assumes — every step starts cleared.
+    /// Resume a run whose files survive an app restart.
     ///
     /// # Errors
     ///
     /// Returns an error when the Session is unknown, already running, has no
     /// valid skill files, or the first step cannot be sent.
     pub fn resume_skill_run(&self, session_id: &str) -> Result<()> {
-        let session = self.require_session(session_id)?;
-        if lock(&self.inner.skill_runs).contains_key(&session.id) {
-            bail!("Session {} already has an active skill run", session.id);
-        }
-        let store = SkillStore::open(&session.workspace.path, &session.id)
-            .map_err(|message| anyhow!(message))?
-            .ok_or_else(|| anyhow!("Session {} has no skill run to resume", session.id))?;
-        let state = store.state().map_err(|message| anyhow!(message))?;
-        let run = Arc::new(RunState::new(store));
-        lock(&self.inner.skill_runs).insert(session.id.clone(), Arc::clone(&run));
-        self.inner.emit_skill_state(&session.id, &run);
-        let prompt = step_prompt(
-            run.store.spec(),
-            &state,
-            "The run resumes after a restart; continue from the state.",
-        );
-        if let Err(error) = self.send_prompt_inner(&session.id, &prompt) {
-            lock(&self.inner.skill_runs).remove(&session.id);
-            return Err(error);
-        }
-        Ok(())
+        self.inner.resume_skill_run(session_id)
     }
 
     /// Send a user prompt; rejected while a SKILL.state loop owns the Session.
@@ -1313,75 +1529,7 @@ impl EhtApp {
         err(level = "warn", Display)
     )]
     fn send_prompt_inner(&self, session_id: &str, text: &str) -> Result<()> {
-        let span = tracing::Span::current();
-        let session_id = require_arg("sendPrompt sessionId", session_id)?;
-        let text = require_arg("sendPrompt text", text)?;
-        let session = self.require_session(session_id)?;
-        if session.fast_mode {
-            bail!(
-                "Fast mode requires a per-turn service-tier API, which the jcode SDK does not expose; disable it before sending a prompt"
-            );
-        }
-        span.record("provider", session.provider.as_str());
-        span.record("model", session.model.as_deref().unwrap_or(""));
-        let plan_mode = lock(&self.inner.plan_modes)
-            .get(&session.id)
-            .copied()
-            .unwrap_or(false);
-
-        let mut runs = lock(&self.inner.runs);
-        if runs.contains_key(&session.id) {
-            bail!("Session {} already has a running turn", session.id);
-        }
-        let turn = self.inner.turn_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        span.record("turn", turn);
-        self.inner.set_status(&session.id, SessionStatus::Running)?;
-        let control = Arc::new(RunControl::default());
-        let started_at = Instant::now();
-        runs.insert(
-            session.id.clone(),
-            ActiveRun {
-                turn,
-                control: Arc::clone(&control),
-                started_at,
-            },
-        );
-        drop(runs);
-
-        let inner = Arc::clone(&self.inner);
-        let id = session.id.clone();
-        let cleanup_id = session.id.clone();
-        let prompt = text.to_string();
-        let pump_span = span.clone();
-        if let Err(error) = std::thread::Builder::new()
-            .name(format!("eht-jcode-turn-{turn}"))
-            .spawn(move || {
-                pump_span.in_scope(|| {
-                    let result =
-                        drive_turn(&inner, &id, turn, &session, &prompt, plan_mode, &control);
-                    if let Err(error) = result
-                        && inner.is_current_turn(&id, turn)
-                    {
-                        let native_ref = inner.session_ref(&id);
-                        inner.fail_turn(&id, turn, &native_ref, &format!("{error:#}"));
-                    }
-                });
-            })
-        {
-            let run = lock(&self.inner.runs).remove(&cleanup_id);
-            if let Some(run) = run {
-                record_turn_metrics(run.started_at);
-                run.control.cancel();
-            }
-            if let Err(status_error) = self.inner.set_status(&cleanup_id, SessionStatus::Idle) {
-                return Err(anyhow!(error).context(format!(
-                    "could not restore the Session to idle after worker spawn failure: {status_error}"
-                )));
-            }
-            return Err(error.into());
-        }
-        tracing::info!("turn started");
-        Ok(())
+        self.inner.send_prompt_inner(session_id, text)
     }
 
     /// Requests cancellation through the SDK and waits for the daemon to
@@ -1506,6 +1654,33 @@ impl EhtApp {
     ///
     /// Returns an error for a blank or unknown request id, or if the question
     /// has already been answered or was rejected by [`EhtApp::shutdown`].
+    /// Set the Session's mode (`interactive` or `plangoal`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unknown Session or mode name.
+    pub fn set_mode(&self, session_id: &str, mode: &str) -> Result<()> {
+        self.require_session(session_id)?;
+        let parsed: DefaultMode = serde_json::from_value(json!(mode))
+            .map_err(|_| anyhow!("Unknown mode: {mode} (interactive|plangoal)"))?;
+        lock(&self.inner.modes).insert(session_id.to_string(), parsed);
+        Ok(())
+    }
+
+    /// The effective mode of one Session.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unknown Session.
+    pub fn mode_of(&self, session_id: &str) -> Result<String> {
+        self.require_session(session_id)?;
+        Ok(self.inner.mode_of(session_id).as_str().to_string())
+    }
+
+    /// # Errors
+    ///
+    /// Returns an error for a blank or unknown request id, or when the
+    /// question was already answered or rejected.
     pub fn answer_question(&self, request_id: &str, answer: &str) -> Result<()> {
         let request_id = require_arg("answerQuestion requestId", request_id)?;
         self.inner
@@ -1563,6 +1738,8 @@ impl Inner {
             runs: Mutex::new(HashMap::new()),
             plan_modes: Mutex::new(HashMap::new()),
             skill_runs: Mutex::new(HashMap::new()),
+            modes: Mutex::new(HashMap::new()),
+            plan_approvals: Mutex::new(HashMap::new()),
             visibility: Mutex::new(VisibilitySettings::default()),
             turn_seq: AtomicU64::new(0),
         }
@@ -1735,6 +1912,27 @@ fn drive_turn(
         events,
         &tools,
     );
+    // A plan approved during this turn seeds its SKILL.state run now that the
+    // Session is free; an errored turn drops the approval instead.
+    if let Some(approval) = lock(&inner.plan_approvals).remove(session_id) {
+        let idle = inner
+            .sessions
+            .get(session_id)
+            .is_some_and(|s| s.status == SessionStatus::Idle);
+        if idle {
+            let goal = format!(
+                "{}\n\nChosen direction: {}\n\n{}",
+                approval.title, approval.label, approval.html
+            );
+            if let Err(error) = inner.start_skill_run(session_id, &goal) {
+                tracing::error!(%error, "could not start the approved plan's skill run");
+                inner.emit_stream_error(
+                    &inner.session_ref(session_id),
+                    format!("could not start the approved plan: {error:#}"),
+                );
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1763,24 +1961,8 @@ fn build_tools(inner: &Arc<Inner>, session_id: &str) -> Vec<EhtTool> {
             );
         }),
         tools::question_tool(move |q: Question| question.ask_question(&question_session, q)),
-        plan_mode::plan_tool(move |d: PlanDecision| {
-            let session_ref = plan.session_ref(&plan_session);
-            let browser_url = plan.browser_server().map(|server| {
-                server.publish(&session_ref, Page::Html(plan_document(&d.title, &d.html)));
-                server.card_url(&session_ref)
-            });
-            plan.sink.emit(
-                "tool.plan",
-                json!({
-                    "sessionRef": session_ref,
-                    "title": d.title,
-                    "html": d.html,
-                    "options": d.options,
-                    "choice": d.choice,
-                    "label": d.label,
-                    "browserUrl": browser_url,
-                }),
-            );
+        plan_mode::plan_tool(move |proposal: PlanProposal| {
+            plan.present_plan(&plan_session, proposal)
         }),
     ];
     if lock(&inner.skill_runs)
@@ -1987,6 +2169,7 @@ mod tests {
         cancel_count: usize,
         ignore_cancel_reply: bool,
         skill_prompts: usize,
+        models_set: Vec<String>,
     }
 
     #[cfg(unix)]
@@ -2121,7 +2304,11 @@ mod tests {
                             lock(&server_state).configuration = Some(tools);
                             reply(&mut writer, frame.id, ApiEvent::Ok);
                         }
-                        ApiRequest::SetModel { .. } | ApiRequest::SetReasoningEffort { .. } => {
+                        ApiRequest::SetModel { model, .. } => {
+                            lock(&server_state).models_set.push(model);
+                            reply(&mut writer, frame.id, ApiEvent::Ok);
+                        }
+                        ApiRequest::SetReasoningEffort { .. } => {
                             reply(&mut writer, frame.id, ApiEvent::Ok);
                         }
                         ApiRequest::SendMessage {
@@ -2167,6 +2354,22 @@ mod tests {
                                             session_id,
                                             text: "waiting".to_string(),
                                             message_id: Some("message-hold".to_string()),
+                                        }),
+                                    )
+                                    .unwrap();
+                                }
+                                _ if content.contains("goal-setting phase") => {
+                                    api::write_frame(
+                                        &mut writer,
+                                        &ServerFrame::event(ApiEvent::ToolCall {
+                                            session_id,
+                                            call_id: "plan-call-1".to_string(),
+                                            name: "eht_plan".to_string(),
+                                            input: json!({
+                                                "title": "Build X",
+                                                "html": "<p>plan</p>",
+                                                "options": ["a1", "b2", "c3", "d4", "e5"],
+                                            }),
                                         }),
                                     )
                                     .unwrap();
@@ -2755,6 +2958,41 @@ mod tests {
                     out
                 }
             ),
+        );
+        app.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn plangoal_approval_starts_the_skill_run() {
+        let fake = FakeHarness::start();
+        let sink = Arc::new(Recorder::default());
+        let app = Arc::new(EhtApp::new_for_tests_with_client(
+            Arc::clone(&sink) as Arc<dyn EventSink>,
+            fake.client(),
+        ));
+        let workspace = tempfile::tempdir().unwrap();
+        let session = app.seed_session(workspace.path(), "sdk-session", SessionStatus::Idle);
+        app.set_mode(&session.id, "plangoal").unwrap();
+
+        app.send_prompt(&session.id, "build x").unwrap();
+        // The planning turn carries the goal-setting preamble.
+        wait_until(|| !sink.payloads("tool.question").is_empty());
+        let asked = sink.payloads("tool.question").remove(0);
+        let request_id = asked["requestId"].as_str().unwrap().to_string();
+        // Picking the first option approves the plan.
+        app.answer_question(&request_id, "a1").unwrap();
+        // The approving turn ends, then the skill run drives itself to done.
+        wait_until(|| lock(&fake.state).skill_prompts >= 2);
+        wait_until(|| app.list_sessions()[0].status == SessionStatus::Idle);
+        let run = lock(&app.inner.skill_runs)
+            .get(&session.id)
+            .cloned()
+            .unwrap();
+        assert_eq!(*lock(&run.phase), crate::skill_state::RunPhase::Done);
+        assert_eq!(
+            run.store.state().unwrap()["goal"].as_str().unwrap(),
+            "Build X\n\nChosen direction: a1\n\n<p>plan</p>"
         );
         app.shutdown();
     }

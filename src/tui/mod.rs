@@ -234,5 +234,9 @@ fn execute(app: &EhtApp, action: Action) -> Result<Option<Frame>> {
             spawn_browser(&url);
             None
         }
+        Action::SetMode { session_id, mode } => {
+            app.set_mode(&session_id, &mode)?;
+            Some(("tui.notice".to_string(), json!(format!("Mode set: {mode}"))))
+        }
     })
 }

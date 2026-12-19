@@ -61,6 +61,10 @@ They do not imply provider selection or native Plan Mode support; those remain
 distinct limitations.
 _Avoid_: Provider-specific guarantee
 
+**Session Mode** — `interactive` (default) or `plangoal`; the latter adds a
+read-only planning phase on the plan model until the user approves a plan,
+which starts a SKILL.state run (ADR-0018).
+
 **Plan Mode** (EHT-specific): A planning UX that standardizes plan
 presentation through EHT's Plan tool (HTML output + a five-choice menu). The
 SDK has no `minimal` tool profile, so Plan Mode uses an explicit safe enabled

@@ -21,6 +21,7 @@ const CONFIG_FILE: &str = "config.yaml";
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub models: ModelsConfig,
+    pub modes: ModesConfig,
     pub ui: UiConfig,
 }
 
@@ -30,8 +31,48 @@ pub struct Config {
 pub struct ModelsConfig {
     /// Model id for new Sessions; unset keeps the jcode session default.
     pub default: Option<String>,
+    /// Model for the planning phase of `PlanGoal`; unset uses `default`.
+    pub plan: Option<String>,
+    /// Model for the read-only advisor Session; unset uses `default`.
+    pub advisor: Option<String>,
+    /// Model for subagent Sessions; unset uses `default`.
+    pub subagent: Option<String>,
     /// Reasoning effort for new Sessions; unset keeps the jcode default.
     pub reasoning_effort: Option<ReasoningEffort>,
+}
+
+/// `Interactive` / `PlanGoal` behavior and the optional gates around it.
+/// Every field is optional in YAML; resolution happens at the use site.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModesConfig {
+    /// Mode new Sessions start in.
+    pub default: Option<DefaultMode>,
+    /// Interrogate with `eht_question` before presenting a plan.
+    pub grilling: Option<bool>,
+    /// Quint specification gate before coding (PR6 wires the check itself).
+    pub quint: Option<bool>,
+    /// Alloy specification gate before coding (PR6 wires the check itself).
+    pub alloy: Option<bool>,
+}
+
+/// The mode a Session starts in (CONTEXT.md).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DefaultMode {
+    #[default]
+    Interactive,
+    PlanGoal,
+}
+
+impl DefaultMode {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Interactive => "interactive",
+            Self::PlanGoal => "plangoal",
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
@@ -59,10 +100,19 @@ impl Config {
         Self {
             models: ModelsConfig {
                 default: over.models.default.or(self.models.default),
+                plan: over.models.plan.or(self.models.plan),
+                advisor: over.models.advisor.or(self.models.advisor),
+                subagent: over.models.subagent.or(self.models.subagent),
                 reasoning_effort: over
                     .models
                     .reasoning_effort
                     .or(self.models.reasoning_effort),
+            },
+            modes: ModesConfig {
+                default: over.modes.default.or(self.modes.default),
+                grilling: over.modes.grilling.or(self.modes.grilling),
+                quint: over.modes.quint.or(self.modes.quint),
+                alloy: over.modes.alloy.or(self.modes.alloy),
             },
             ui: UiConfig {
                 visibility: VisibilityConfig {
@@ -172,6 +222,34 @@ mod tests {
             config.visibility().tool_call,
             VisibilitySettings::default().tool_call
         );
+    }
+
+    #[test]
+    fn modes_merge_layered_and_unset_fields_inherit() {
+        let user = tempfile::tempdir().unwrap();
+        let ws = tempfile::tempdir().unwrap();
+        write(
+            user.path(),
+            "config.yaml",
+            "modes:\n  default: plangoal\n  grilling: true\n  quint: true\n",
+        );
+        write(ws.path(), ".eht/config.yaml", "modes:\n  alloy: true\n");
+
+        let config = load(Some(user.path()), Some(ws.path())).unwrap();
+        assert_eq!(config.modes.default, Some(DefaultMode::PlanGoal));
+        assert_eq!(config.modes.grilling, Some(true));
+        // quint is a workspace override candidate but unset there — inherits.
+        assert_eq!(config.modes.quint, Some(true));
+        assert_eq!(config.modes.alloy, Some(true));
+
+        // An explicit workspace `interactive` beats the user `plangoal`.
+        write(
+            ws.path(),
+            ".eht/config.yaml",
+            "modes:\n  default: interactive\n",
+        );
+        let config = load(Some(user.path()), Some(ws.path())).unwrap();
+        assert_eq!(config.modes.default, Some(DefaultMode::Interactive));
     }
 
     #[test]

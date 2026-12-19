@@ -54,6 +54,10 @@ pub enum Action {
     },
     /// Open the focused Session's latest card in terminal-browser.
     Browse(String),
+    SetMode {
+        session_id: String,
+        mode: String,
+    },
 }
 
 /// What one transcript entry holds.
@@ -455,6 +459,19 @@ impl Model {
             }),
             ("open", [path]) => Some(Action::OpenWorkspace(absolute(&self.workspace, path))),
             ("resume", []) => need_session(&mut self.notice).map(Action::ResumeSession),
+            ("mode", []) => {
+                let Some(session) = self.current() else {
+                    self.notice = Some("No Session selected".to_string());
+                    return None;
+                };
+                let _ = session;
+                self.notice = Some("Usage: /mode interactive|plangoal".to_string());
+                None
+            }
+            ("mode", [mode]) => need_session(&mut self.notice).map(|session_id| Action::SetMode {
+                session_id,
+                mode: (*mode).to_string(),
+            }),
             ("browse", []) => {
                 let Some(session) = self.current() else {
                     self.notice = Some("No Session selected".to_string());

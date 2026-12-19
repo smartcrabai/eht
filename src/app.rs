@@ -1942,6 +1942,7 @@ mod tests {
                     request_timeout: Some(Duration::from_secs(2)),
                     ensure_runtime: false,
                     supports_user_response: false,
+                    supports_inline_html: false,
                 },
             )
             .unwrap();

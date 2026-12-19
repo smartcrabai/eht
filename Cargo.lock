@@ -658,7 +658,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d045de693cb712d0b22c6a64be5b953f67b3ce00ab5ad3dd5d8b441886ab8e1a"
 dependencies = [
  "quote",
- "syn 3.0.10",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -1942,7 +1942,7 @@ dependencies = [
 [[package]]
 name = "jcode-applet-types"
 version = "0.1.0"
-source = "git+https://github.com/1jehuang/jcode?tag=v1.8.0#0bc5e062b9b715053caa6d43bacaf07b1edda68e"
+source = "git+https://github.com/1jehuang/jcode?tag=v1.9.0#00b4e084f5524a112ff256584475085e722a88b5"
 dependencies = [
  "serde",
  "serde_json",
@@ -1951,7 +1951,7 @@ dependencies = [
 [[package]]
 name = "jcode-core"
 version = "0.1.0"
-source = "git+https://github.com/1jehuang/jcode?tag=v1.8.0#0bc5e062b9b715053caa6d43bacaf07b1edda68e"
+source = "git+https://github.com/1jehuang/jcode?tag=v1.9.0#00b4e084f5524a112ff256584475085e722a88b5"
 dependencies = [
  "chrono",
  "jcode-env",
@@ -1965,7 +1965,7 @@ dependencies = [
 [[package]]
 name = "jcode-env"
 version = "0.1.0"
-source = "git+https://github.com/1jehuang/jcode?tag=v1.8.0#0bc5e062b9b715053caa6d43bacaf07b1edda68e"
+source = "git+https://github.com/1jehuang/jcode?tag=v1.9.0#00b4e084f5524a112ff256584475085e722a88b5"
 dependencies = [
  "dirs 5.0.1",
  "tokio",
@@ -1974,7 +1974,7 @@ dependencies = [
 [[package]]
 name = "jcode-harness-api"
 version = "0.1.0"
-source = "git+https://github.com/1jehuang/jcode?tag=v1.8.0#0bc5e062b9b715053caa6d43bacaf07b1edda68e"
+source = "git+https://github.com/1jehuang/jcode?tag=v1.9.0#00b4e084f5524a112ff256584475085e722a88b5"
 dependencies = [
  "jcode-applet-types",
  "jcode-env",
@@ -1989,7 +1989,7 @@ dependencies = [
 [[package]]
 name = "jcode-logging"
 version = "0.1.0"
-source = "git+https://github.com/1jehuang/jcode?tag=v1.8.0#0bc5e062b9b715053caa6d43bacaf07b1edda68e"
+source = "git+https://github.com/1jehuang/jcode?tag=v1.9.0#00b4e084f5524a112ff256584475085e722a88b5"
 dependencies = [
  "chrono",
  "jcode-core",
@@ -2002,7 +2002,7 @@ dependencies = [
 [[package]]
 name = "jcode-message-types"
 version = "0.1.0"
-source = "git+https://github.com/1jehuang/jcode?tag=v1.8.0#0bc5e062b9b715053caa6d43bacaf07b1edda68e"
+source = "git+https://github.com/1jehuang/jcode?tag=v1.9.0#00b4e084f5524a112ff256584475085e722a88b5"
 dependencies = [
  "chrono",
  "serde",
@@ -2012,7 +2012,7 @@ dependencies = [
 [[package]]
 name = "jcode-provider-metadata"
 version = "0.1.0"
-source = "git+https://github.com/1jehuang/jcode?tag=v1.8.0#0bc5e062b9b715053caa6d43bacaf07b1edda68e"
+source = "git+https://github.com/1jehuang/jcode?tag=v1.9.0#00b4e084f5524a112ff256584475085e722a88b5"
 dependencies = [
  "url",
 ]
@@ -2020,7 +2020,7 @@ dependencies = [
 [[package]]
 name = "jcode-sdk"
 version = "0.1.0"
-source = "git+https://github.com/1jehuang/jcode?tag=v1.8.0#0bc5e062b9b715053caa6d43bacaf07b1edda68e"
+source = "git+https://github.com/1jehuang/jcode?tag=v1.9.0#00b4e084f5524a112ff256584475085e722a88b5"
 dependencies = [
  "anyhow",
  "jcode-applet-types",
@@ -2029,6 +2029,7 @@ dependencies = [
  "jcode-provider-metadata",
  "jcode-sys",
  "jcode-todo-policy",
+ "jcode-tool-types",
  "jcode-transport",
  "jsonschema",
  "libc",
@@ -2043,7 +2044,7 @@ dependencies = [
 [[package]]
 name = "jcode-session-types"
 version = "0.1.0"
-source = "git+https://github.com/1jehuang/jcode?tag=v1.8.0#0bc5e062b9b715053caa6d43bacaf07b1edda68e"
+source = "git+https://github.com/1jehuang/jcode?tag=v1.9.0#00b4e084f5524a112ff256584475085e722a88b5"
 dependencies = [
  "chrono",
  "jcode-message-types",
@@ -2054,7 +2055,7 @@ dependencies = [
 [[package]]
 name = "jcode-side-panel-types"
 version = "0.1.0"
-source = "git+https://github.com/1jehuang/jcode?tag=v1.8.0#0bc5e062b9b715053caa6d43bacaf07b1edda68e"
+source = "git+https://github.com/1jehuang/jcode?tag=v1.9.0#00b4e084f5524a112ff256584475085e722a88b5"
 dependencies = [
  "serde",
 ]
@@ -2062,7 +2063,7 @@ dependencies = [
 [[package]]
 name = "jcode-storage"
 version = "0.1.0"
-source = "git+https://github.com/1jehuang/jcode?tag=v1.8.0#0bc5e062b9b715053caa6d43bacaf07b1edda68e"
+source = "git+https://github.com/1jehuang/jcode?tag=v1.9.0#00b4e084f5524a112ff256584475085e722a88b5"
 dependencies = [
  "anyhow",
  "jcode-core",
@@ -2076,7 +2077,7 @@ dependencies = [
 [[package]]
 name = "jcode-sys"
 version = "0.1.0"
-source = "git+https://github.com/1jehuang/jcode?tag=v1.8.0#0bc5e062b9b715053caa6d43bacaf07b1edda68e"
+source = "git+https://github.com/1jehuang/jcode?tag=v1.9.0#00b4e084f5524a112ff256584475085e722a88b5"
 dependencies = [
  "libc",
  "windows-sys 0.59.0",
@@ -2085,7 +2086,7 @@ dependencies = [
 [[package]]
 name = "jcode-task-types"
 version = "0.1.0"
-source = "git+https://github.com/1jehuang/jcode?tag=v1.8.0#0bc5e062b9b715053caa6d43bacaf07b1edda68e"
+source = "git+https://github.com/1jehuang/jcode?tag=v1.9.0#00b4e084f5524a112ff256584475085e722a88b5"
 dependencies = [
  "chrono",
  "serde",
@@ -2095,7 +2096,7 @@ dependencies = [
 [[package]]
 name = "jcode-todo-policy"
 version = "0.1.0"
-source = "git+https://github.com/1jehuang/jcode?tag=v1.8.0#0bc5e062b9b715053caa6d43bacaf07b1edda68e"
+source = "git+https://github.com/1jehuang/jcode?tag=v1.9.0#00b4e084f5524a112ff256584475085e722a88b5"
 dependencies = [
  "chrono",
  "jcode-logging",
@@ -2106,9 +2107,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "jcode-tool-types"
+version = "0.1.0"
+source = "git+https://github.com/1jehuang/jcode?tag=v1.9.0#00b4e084f5524a112ff256584475085e722a88b5"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
 name = "jcode-transport"
 version = "0.1.0"
-source = "git+https://github.com/1jehuang/jcode?tag=v1.8.0#0bc5e062b9b715053caa6d43bacaf07b1edda68e"
+source = "git+https://github.com/1jehuang/jcode?tag=v1.9.0#00b4e084f5524a112ff256584475085e722a88b5"
 dependencies = [
  "hex",
  "jcode-sys",
@@ -2120,7 +2129,7 @@ dependencies = [
 [[package]]
 name = "jcode-usage-types"
 version = "0.1.0"
-source = "git+https://github.com/1jehuang/jcode?tag=v1.8.0#0bc5e062b9b715053caa6d43bacaf07b1edda68e"
+source = "git+https://github.com/1jehuang/jcode?tag=v1.9.0#00b4e084f5524a112ff256584475085e722a88b5"
 dependencies = [
  "serde",
  "serde_json",
@@ -4499,9 +4508,9 @@ checksum = "8df9b6e13f2d32c91b9bd719c00d1958837bc7dec474d94952798cc8e69eeec3"
 
 [[package]]
 name = "tracing"
-version = "0.1.44"
+version = "0.1.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
+checksum = "9261c4c33832b1ab2d4467efefbcb48b616461db0bc85dbbb398ef8058d71e77"
 dependencies = [
  "pin-project-lite",
  "tracing-attributes",

@@ -19,6 +19,44 @@ use serde_json::{Value, json};
 use crate::app::{EhtApp, EventSink};
 use model::{Action, Model};
 
+/// Whether `terminal-browser` is on `PATH`; checked once.
+fn browser_available() -> bool {
+    static AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *AVAILABLE.get_or_init(|| {
+        std::env::var_os("PATH").is_some_and(|paths| {
+            std::env::split_paths(&paths).any(|dir| {
+                let candidate = dir.join("terminal-browser");
+                candidate.is_file() && is_executable(&candidate)
+            })
+        })
+    })
+}
+
+#[cfg(unix)]
+fn is_executable(path: &std::path::Path) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::metadata(path).is_ok_and(|meta| meta.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_executable(path: &std::path::Path) -> bool {
+    path.exists()
+}
+
+/// Open `url` in a split terminal-browser pane; failures are silent because
+/// the TUI popup remains the working fallback.
+fn spawn_browser(url: &str) {
+    if !browser_available() {
+        return;
+    }
+    let _ = std::process::Command::new("terminal-browser")
+        .args(["open", url, "--split", "right"])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+}
+
 /// Frame of the UI channel: an `EhtApp` event name and its payload, or one of
 /// the TUI's own `tui.*` events.
 type Frame = (String, Value);
@@ -95,6 +133,18 @@ fn event_loop(
 }
 
 fn apply_frame(model: &mut Model, name: &str, payload: &Value) {
+    if name == "tool.question" {
+        let is_new = payload
+            .get("requestId")
+            .and_then(Value::as_str)
+            .is_some_and(|id| !model.questions.iter().any(|q| q.request_id == id));
+        if is_new
+            && browser_available()
+            && let Some(url) = payload.get("browserUrl").and_then(Value::as_str)
+        {
+            spawn_browser(url);
+        }
+    }
     match name {
         "tui.notice" => model.notice = payload.as_str().map(str::to_string),
         "tui.workspace" => {
@@ -178,6 +228,10 @@ fn execute(app: &EhtApp, action: Action) -> Result<Option<Frame>> {
         }
         Action::Answer { request_id, answer } => {
             app.answer_question(&request_id, &answer)?;
+            None
+        }
+        Action::Browse(url) => {
+            spawn_browser(&url);
             None
         }
     })

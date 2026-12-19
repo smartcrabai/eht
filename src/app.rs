@@ -23,6 +23,7 @@ use opentelemetry::metrics::{Counter, Histogram};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use crate::browser::{BrowserServer, Page};
 use crate::config;
 use crate::event::{StreamChunk, TurnAccumulator};
 use crate::jcode;
@@ -343,6 +344,8 @@ struct Inner {
     connect: JcodeConnector,
     /// User config directory; `None` in tests and without a home directory.
     config_dir: Option<PathBuf>,
+    /// Lazily started terminal-browser page server; `None` when it cannot bind.
+    browser_once: std::sync::OnceLock<Option<Arc<BrowserServer>>>,
     sessions: SessionStore,
     workspaces: WorkspaceStore,
     pending: Mutex<HashMap<String, PendingQuestion>>,
@@ -378,6 +381,37 @@ fn require_session_tools(client: &JcodeClient) -> Result<()> {
 }
 
 impl Inner {
+    /// Shared by the TUI action and the terminal-browser POST handler.
+    fn answer_question(&self, request_id: &str, answer: &str) -> Result<(), String> {
+        let pending = lock(&self.pending).get(request_id).cloned();
+        let Some(pending) = pending else {
+            return Err(format!("Unknown question: {request_id}"));
+        };
+        if pending.answer.is_answered() {
+            return Err(format!("Question already answered: {request_id}"));
+        }
+        if let Some(session) = self.sessions.get(&pending.session_id)
+            && session.status == SessionStatus::WaitingForInput
+            && let Err(error) = self.set_status(&session.id, SessionStatus::Running)
+        {
+            lock(&self.pending).remove(request_id);
+            self.reject_pending_question(&pending);
+            return Err(error.to_string());
+        }
+        if !pending.answer.complete(Ok(answer.to_string())) {
+            return Err(format!("Question already answered: {request_id}"));
+        }
+        self.sink.emit(
+            "tool.question.answered",
+            json!({
+                "requestId": pending.request_id,
+                "sessionId": pending.session_id,
+                "sessionRef": pending.session_ref,
+            }),
+        );
+        Ok(())
+    }
+
     fn emit_sessions(&self) {
         let views: Vec<SessionView> = self
             .sessions
@@ -408,12 +442,30 @@ impl Inner {
 
     /// Waits for an answer in bounded SDK callback slices so the model can
     /// re-enter the same pending question before jcode expires its callback.
-    fn ask_question(&self, session_id: &str, q: Question) -> Result<String, String> {
+    fn ask_question(self: &Arc<Self>, session_id: &str, q: Question) -> Result<String, String> {
         self.ask_question_with_timeout(session_id, q, QUESTION_CONTINUATION_TIMEOUT)
     }
 
+    /// The terminal-browser page server, started on first use. `None` when the
+    /// loopback port cannot bind; the TUI modal is the fallback then.
+    fn browser_server(self: &Arc<Self>) -> Option<Arc<BrowserServer>> {
+        self.browser_once
+            .get_or_init(|| {
+                let weak = Arc::downgrade(self);
+                let answer = Arc::new(move |request_id: &str, text: &str| {
+                    let inner = weak
+                        .upgrade()
+                        .ok_or_else(|| "app is shutting down".to_string())?;
+                    inner.answer_question(request_id, text)
+                })
+                    as Arc<dyn Fn(&str, &str) -> Result<(), String> + Send + Sync>;
+                BrowserServer::start(answer)
+            })
+            .clone()
+    }
+
     fn ask_question_with_timeout(
-        &self,
+        self: &Arc<Self>,
         session_id: &str,
         q: Question,
         timeout: Duration,
@@ -456,19 +508,32 @@ impl Inner {
                 lock(&self.pending).remove(&pending.request_id);
                 return Err(error.to_string());
             }
-            let payload = question_payload(
+            let mut payload = question_payload(
                 &pending.request_id,
                 session_id,
                 &pending.session_ref,
                 &pending.question,
                 pending.options.as_ref(),
             );
+            if let Some(server) = self.browser_server() {
+                server.publish(
+                    &pending.request_id,
+                    Page::Question {
+                        question: pending.question.clone(),
+                        options: pending.options.clone(),
+                    },
+                );
+                payload["browserUrl"] = json!(server.question_url(&pending.request_id));
+            }
             self.sink.emit("tool.question", payload);
         }
 
         match pending.answer.wait_timeout(timeout) {
             Some(result) => {
                 lock(&self.pending).remove(&pending.request_id);
+                if let Some(Some(server)) = self.browser_once.get() {
+                    server.retract(&pending.request_id);
+                }
                 result
             }
             None => Ok(QUESTION_CONTINUATION_RESULT.to_string()),
@@ -476,6 +541,9 @@ impl Inner {
     }
 
     fn reject_pending_question(&self, pending: &PendingQuestion) {
+        if let Some(Some(server)) = self.browser_once.get() {
+            server.retract(&pending.request_id);
+        }
         pending
             .answer
             .complete(Err("eht_question: cancelled".to_string()));
@@ -765,6 +833,52 @@ impl Inner {
         status_result?;
         Ok(true)
     }
+}
+
+/// Self-contained HTML document for grid blocks, placed on a CSS grid in
+/// block order. HTML blocks embed as-is; text renders escaped, images as
+/// `<img>` with their reference as `src`.
+fn card_document(blocks: &[GridBlock]) -> String {
+    let mut body = String::new();
+    for block in blocks {
+        let content = match block.content_type {
+            crate::types::ContentType::Html => block.content.clone(),
+            crate::types::ContentType::Image => format!(
+                "<img src='{}' style='max-width:100%'>",
+                block.content.replace('\'', "&#39;")
+            ),
+            crate::types::ContentType::Markdown | crate::types::ContentType::Text => format!(
+                "<pre style='white-space:pre-wrap'>{}</pre>",
+                block
+                    .content
+                    .replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;")
+            ),
+        };
+        let _ = std::fmt::Write::write_fmt(
+            &mut body,
+            format_args!(
+                "<div style='grid-row:{} / span {};grid-column:{} / span {}'>{}</div>",
+                block.row + 1,
+                block.row_span,
+                block.col + 1,
+                block.col_span,
+                content
+            ),
+        );
+    }
+    format!(
+        "<!doctype html><meta charset=utf-8><body style='background:#1a1b26;color:#c0caf5;margin:0'>         <div style='display:grid;grid-template-columns:repeat(12,1fr);gap:8px;padding:8px'>{body}</div>"
+    )
+}
+
+/// Plan card as a self-contained HTML document.
+fn plan_document(title: &str, html: &str) -> String {
+    format!(
+        "<!doctype html><meta charset=utf-8><title>{}</title>         <body style='font-family:sans-serif;background:#1a1b26;color:#c0caf5;max-width:60em;margin:2em auto'>{html}",
+        title.replace('&', "&amp;").replace('<', "&lt;")
+    )
 }
 
 /// `tool.question` payload; `options` is omitted when absent.
@@ -1202,25 +1316,9 @@ impl EhtApp {
     /// has already been answered or was rejected by [`EhtApp::shutdown`].
     pub fn answer_question(&self, request_id: &str, answer: &str) -> Result<()> {
         let request_id = require_arg("answerQuestion requestId", request_id)?;
-        let pending = lock(&self.inner.pending).get(request_id).cloned();
-        let Some(pending) = pending else {
-            bail!("Unknown question: {request_id}");
-        };
-        if pending.answer.is_answered() {
-            bail!("Question already answered: {request_id}");
-        }
-        if let Some(session) = self.inner.sessions.get(&pending.session_id)
-            && session.status == SessionStatus::WaitingForInput
-            && let Err(error) = self.inner.set_status(&session.id, SessionStatus::Running)
-        {
-            lock(&self.inner.pending).remove(request_id);
-            self.inner.reject_pending_question(&pending);
-            return Err(error);
-        }
-        if !pending.answer.complete(Ok(answer.to_string())) {
-            bail!("Question already answered: {request_id}");
-        }
-        Ok(())
+        self.inner
+            .answer_question(request_id, answer)
+            .map_err(|message| anyhow!(message))
     }
 
     /// Stops every live SDK turn and rejects pending questions.
@@ -1268,6 +1366,7 @@ impl Inner {
             config_dir,
             sessions: SessionStore::new(),
             workspaces: WorkspaceStore::new(),
+            browser_once: std::sync::OnceLock::new(),
             pending: Mutex::new(HashMap::new()),
             runs: Mutex::new(HashMap::new()),
             plan_modes: Mutex::new(HashMap::new()),
@@ -1456,25 +1555,37 @@ fn build_tools(inner: &Arc<Inner>, session_id: &str) -> Vec<EhtTool> {
     let plan_session = session_id.to_string();
     vec![
         tools::html_tool(move |blocks: Vec<GridBlock>| {
+            let session_ref = html.session_ref(&html_session);
+            let browser_url = html.browser_server().map(|server| {
+                server.publish(&session_ref, Page::Html(card_document(&blocks)));
+                server.card_url(&session_ref)
+            });
             html.sink.emit(
                 "tool.html",
                 json!({
-                    "sessionRef": html.session_ref(&html_session),
-                    "blocks": blocks
+                    "sessionRef": session_ref,
+                    "blocks": blocks,
+                    "browserUrl": browser_url,
                 }),
             );
         }),
         tools::question_tool(move |q: Question| question.ask_question(&question_session, q)),
         plan_mode::plan_tool(move |d: PlanDecision| {
+            let session_ref = plan.session_ref(&plan_session);
+            let browser_url = plan.browser_server().map(|server| {
+                server.publish(&session_ref, Page::Html(plan_document(&d.title, &d.html)));
+                server.card_url(&session_ref)
+            });
             plan.sink.emit(
                 "tool.plan",
                 json!({
-                    "sessionRef": plan.session_ref(&plan_session),
+                    "sessionRef": session_ref,
                     "title": d.title,
                     "html": d.html,
                     "options": d.options,
                     "choice": d.choice,
                     "label": d.label,
+                    "browserUrl": browser_url,
                 }),
             );
         }),
@@ -2243,6 +2354,12 @@ mod tests {
         wait_until(|| !h.sink.payloads("tool.question").is_empty());
         let asked = h.sink.payloads("tool.question").remove(0);
         let request_id = asked["requestId"].as_str().unwrap().to_string();
+        assert!(
+            asked["browserUrl"]
+                .as_str()
+                .is_some_and(|url| url.starts_with("http://127.0.0.1:")),
+            "{asked}"
+        );
 
         assert!(first.join().unwrap().is_ok());
         assert_eq!(h.sink.payloads("tool.question").len(), 1);
@@ -2277,6 +2394,9 @@ mod tests {
         assert_eq!(answer, "yes");
         assert_eq!(h.sink.payloads("tool.question").len(), 1);
         assert!(lock(&h.app.inner.pending).is_empty());
+        let answered = h.sink.payloads("tool.question.answered");
+        assert_eq!(answered.len(), 1, "{answered:?}");
+        assert_eq!(answered[0]["requestId"].as_str().unwrap(), request_id);
     }
 
     #[test]

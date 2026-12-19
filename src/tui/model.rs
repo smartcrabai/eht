@@ -52,6 +52,8 @@ pub enum Action {
         request_id: String,
         answer: String,
     },
+    /// Open the focused Session's latest card in terminal-browser.
+    Browse(String),
 }
 
 /// What one transcript entry holds.
@@ -80,6 +82,9 @@ pub struct QuestionView {
     pub question: String,
     #[serde(default)]
     pub options: Option<Vec<String>>,
+    /// Loopback question page for terminal-browser; absent without the server.
+    #[serde(default)]
+    pub browser_url: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -96,6 +101,8 @@ pub struct Model {
     pub option_cursor: usize,
     /// Session ids with Plan Mode on.
     plan_modes: HashMap<String, bool>,
+    /// Latest terminal-browser card URL per Session native ref.
+    card_urls: HashMap<String, String>,
     pub input: String,
     pub notice: Option<String>,
     pub visibility: VisibilitySettings,
@@ -108,7 +115,7 @@ pub struct Model {
     pub quit: bool,
 }
 
-const HELP: &str = "/new [provider]  /open <dir>  /resume  /model <id>  /effort <level>  /plan on|off  /show tool|output|thought hidden|rolling|full  /quit · Tab: next session · Ctrl-C: interrupt · Ctrl-E: expand · PgUp/PgDn: scroll";
+const HELP: &str = "/new [provider]  /open <dir>  /resume  /browse  /model <id>  /effort <level>  /plan on|off  /show tool|output|thought hidden|rolling|full  /quit · Tab: next session · Ctrl-C: interrupt · Ctrl-E: expand · PgUp/PgDn: scroll";
 
 impl Model {
     #[must_use]
@@ -188,7 +195,7 @@ impl Model {
                     self.questions.push(question);
                 }
             }
-            "tool.question.cancelled" => {
+            "tool.question.cancelled" | "tool.question.answered" => {
                 if let Some(id) = payload.get("requestId").and_then(Value::as_str) {
                     self.remove_question(id);
                 }
@@ -197,6 +204,7 @@ impl Model {
                 let Some(session_ref) = payload.get("sessionRef").and_then(Value::as_str) else {
                     return;
                 };
+                self.record_card_url(session_ref, payload);
                 let title = payload.get("title").and_then(Value::as_str).unwrap_or("");
                 let choice = payload.get("choice").and_then(Value::as_u64).unwrap_or(0);
                 let mut text = format!(
@@ -220,6 +228,7 @@ impl Model {
                 let Some(session_ref) = payload.get("sessionRef").and_then(Value::as_str) else {
                     return;
                 };
+                self.record_card_url(session_ref, payload);
                 let blocks = payload.get("blocks").and_then(Value::as_array);
                 let text = blocks
                     .into_iter()
@@ -245,6 +254,13 @@ impl Model {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn record_card_url(&mut self, session_ref: &str, payload: &Value) {
+        if let Some(url) = payload.get("browserUrl").and_then(Value::as_str) {
+            self.card_urls
+                .insert(session_ref.to_string(), url.to_string());
         }
     }
 
@@ -420,6 +436,17 @@ impl Model {
             }),
             ("open", [path]) => Some(Action::OpenWorkspace(absolute(&self.workspace, path))),
             ("resume", []) => need_session(&mut self.notice).map(Action::ResumeSession),
+            ("browse", []) => {
+                let Some(session) = self.current() else {
+                    self.notice = Some("No Session selected".to_string());
+                    return None;
+                };
+                if let Some(url) = self.card_urls.get(&session.native_ref) {
+                    return Some(Action::Browse(url.clone()));
+                }
+                self.notice = Some("No card yet in this Session".to_string());
+                None
+            }
             ("model", [model]) => {
                 need_session(&mut self.notice).map(|session_id| Action::SetModel {
                     session_id,
@@ -648,6 +675,27 @@ mod tests {
         assert_eq!(model.questions.len(), 1);
         model.apply_event("tool.question.cancelled", &json!({"requestId": "q1"}));
         assert_eq!(model.questions, []);
+    }
+
+    #[test]
+    fn browser_answered_question_closes_and_cards_feed_browse() {
+        let mut model = with_sessions(&[("a", "waitingForInput")]);
+        model.apply_event(
+            "tool.question",
+            &json!({"requestId": "q1", "sessionRef": "n-a", "question": "?"}),
+        );
+        model.apply_event("tool.question.answered", &json!({"requestId": "q1"}));
+        assert_eq!(model.questions, []);
+        assert_eq!(type_line(&mut model, "/browse"), None);
+        assert!(model.notice.as_deref().unwrap().contains("No card"));
+        model.apply_event(
+            "tool.html",
+            &json!({"sessionRef": "n-a", "blocks": [], "browserUrl": "http://127.0.0.1:1/t/card/n-a"}),
+        );
+        assert_eq!(
+            type_line(&mut model, "/browse"),
+            Some(Action::Browse("http://127.0.0.1:1/t/card/n-a".into()))
+        );
     }
 
     #[test]

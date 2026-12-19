@@ -13,6 +13,14 @@ memory target is 50 MB resident.
 actions call `EhtApp` from worker threads because several calls block. Logs go
 to `$XDG_STATE_HOME/eht/eht.log` because the UI owns the terminal.
 
-HTML output (plans, grid blocks) is shown as text until terminal-browser
-support renders it (planned). Releases ship the `eht` binary as a tarball; the
-signed `.dmg`, AppImage, and deb bundles end with the GUI.
+Questions, HTML cards, and plan cards are additionally served by a loopback-only
+HTTP server (`src/browser.rs`) behind a per-process token in the URL path,
+opened with `terminal-browser open --split right` when the binary is on `PATH`
+(owner answer 4). Answers posted from the browser complete the same pending
+question as the TUI popup; `tool.question.answered` closes the popup, and
+`/browse` reopens the focused Session's latest card. The browser pane shares
+the terminal with the TUI — an accepted UX cost; the popup remains the
+fallback. Cards render as transcript text either way.
+
+Releases ship the `eht` binary as a tarball; the signed `.dmg`, AppImage, and
+deb bundles end with the GUI.

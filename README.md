@@ -137,6 +137,17 @@ the prompt to the focused Session, Tab switches Sessions, Ctrl-C interrupts a
 running turn, Ctrl-E expands folded output, and Ctrl-D quits. Open questions
 appear as a popup: arrow keys pick an option, or type a free answer.
 
+## terminal-browser
+
+With [`terminal-browser`](https://github.com/zenbu-labs/terminal-browser) on
+`PATH`, question pages also open in a split browser pane (`terminal-browser
+open --split right`) served by EHT's loopback-only page server; answering in
+either place closes both. `/browse` reopens the focused Session's latest HTML
+or plan card there. The pages live behind a per-process token in the URL path
+on an ephemeral `127.0.0.1` port and never leave the machine. Without the
+binary the TUI popup alone serves questions, and the browser pane shares the
+terminal — closing it redraws the TUI.
+
 ## Development
 
 ```sh

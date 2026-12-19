@@ -56,7 +56,10 @@ pub fn coding_spec() -> SkillSpec {
             "You receive the procedure P, the structured state Sigma, and the latest observation O. ",
             "Work on exactly one step, then end your turn by calling eht_state_update with ",
             "state_patch (an RFC 7396 merge patch against the state schema) and status ",
-            "(continue, done, or blocked). Never restate history; the state carries everything."
+            "(continue, done, or blocked). Never restate history; the state carries everything. ",
+            "Before reporting done, do a review pass over the work: delete dead code, prefer the ",
+            "smallest correct form of every change, and run the project's tests — done is rejected ",
+            "while the finish gate fails."
         )
         .to_string(),
         schema: json!({

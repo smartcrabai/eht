@@ -143,17 +143,17 @@ pub fn self_contained(source: &[u8]) -> bool {
     true
 }
 
-struct Outcome {
-    exit: Option<i32>,
-    stdout: String,
-    stderr: String,
-    timed_out: bool,
+pub(crate) struct Outcome {
+    pub exit: Option<i32>,
+    pub stdout: String,
+    pub stderr: String,
+    pub timed_out: bool,
 }
 
 /// Bounded child process: combined output caps, wall-clock timeout, kill on
 /// expiry (simplified port of cruise's `run_bounded` without its cancellation
 /// token — EHT tool handlers are already blocking worker threads).
-fn run_bounded(mut command: Command, timeout: Duration) -> Result<Outcome, String> {
+pub(crate) fn run_bounded(mut command: Command, timeout: Duration) -> Result<Outcome, String> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = command
         .spawn()

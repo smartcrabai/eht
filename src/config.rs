@@ -43,7 +43,7 @@ pub struct ModelsConfig {
 
 /// `Interactive` / `PlanGoal` behavior and the optional gates around it.
 /// Every field is optional in YAML; resolution happens at the use site.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ModesConfig {
     /// Mode new Sessions start in.
@@ -54,6 +54,9 @@ pub struct ModesConfig {
     pub quint: Option<bool>,
     /// Alloy specification gate before coding (PR6 wires the check itself).
     pub alloy: Option<bool>,
+    /// Finish gate: shell commands (e.g. the project's test run) that must
+    /// pass in the workspace before a SKILL.state run may complete.
+    pub finish: Option<Vec<String>>,
 }
 
 /// The mode a Session starts in (CONTEXT.md).
@@ -113,6 +116,7 @@ impl Config {
                 grilling: over.modes.grilling.or(self.modes.grilling),
                 quint: over.modes.quint.or(self.modes.quint),
                 alloy: over.modes.alloy.or(self.modes.alloy),
+                finish: over.modes.finish.or(self.modes.finish),
             },
             ui: UiConfig {
                 visibility: VisibilityConfig {

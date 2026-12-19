@@ -61,6 +61,9 @@ They do not imply provider selection or native Plan Mode support; those remain
 distinct limitations.
 _Avoid_: Provider-specific guarantee
 
+**Finish gate** — `modes.finish` shell commands must pass in the workspace
+before a SKILL.state run may complete (ADR-0020).
+
 **Spec approval** — with `modes.quint`/`modes.alloy`, PlanGoal planning
 requires a verified formal spec approved by the user (diagram PNG for Quint,
 source for Alloy) before the plan (ADR-0019).

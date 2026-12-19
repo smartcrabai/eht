@@ -2128,6 +2128,43 @@ fn build_tools(inner: &Arc<Inner>, session_id: &str) -> Vec<EhtTool> {
 }
 
 /// The `eht_state_update` handler: validate, apply, audit — or count a retry.
+/// Runs the configured finish gates (`modes.finish` shell commands) in the
+/// Session workspace. `None` means no gates or all green; `Some` is the
+/// user-readable failure feedback for the model.
+fn finish_gate_failure(inner: &Inner, session_id: &str) -> Option<String> {
+    let session = inner.sessions.get(session_id)?;
+    let cfg = config::load(inner.config_dir.as_deref(), Some(&session.workspace.path)).ok()?;
+    let commands = cfg.modes.finish?;
+    if commands.is_empty() {
+        return None;
+    }
+    for command in commands {
+        let mut shell = std::process::Command::new("sh");
+        shell
+            .arg("-c")
+            .arg(&command)
+            .current_dir(&session.workspace.path);
+        let outcome =
+            crate::spec_review::run_bounded(shell, std::time::Duration::from_secs(600)).ok()?;
+        if outcome.exit == Some(0) {
+            continue;
+        }
+        let excerpt = format!("{}{}", outcome.stdout, outcome.stderr);
+        let excerpt: String = excerpt.chars().take(4096).collect();
+        return Some(format!(
+            "finish gate failed ({}): {}\n\
+             The run is NOT done — fix the problem and call eht_state_update again.\n{excerpt}",
+            if outcome.timed_out {
+                "timed out".to_string()
+            } else {
+                format!("exit {:?}", outcome.exit)
+            },
+            command
+        ));
+    }
+    None
+}
+
 fn handle_state_update(
     inner: &Arc<Inner>,
     session_id: &str,
@@ -2151,6 +2188,22 @@ fn handle_state_update(
     };
     match run.store.apply(&patch) {
         Ok(_) => {
+            // A done report is accepted only with the finish gate green; the
+            // patch itself is already applied either way (PR7).
+            if status == StepStatus::Done
+                && let Some(feedback) = finish_gate_failure(inner, session_id)
+            {
+                let retries = run.retries.fetch_add(1, Ordering::Relaxed) + 1;
+                if retries >= crate::skill_state::MAX_RETRIES {
+                    *lock(&run.phase) = RunPhase::Blocked;
+                    inner.emit_skill_state(session_id, &run);
+                    return Err(format!(
+                        "{feedback}\nretry budget exhausted — the run is blocked"
+                    ));
+                }
+                *lock(&run.updated_this_turn) = true;
+                return Err(feedback);
+            }
             *lock(&run.updated_this_turn) = true;
             *lock(&run.last_status) = Some(status);
             inner.emit_skill_state(session_id, &run);
@@ -3109,6 +3162,46 @@ mod tests {
                 }
             ),
         );
+        app.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finish_gate_rejects_done_until_commands_pass() {
+        let fake = FakeHarness::start();
+        let sink = Arc::new(Recorder::default());
+        let app = Arc::new(EhtApp::new_for_tests_with_client(
+            Arc::clone(&sink) as Arc<dyn EventSink>,
+            fake.client(),
+        ));
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(workspace.path().join(".eht")).unwrap();
+        std::fs::write(
+            workspace.path().join(".eht/config.yaml"),
+            "modes:\n  finish: ['sh gate.sh']\n",
+        )
+        .unwrap();
+        // Fails the first invocation, passes every later one.
+        std::fs::write(
+            workspace.path().join("gate.sh"),
+            "#!/bin/sh\nn=$(cat counter 2>/dev/null || echo 0)\necho $((n+1)) > counter\n[ \"$n\" -ge 1 ]\n",
+        )
+        .unwrap();
+        let session = app.seed_session(workspace.path(), "sdk-session", SessionStatus::Idle);
+
+        app.start_skill_run(&session.id, "finish something")
+            .unwrap();
+        // Step 2 reports done, the gate fails it once, and the retry at step 3
+        // passes — the run completes only then.
+        wait_until(|| lock(&fake.state).skill_prompts >= 3);
+        wait_until(|| app.list_sessions()[0].status == SessionStatus::Idle);
+        let run = lock(&app.inner.skill_runs)
+            .get(&session.id)
+            .cloned()
+            .unwrap();
+        assert_eq!(*lock(&run.phase), crate::skill_state::RunPhase::Done);
+        let counter = std::fs::read_to_string(workspace.path().join("counter")).unwrap();
+        assert_eq!(counter.trim(), "2", "gate must run exactly twice");
         app.shutdown();
     }
 

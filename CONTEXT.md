@@ -1,6 +1,6 @@
 # EHT
 
-A desktop GUI app. It operates the coding agent jcode and provides its own UX,
+A terminal UI. It operates the coding agent jcode and provides its own UX,
 including HTML generation, questions, and Plan Mode.
 
 ## Language

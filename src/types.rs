@@ -1,9 +1,8 @@
 //! EHT shared domain types — the single contract every module codes against.
 //! Vocabulary follows CONTEXT.md. Do not fork these types; extend them here.
 //!
-//! Every type that crosses the Tauri IPC boundary or lands on disk is
-//! `camelCase` on the wire so the webview and `<workspace>/.eht/sessions.json`
-//! keep the field names they already use.
+//! Every type that crosses the UI event channel or lands on disk is
+//! `camelCase` so `<workspace>/.eht/sessions.json` keeps its field names.
 
 use std::path::{Path, PathBuf};
 
@@ -82,11 +81,8 @@ pub enum SessionStatus {
 }
 
 /// Capability flags for the jcode SDK and its harness API.
-// Six independent booleans preserve the wire shape consumed by the webview.
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "wire contract with the webview"
-)]
+// Six independent booleans preserve the `sessions` event shape.
+#[expect(clippy::struct_excessive_bools, reason = "sessions event contract")]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CapabilityFlags {

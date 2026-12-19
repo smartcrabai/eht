@@ -1,6 +1,0 @@
-{
-  "identifier": "default",
-  "description": "Default capability for the main EHT window",
-  "windows": ["main"],
-  "permissions": ["core:default", "dialog:default", "opener:default"]
-}

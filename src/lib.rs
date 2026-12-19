@@ -1,6 +1,6 @@
-//! EHT core — every behavior the desktop shell exposes lives here.
+//! EHT core — the app, its jcode SDK driver, and the terminal UI.
 //!
-//! The Tauri shell adapts the app APIs to commands and push events. Agent
+//! The terminal UI (`tui`) drives the app APIs and renders push events. Agent
 //! sessions are driven through the jcode Rust SDK.
 
 pub mod app;
@@ -12,4 +12,5 @@ pub mod plan_mode;
 pub mod session;
 pub mod telemetry;
 pub mod tools;
+pub mod tui;
 pub mod types;

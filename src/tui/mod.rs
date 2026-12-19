@@ -1,0 +1,184 @@
+//! Terminal UI over [`EhtApp`] (ADR-0016).
+//!
+//! `EhtApp` push events arrive on a channel and are folded into the
+//! [`model::Model`]; key presses become [`model::Action`]s that run on worker
+//! threads, because several backend calls block (the auth probe, cancellation).
+
+pub mod model;
+pub mod view;
+
+use std::sync::Arc;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
+
+use anyhow::Result;
+use ratatui::DefaultTerminal;
+use ratatui::crossterm::event::{self, Event};
+use serde_json::{Value, json};
+
+use crate::app::{EhtApp, EventSink};
+use model::{Action, Model};
+
+/// Frame of the UI channel: an `EhtApp` event name and its payload, or one of
+/// the TUI's own `tui.*` events.
+type Frame = (String, Value);
+
+const TICK: Duration = Duration::from_millis(50);
+
+/// Forwards `EhtApp` push events to the UI thread.
+pub struct ChannelSink(Sender<Frame>);
+
+impl EventSink for ChannelSink {
+    fn emit(&self, event: &str, payload: Value) {
+        // A closed channel means the UI is gone; the turn must still finish.
+        let _ = self.0.send((event.to_string(), payload));
+    }
+}
+
+/// The UI channel: hand the sink to `EhtApp::new`, the receiver to [`run`].
+#[must_use]
+pub fn channel_sink() -> (Arc<ChannelSink>, Sender<Frame>, Receiver<Frame>) {
+    let (tx, rx) = channel();
+    (Arc::new(ChannelSink(tx.clone())), tx, rx)
+}
+
+/// Run the UI until the user quits. The terminal is restored on every exit
+/// path, including errors.
+///
+/// # Errors
+///
+/// Returns an error when the terminal cannot be drawn or read.
+pub fn run(
+    app: &Arc<EhtApp>,
+    workspace: String,
+    tx: &Sender<Frame>,
+    rx: &Receiver<Frame>,
+) -> Result<()> {
+    let mut model = Model::new(workspace, app.visibility());
+    let mut terminal = ratatui::init();
+    let result = event_loop(&mut terminal, app, &mut model, tx, rx);
+    ratatui::restore();
+    result
+}
+
+fn event_loop(
+    terminal: &mut DefaultTerminal,
+    app: &Arc<EhtApp>,
+    model: &mut Model,
+    tx: &Sender<Frame>,
+    rx: &Receiver<Frame>,
+) -> Result<()> {
+    let mut dirty = true;
+    while !model.quit {
+        while let Ok((name, payload)) = rx.try_recv() {
+            apply_frame(model, &name, &payload);
+            dirty = true;
+        }
+        if dirty {
+            terminal.draw(|frame| view::draw(frame, model))?;
+            dirty = false;
+        }
+        if event::poll(TICK)? {
+            match event::read()? {
+                Event::Key(key) => {
+                    if let Some(action) = model.on_key(key) {
+                        dispatch(app, tx, action);
+                    }
+                    dirty = true;
+                }
+                Event::Resize(..) => dirty = true,
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+fn apply_frame(model: &mut Model, name: &str, payload: &Value) {
+    match name {
+        "tui.notice" => model.notice = payload.as_str().map(str::to_string),
+        "tui.workspace" => {
+            if let Some(path) = payload.as_str() {
+                model.workspace = path.to_string();
+                model.notice = Some(format!("Opened {path}"));
+            }
+        }
+        "tui.select" => {
+            if let Some(id) = payload.as_str() {
+                model.select(id);
+            }
+        }
+        _ => model.apply_event(name, payload),
+    }
+}
+
+/// Run one action on a worker thread; failures come back as a notice.
+fn dispatch(app: &Arc<EhtApp>, tx: &Sender<Frame>, action: Action) {
+    let app = Arc::clone(app);
+    let tx = tx.clone();
+    let spawned = std::thread::Builder::new()
+        .name("eht-tui-action".to_string())
+        .spawn(move || {
+            let frame = match execute(&app, action) {
+                Ok(Some(frame)) => frame,
+                Ok(None) => return,
+                Err(error) => ("tui.notice".to_string(), json!(format!("{error:#}"))),
+            };
+            let _ = tx.send(frame);
+        });
+    if let Err(error) = spawned {
+        tracing::error!(%error, "could not start a TUI action thread");
+    }
+}
+
+fn execute(app: &EhtApp, action: Action) -> Result<Option<Frame>> {
+    let notice = |text: String| Some(("tui.notice".to_string(), json!(text)));
+    Ok(match action {
+        Action::OpenWorkspace(path) => {
+            let path = app.open_workspace(&path)?;
+            Some(("tui.workspace".to_string(), json!(path)))
+        }
+        Action::CreateSession {
+            provider,
+            workspace,
+        } => {
+            let session = app.create_session(&provider, &workspace)?;
+            Some(("tui.select".to_string(), json!(session.id)))
+        }
+        Action::ResumeSession(id) => {
+            app.resume_session(&id)?;
+            notice("Attached".to_string())
+        }
+        Action::Send { session_id, text } => {
+            app.send_prompt(&session_id, &text)?;
+            None
+        }
+        Action::Interrupt(id) => {
+            app.interrupt(&id)?;
+            notice("Interrupted".to_string())
+        }
+        Action::SetPlanMode { session_id, active } => {
+            app.set_plan_mode(&session_id, active)?;
+            None
+        }
+        Action::SetModel { session_id, model } => {
+            app.set_model(&session_id, &model)?;
+            notice(format!("Model {model} applies from the next turn"))
+        }
+        Action::SetEffort { session_id, effort } => {
+            app.set_run_options(&session_id, false, Some(effort))?;
+            notice(format!(
+                "Effort {} applies from the next turn",
+                effort.as_str()
+            ))
+        }
+        Action::SetVisibility(category, mode) => {
+            app.set_visibility(category, mode);
+            None
+        }
+        Action::Answer { request_id, answer } => {
+            app.answer_question(&request_id, &answer)?;
+            None
+        }
+    })
+}

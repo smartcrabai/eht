@@ -1,8 +1,8 @@
 # EHT
 
-A desktop GUI app that operates the coding agent
-[jcode](https://jcode.sh) and layers its own UX, including HTML generation,
-questions, and Plan Mode. Tauri v2 shell + Rust backend.
+A terminal UI that operates the coding agent [jcode](https://jcode.sh) and
+layers its own UX, including HTML generation, questions, and Plan Mode
+(ADR-0016).
 
 See [CONTEXT.md](CONTEXT.md) and [docs/adr/](docs/adr/) for terminology and design
 decisions.
@@ -14,8 +14,6 @@ EHT requires a jcode runtime whose API advertises `session_tools` (`jcode >=
 selected with `EHT_JCODE_BINARY`; EHT does not bundle it.
 
 - Rust stable (selected by `rust-toolchain.toml`).
-- Linux only: `libwebkit2gtk-4.1-dev libgtk-3-dev libayatana-appindicator3-dev
-  librsvg2-dev libsoup-3.0-dev pkg-config`.
 
 ## SDK integration
 
@@ -110,13 +108,14 @@ ui:
 
 EHT exports logs, traces, and metrics over OTLP **only when some `OTEL_*`
 environment variable is set**. Without one, nothing leaves the machine; logs
-still go to stderr (filter with `RUST_LOG`).
+go to `$XDG_STATE_HOME/eht/eht.log` (default `~/.local/state/eht/eht.log`;
+filter with `RUST_LOG`) because the UI owns the terminal.
 
 ```sh
 OTEL_SERVICE_NAME=eht \
 OTEL_EXPORTER_OTLP_ENDPOINT=https://collector.example:4318 \
 OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer $TOKEN" \
-./scripts/dev.sh
+cargo run
 ```
 
 - Transport: `http/protobuf` only (gRPC is not compiled in).
@@ -127,33 +126,28 @@ OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer $TOKEN" \
   `mcp-bridge` subprocess and `eht.mcp.requests` metric are removed.
 - Prompt text, answers, and tool arguments are not recorded as EHT telemetry.
 
+## Usage
+
+```sh
+eht [workspace]   # default: the current directory
+```
+
+`/new [provider]` creates a Session, `/help` lists every command. Enter sends
+the prompt to the focused Session, Tab switches Sessions, Ctrl-C interrupts a
+running turn, Ctrl-E expands folded output, and Ctrl-D quits. Open questions
+appear as a popup: arrow keys pick an option, or type a free answer.
+
 ## Development
 
 ```sh
-./scripts/dev.sh                     # start the app (clears DYLD_*, loads .env.local)
-cargo run -p eht-gui                 # start the app directly
+cargo run -- [workspace]
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-macOS: a `DYLD_LIBRARY_PATH` that contains Homebrew's `lib` makes ImageIO load
-Homebrew's libpng, and Tauri's dev-only Dock icon decode then crashes with
-`SIGBUS`. `scripts/dev.sh` unsets those variables; bundled builds are
-unaffected.
-
-`scripts/dev.sh` exports every variable in the gitignored `.env.local`, so
-telemetry settings can live there.
-
-```sh
-OTEL_SERVICE_NAME=eht-local
-OTEL_EXPORTER_OTLP_ENDPOINT=http://127.0.0.1:14318
-OTEL_EXPORTER_OTLP_HEADERS="Authorization=Bearer <token>"
-```
-
 ## Build
 
 ```sh
-cargo install tauri-cli --version "^2"   # first time only
-cargo tauri build                        # .app/.dmg (macOS) / AppImage・deb (Linux)
+cargo build --release   # target/release/eht
 ```

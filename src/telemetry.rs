@@ -1,6 +1,7 @@
 //! Process-wide tracing subscriber and optional OpenTelemetry (OTLP) export.
 //!
-//! Events and logs go to stderr. Logs, traces and metrics are exported via
+//! Events and logs go to the given log file (stderr without one: a terminal UI
+//! owns the screen). Logs, traces and metrics are exported via
 //! OTLP over `http/protobuf` only when some `OTEL_*` environment variable is
 //! set, so a plain launch never touches the network.
 
@@ -129,7 +130,7 @@ fn resource() -> Resource {
 
 /// Installs the global `tracing` subscriber and, when `OTEL_*` variables are
 /// present, OTLP trace/metric/log export. Call once at process start.
-pub fn init() -> Telemetry {
+pub fn init(log_file: Option<std::fs::File>) -> Telemetry {
     let signals = signals_from_env(std::env::vars());
     let mut telemetry = Telemetry::default();
     let res = (signals.traces || signals.metrics || signals.logs).then(resource);
@@ -195,7 +196,12 @@ pub fn init() -> Telemetry {
         .unwrap_or_else(|_| EnvFilter::new("info,opentelemetry=warn,opentelemetry_sdk=warn"));
     let installed = tracing_subscriber::registry()
         .with(env_filter)
-        .with(fmt::layer().with_writer(std::io::stderr))
+        .with(match log_file {
+            Some(file) => fmt::layer()
+                .with_ansi(false)
+                .with_writer(fmt::writer::BoxMakeWriter::new(std::sync::Mutex::new(file))),
+            None => fmt::layer().with_writer(fmt::writer::BoxMakeWriter::new(std::io::stderr)),
+        })
         .with(trace_layer)
         .with(log_layer)
         .try_init();

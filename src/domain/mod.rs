@@ -1,4 +1,4 @@
-//! Pure domain logic: no I/O, no jcode, no Tauri.
+//! Pure domain logic: no I/O, no jcode, no UI.
 //!
 //! These rules predate the jcode migration and survive it unchanged
 //! (contract §7): grid validation, the visibility display projection, and the

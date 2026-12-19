@@ -5,7 +5,7 @@
 //! - ADR-0002: EHT remembers a Session's selected Provider, though the current
 //!   SDK cannot bind session creation to that Provider.
 //!
-//! Stores are touched from Tauri command and SDK worker threads, so their
+//! Stores are touched from UI action and SDK worker threads, so their
 //! interior state sits behind a `Mutex`. Poisoned state is recovered rather
 //! than escalated because losing the sidebar would be worse than continuing.
 

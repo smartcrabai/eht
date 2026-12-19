@@ -1,5 +1,5 @@
 [package]
-description = "EHT — desktop GUI for the jcode coding agent"
+description = "EHT — terminal UI for the jcode coding agent"
 edition = "2024"
 name = "eht"
 publish = false
@@ -8,7 +8,7 @@ version.workspace = true
 
 [workspace]
 default-members = ["."]
-members = [".", "src-tauri"]
+members = ["."]
 resolver = "2"
 
 [workspace.package]
@@ -23,6 +23,7 @@ chrono = { version = "0.4", default-features = false, features = [
 ] }
 home = "0.5"
 opentelemetry = "0.33.0"
+ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }
 opentelemetry-appender-tracing = "0.33.0"
 opentelemetry-otlp = { version = "0.33.0", default-features = false, features = ["http-proto", "reqwest-blocking-client", "logs", "metrics", "trace"] }
 opentelemetry_sdk = "0.33.0"

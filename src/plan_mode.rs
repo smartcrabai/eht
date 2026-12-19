@@ -147,7 +147,7 @@ fn as_decision(input: &Value) -> Result<PlanDecision, String> {
     })
 }
 
-/// Result of [`apply_plan_mode`], surfaced to the webview by `set_plan_mode`.
+/// Result of [`apply_plan_mode`], returned by `set_plan_mode`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlanModeResult {

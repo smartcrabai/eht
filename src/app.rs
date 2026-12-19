@@ -1,8 +1,8 @@
-//! EHT orchestrator — the single object the Tauri layer drives.
+//! EHT orchestrator — the single object the terminal UI drives.
 //!
 //! The jcode Rust SDK drives persistent sessions over the user's shared
 //! harness runtime. Each turn uses a worker thread because the SDK is blocking;
-//! SDK session events are projected onto EHT's stable Tauri push events.
+//! SDK session events are projected onto EHT's stable push events.
 //!
 //! - ADR-0001: EHT stores native SDK session references in its workspace index.
 //! - ADR-0002: EHT remembers the chosen Provider; the SDK currently cannot bind
@@ -81,11 +81,10 @@ fn record_turn_metrics(started_at: Instant) {
     TURN_DURATION.record(started_at.elapsed().as_secs_f64(), &[]);
 }
 
-/// Push channel to the webview. The Tauri layer wraps every call in one
-/// `"eht://event"` emit; unit tests record the pairs.
+/// Push channel to the UI; unit tests record the pairs.
 pub trait EventSink: Send + Sync {
-    /// Deliver one UI event. Names and payload shapes are frozen — `ui/app.js`
-    /// switches on them.
+    /// Deliver one UI event. Names and payload shapes are the contract
+    /// `tui::model` folds.
     fn emit(&self, event: &str, payload: Value);
 }
 
@@ -360,8 +359,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-/// Rejects the empty/blank arguments the Deno shell rejected at the binding
-/// boundary; Tauri hands through whatever the webview sent.
+/// Rejects empty or blank arguments.
 fn require_arg<'a>(name: &str, value: &'a str) -> Result<&'a str> {
     if value.trim().is_empty() {
         bail!("{name}: argument must be a non-empty string");
@@ -794,8 +792,8 @@ pub struct EhtApp {
     inner: Arc<Inner>,
 }
 
-/// The Tauri layer shares one app across command threads and the SDK event
-/// worker threads, so this must hold.
+/// The UI shares one app across action threads and the SDK event worker
+/// threads, so this must hold.
 const _: () = {
     const fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<EhtApp>();
@@ -882,19 +880,6 @@ impl EhtApp {
         views
     }
 
-    /// Distinct Workspace paths across every known Session, in first-seen order.
-    #[must_use]
-    pub fn list_workspaces(&self) -> Vec<String> {
-        let mut seen = Vec::new();
-        for session in self.inner.sessions.list() {
-            let path = session.workspace.path.to_string_lossy().into_owned();
-            if !seen.contains(&path) {
-                seen.push(path);
-            }
-        }
-        seen
-    }
-
     /// Opens a Workspace folder and rehydrates its Session index (ADR-0001),
     /// returning the resolved absolute path.
     ///
@@ -960,8 +945,7 @@ impl EhtApp {
         }
 
         let workspace = self.inner.workspaces.open(workspace_path)?;
-        let models =
-            config::load(self.inner.config_dir.as_deref(), Some(&workspace.path))?.models;
+        let models = config::load(self.inner.config_dir.as_deref(), Some(&workspace.path))?.models;
         let client = (self.inner.connect)()?;
         require_session_tools(&client)?;
         let native_session =
@@ -974,11 +958,10 @@ impl EhtApp {
             session = self.inner.sessions.set_model(&session.id, models.default)?;
         }
         if models.reasoning_effort.is_some() {
-            session = self.inner.sessions.set_run_options(
-                &session.id,
-                false,
-                models.reasoning_effort,
-            )?;
+            session =
+                self.inner
+                    .sessions
+                    .set_run_options(&session.id, false, models.reasoning_effort)?;
         }
         self.inner.emit_sessions();
         SESSIONS_CREATED.add(1, &[KeyValue::new("provider", provider.to_string())]);
@@ -1238,44 +1221,6 @@ impl EhtApp {
             bail!("Question already answered: {request_id}");
         }
         Ok(())
-    }
-
-    /// The webview (re)connected. A reload loses everything the UI keeps
-    /// client-side, so the sidebar and every open question modal are re-sent.
-    pub fn stream_reconnected(&self) {
-        self.inner.emit_sessions();
-        let plan_modes: Vec<Value> = lock(&self.inner.plan_modes)
-            .iter()
-            .filter_map(|(session_id, active)| {
-                self.inner.sessions.get(session_id).map(|session| {
-                    json!({
-                        "sessionId": session.id,
-                        "sessionRef": session.native_ref,
-                        "active": *active,
-                        "enforced": *active,
-                    })
-                })
-            })
-            .collect();
-        for payload in plan_modes {
-            self.inner.sink.emit("plan.mode", payload);
-        }
-        let replay: Vec<Value> = lock(&self.inner.pending)
-            .iter()
-            .filter(|(_, pending)| !pending.answer.is_answered())
-            .map(|(request_id, pending)| {
-                question_payload(
-                    request_id,
-                    &pending.session_id,
-                    &pending.session_ref,
-                    &pending.question,
-                    pending.options.as_ref(),
-                )
-            })
-            .collect();
-        for payload in replay {
-            self.inner.sink.emit("tool.question", payload);
-        }
     }
 
     /// Stops every live SDK turn and rejects pending questions.
@@ -2378,38 +2323,6 @@ mod tests {
             "{err}"
         );
         assert!(lock(&h.app.inner.pending).is_empty());
-    }
-
-    #[test]
-    fn stream_reconnected_replays_the_sidebar_and_open_questions() {
-        let h = harness();
-        h.app
-            .seed_session(h.workspace.path(), "jc-1", SessionStatus::Running);
-        let session = h.app.list_sessions().remove(0);
-        h.app.set_plan_mode(&session.id, true).unwrap();
-        let asking = ask(&h.app, &session.id);
-        wait_until(|| !h.sink.payloads("tool.question").is_empty());
-        h.sink.clear();
-
-        h.app.stream_reconnected();
-
-        assert_eq!(h.sink.payloads("sessions").len(), 1);
-        let replayed = h.sink.payloads("tool.question");
-        assert_eq!(replayed.len(), 1, "a reload must not strand the modal");
-        assert_eq!(replayed[0]["question"], json!("ship it?"));
-        assert_eq!(replayed[0]["sessionRef"], json!("jc-1"));
-        assert_eq!(
-            h.sink.payloads("plan.mode"),
-            vec![json!({
-                "sessionId": session.id.clone(),
-                "sessionRef": "jc-1",
-                "active": true,
-                "enforced": true
-            })]
-        );
-
-        h.app.shutdown();
-        let _ = asking.join();
     }
 
     #[test]

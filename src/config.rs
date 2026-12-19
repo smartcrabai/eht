@@ -177,7 +177,10 @@ mod tests {
     #[test]
     fn missing_and_empty_files_are_empty_configs() {
         let dir = tempfile::tempdir().unwrap();
-        assert_eq!(load(Some(dir.path()), Some(dir.path())).unwrap(), Config::default());
+        assert_eq!(
+            load(Some(dir.path()), Some(dir.path())).unwrap(),
+            Config::default()
+        );
         write(dir.path(), "config.yaml", "\n");
         assert_eq!(load(Some(dir.path()), None).unwrap(), Config::default());
         assert_eq!(load(None, None).unwrap(), Config::default());

@@ -17,7 +17,7 @@ pub struct MagicWordMatch {
     pub start: usize,
     /// Exclusive **byte** offset of the match end in the input.
     ///
-    /// Byte offsets, not char counts: the webview slices the original string
+    /// Byte offsets, not char counts: the UI slices the original string
     /// and Rust string indexing is byte-based. Magic Words are ASCII, so a
     /// match never straddles a multi-byte boundary.
     pub end: usize,

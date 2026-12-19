@@ -27,9 +27,190 @@ pub fn draw(frame: &mut Frame<'_>, model: &Model) {
     draw_transcript(frame, model, main);
     draw_input(frame, model, input);
     draw_status(frame, model, status);
+    if model.workflows.open {
+        draw_workflows(frame, model, frame.area());
+    }
     if !model.questions.is_empty() {
         draw_question(frame, model, frame.area());
     }
+}
+
+/// One-line agent counts by status, for phase rows and the footer.
+fn wf_counts(agents: &[&crate::workflow::WorkflowAgentView]) -> String {
+    let mut parts = Vec::new();
+    for status in ["running", "queued", "done", "failed", "stopped"] {
+        let count = agents.iter().filter(|agent| agent.status == status).count();
+        if count > 0 {
+            parts.push(format!("{count} {status}"));
+        }
+    }
+    if parts.is_empty() {
+        "idle".to_string()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+fn wf_status_color(status: &str) -> Color {
+    match status {
+        "running" => Color::Green,
+        "queued" | "paused" => Color::Yellow,
+        "done" => Color::Gray,
+        "failed" | "stopped" => Color::Red,
+        _ => Color::White,
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn draw_workflows(frame: &mut Frame<'_>, model: &Model, area: Rect) {
+    use super::model::WfLevel;
+    let panel = &model.workflows;
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" Workflows · ↑↓ select · Enter drill · Esc back/close · p pause/resume · x stop · r restart · s save · f filter ");
+    let inner = block.inner(area);
+    frame.render_widget(Clear, area);
+    frame.render_widget(block, area);
+    let mut lines: Vec<Line<'_>> = Vec::new();
+    match panel.level {
+        WfLevel::Runs => {
+            if panel.runs.is_empty() {
+                lines.push(Line::from(
+                    "No workflow runs yet. ultracode or eht_workflow starts one.",
+                ));
+            }
+            for (i, run) in panel.runs.iter().enumerate() {
+                let selected = i == panel.run;
+                let agents: Vec<_> = run.agents.iter().collect();
+                let line = Line::from(vec![
+                    if selected { "> ".into() } else { "  ".into() },
+                    Span::styled(run.name.clone(), wf_status_color(&run.status)),
+                    Span::raw(format!(
+                        " · {} · {} agents · {}",
+                        run.status,
+                        run.agents.len(),
+                        wf_counts(&agents)
+                    )),
+                ]);
+                lines.push(if selected { line.reversed() } else { line });
+            }
+        }
+        WfLevel::Phases => {
+            let phases = panel.phases();
+            let Some(run) = panel.current_run() else {
+                lines.push(Line::from("Run gone."));
+                frame.render_widget(Paragraph::new(lines), inner);
+                return;
+            };
+            lines.push(Line::from(format!(
+                "{} · {} · {} agents",
+                run.name,
+                run.status,
+                run.agents.len()
+            )));
+            lines.push(Line::default());
+            for (i, phase) in phases.iter().enumerate() {
+                let selected = i == panel.phase;
+                let agents: Vec<_> = run
+                    .agents
+                    .iter()
+                    .filter(|agent| {
+                        agent.phase.as_deref().unwrap_or(super::model::WF_NO_PHASE) == phase
+                    })
+                    .collect();
+                let line = Line::from(format!(
+                    "{} {} — {}",
+                    if selected { '>' } else { ' ' },
+                    phase,
+                    wf_counts(&agents)
+                ));
+                lines.push(if selected { line.reversed() } else { line });
+            }
+        }
+        WfLevel::Agents => {
+            const FILTERS: [&str; 6] = ["all", "running", "queued", "done", "failed", "stopped"];
+            let agents = panel.agents();
+            lines.push(Line::from(format!(
+                "agents · filter: {} (f cycles)",
+                FILTERS[panel.filter]
+            )));
+            lines.push(Line::default());
+            for (i, agent) in agents.iter().enumerate() {
+                let selected = i == panel.agent;
+                let label = agent
+                    .label
+                    .clone()
+                    .unwrap_or_else(|| format!("agent {}", agent.seq));
+                let line = Line::from(vec![
+                    if selected { "> ".into() } else { "  ".into() },
+                    Span::styled(format!("#{:<3}", agent.seq), Color::DarkGray),
+                    Span::styled(label, wf_status_color(&agent.status)),
+                    Span::raw(format!(" · {}", agent.status)),
+                ]);
+                lines.push(if selected { line.reversed() } else { line });
+            }
+            if agents.is_empty() {
+                lines.push(Line::from("No agents in this view."));
+            }
+        }
+        WfLevel::Detail => {
+            let agents = panel.agents();
+            if let Some(agent) = agents.get(panel.agent) {
+                let cap = if panel.detail_expanded {
+                    usize::MAX
+                } else {
+                    400
+                };
+                lines.push(Line::from(format!(
+                    "agent #{} · {} · attempts {}{}",
+                    agent.seq,
+                    agent.status,
+                    agent.attempts,
+                    agent
+                        .label
+                        .as_ref()
+                        .map(|label| format!(" · {label}"))
+                        .unwrap_or_default()
+                )));
+                lines.push(Line::default());
+                lines.push(Line::from("prompt:".dark_gray()));
+                for line in agent.prompt.chars().take(cap).collect::<String>().lines() {
+                    lines.push(Line::from(format!("  {line}")));
+                }
+                if let Some(error) = &agent.error {
+                    lines.push(Line::default());
+                    lines.push(Line::styled("error:".to_string(), Color::Red));
+                    for line in error.lines() {
+                        lines.push(Line::from(format!("  {line}")));
+                    }
+                }
+                if let Some(result) = &agent.result {
+                    lines.push(Line::default());
+                    lines.push(Line::from("result:".dark_gray()));
+                    for line in result.chars().take(cap).collect::<String>().lines() {
+                        lines.push(Line::from(format!("  {line}")));
+                    }
+                }
+                lines.push(Line::default());
+                lines.push(Line::from(
+                    "Enter expands/collapses · j/k scroll · Esc back".dark_gray(),
+                ));
+            } else {
+                lines.push(Line::from("Agent gone."));
+            }
+        }
+    }
+    let scroll = if panel.level == WfLevel::Detail {
+        panel.detail_scroll
+    } else {
+        0
+    };
+    frame.render_widget(
+        Paragraph::new(lines)
+            .scroll((scroll, 0))
+            .wrap(Wrap { trim: false }),
+        inner,
+    );
 }
 
 fn status_glyph(status: SessionStatus) -> (&'static str, Color) {
@@ -183,10 +364,13 @@ fn draw_input(frame: &mut Frame<'_>, model: &Model, area: Rect) {
 }
 
 fn draw_status(frame: &mut Frame<'_>, model: &Model, area: Rect) {
-    let text = model
-        .notice
-        .clone()
-        .unwrap_or_else(|| format!("{} · /help · Ctrl-D quit", model.workspace));
+    let text = model.notice.clone().unwrap_or_else(|| {
+        let base = format!("{} · /help · Ctrl-D quit", model.workspace);
+        match model.workflow_progress_line() {
+            Some(line) => format!("{line} — {base}"),
+            None => base,
+        }
+    });
     frame.render_widget(
         Paragraph::new(text).style(Style::default().fg(Color::DarkGray)),
         area,

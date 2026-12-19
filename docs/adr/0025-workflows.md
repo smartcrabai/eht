@@ -26,7 +26,20 @@ load from `.eht/workflows/`, then `~/.config/eht/workflows/`, then built-ins —
 the orchestration preamble. Agents ride the subagent machinery (same model
 fallback), so child sessions cannot nest workflows.
 
-Deviations from Claude Code, all rooted in missing jcode machinery: no
-interactive `/workflows` view with p/x/r/s keys — progress is transcript
-events and turn cancellation stops the run; no usage-limit pausing; no plugin
-distribution; no prompt-cache stagger. `workflow.qnt` pins the caps.
+The `/workflows` view mirrors Claude Code's: the run list stops a run with
+`x` without opening it; drilling goes run → phase → agents → detail with
+Enter/→ and Esc/←; `j`/`k` scroll the detail, Enter expands it; `f` cycles
+the status filter; `p` pauses a running run (no new dispatches; in-flight
+agents finish), resumes a paused one, and re-runs a stopped or failed one
+through the resume ledger; `x` stops the selected agent or the whole run;
+`r` restarts the selected agent without consuming its retry budget; `s`
+saves the script as a loadable workflow file in `.eht/workflows/`. A
+one-line progress summary sits in the footer while a run is active, the
+task-panel counterpart. Agents dispatched outside any `phase()` group under
+"(no phase)".
+
+Remaining deviations, all rooted in missing jcode machinery: the agent
+detail has no per-tool-call list (child-session events stream past the
+driver without being captured); no usage-limit auto-pause or reset-time
+display (no API surface for either); no plugin distribution; no
+prompt-cache stagger. `workflow.qnt` pins the caps.

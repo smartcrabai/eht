@@ -359,6 +359,7 @@ struct Inner {
     browser_once: std::sync::OnceLock<Option<Arc<BrowserServer>>>,
     /// Workflow names the user approved with "don't ask again" (per process).
     workflow_approved: Mutex<std::collections::HashSet<String>>,
+    workflows: crate::workflow::WorkflowRegistry,
     subagent_slots: crate::subagent::SubagentSlots,
     /// Active SKILL.state runs by Session id.
     skill_runs: Mutex<HashMap<String, Arc<RunState>>>,
@@ -696,33 +697,24 @@ impl Inner {
         Ok(true)
     }
 
-    fn run_workflow_tool(
+    /// Build the engine context for one workflow run.
+    fn workflow_context(
         self: &Arc<Self>,
+        run: &Arc<crate::workflow::WorkflowRun>,
+        workspace: &std::path::Path,
         session_id: &str,
-        script: &str,
-        args: &Value,
-    ) -> Result<Value, String> {
-        let (rewritten, meta) = crate::workflow::validate_script(script)?;
-        let session = self
-            .sessions
-            .get(session_id)
-            .ok_or_else(|| format!("no Session with id {session_id}"))?;
-        if !self.approve_workflow(session_id, &meta, script)? {
-            return Ok(json!({"ok": false, "declined": true}));
-        }
-
-        let workspace = session.workspace.path.clone();
-        let state_dir = workspace.join(".eht/state").join(&session.id);
+    ) -> crate::workflow::WorkflowContext {
+        let state_dir = workspace.join(".eht/state").join(session_id);
         let connect = Arc::clone(&self.connect);
-        let wf_workspace = workspace.clone();
-        let cfg = config::load(self.config_dir.as_deref(), Some(&workspace)).unwrap_or_default();
+        let wf_workspace = workspace.to_path_buf();
+        let cfg = config::load(self.config_dir.as_deref(), Some(workspace)).unwrap_or_default();
         let subagent_model = cfg.models.subagent;
         let sink = Arc::clone(&self.sink);
         let session_ref = self.session_ref(session_id);
-        let context = crate::workflow::WorkflowContext {
+        crate::workflow::WorkflowContext {
             state_dir,
             workspace: wf_workspace.clone(),
-            run_agent: Arc::new(move |prompt, model, stall| {
+            run_agent: Arc::new(move |prompt, model, stall, cancelled| {
                 let client = connect().map_err(|e| e.to_string())?;
                 let outcome = crate::subagent::run_child_session(
                     &client,
@@ -731,7 +723,7 @@ impl Inner {
                     prompt,
                     false,
                     stall,
-                    &|| false,
+                    cancelled,
                 )?;
                 if outcome.cancelled {
                     return Err("agent cancelled".to_string());
@@ -747,22 +739,29 @@ impl Inner {
                     }),
                 );
             }),
-        };
-        let control_cancelled = {
-            let runs = lock(&self.runs);
-            runs.get(session_id).map(|run| Arc::clone(&run.control))
-        };
-        let cancelled: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
-            control_cancelled
-                .as_ref()
-                .is_some_and(|control| control.is_cancelled())
-        });
-        let report = crate::workflow::run_script(&rewritten, args, context, &meta, cancelled)?;
+            run: Arc::clone(run),
+        }
+    }
+
+    /// Run the engine to completion on the calling thread; the report is
+    /// already recorded in the run entry by the engine itself.
+    fn execute_workflow(
+        self: &Arc<Self>,
+        run: &Arc<crate::workflow::WorkflowRun>,
+        meta: &crate::workflow::WorkflowMeta,
+        cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Result<Value, String> {
+        // The entry keeps the original source so `s` saves a loadable file;
+        // the engine gets the rewritten form fresh from validation.
+        let (rewritten, _) = crate::workflow::validate_script(&run.script)?;
+        let context = self.workflow_context(run, &run.workspace.clone(), &run.session_id.clone());
+        let report =
+            crate::workflow::run_script(&rewritten, &run.args.clone(), context, meta, cancelled)?;
         if report.large {
             self.sink.emit(
                 "workflow.warning",
                 json!({
-                    "sessionRef": self.session_ref(session_id),
+                    "sessionRef": self.session_ref(&run.session_id),
                     "message": format!(
                         "Large workflow: {} agents dispatched (threshold 25)",
                         report.agents_dispatched
@@ -776,6 +775,175 @@ impl Inner {
             "agents": report.agents_dispatched,
             "replayed": report.agents_replayed,
         }))
+    }
+
+    fn run_workflow_tool(
+        self: &Arc<Self>,
+        session_id: &str,
+        script: &str,
+        args: &Value,
+    ) -> Result<Value, String> {
+        let (_, meta) = crate::workflow::validate_script(script)?;
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| format!("no Session with id {session_id}"))?;
+        if !self.approve_workflow(session_id, &meta, script)? {
+            return Ok(json!({"ok": false, "declined": true}));
+        }
+        let run = crate::workflow::WorkflowRun::new(
+            uuid::Uuid::new_v4().to_string(),
+            meta.name.clone(),
+            script.to_string(),
+            args.clone(),
+            session.workspace.path.clone(),
+            session_id.to_string(),
+        );
+        lock(&self.workflows).insert(run.id.clone(), Arc::clone(&run));
+        let control_cancelled = {
+            let runs = lock(&self.runs);
+            runs.get(session_id).map(|run| Arc::clone(&run.control))
+        };
+        let cancelled: Arc<dyn Fn() -> bool + Send + Sync> = Arc::new(move || {
+            control_cancelled
+                .as_ref()
+                .is_some_and(|control| control.is_cancelled())
+        });
+        self.execute_workflow(&run, &meta, cancelled)
+    }
+
+    /// Snapshots of every workflow run for the `/workflows` TUI view.
+    #[must_use]
+    pub fn workflow_views(&self) -> Vec<crate::workflow::WorkflowRunView> {
+        crate::workflow::registry_views(&self.workflows)
+    }
+
+    /// `p`: pause a running run, resume a paused one, or re-run a stopped or
+    /// failed one (the resume ledger replays finished agents). Returns the
+    /// resulting status label.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for unknown runs or runs in a state `p` cannot move.
+    pub fn workflow_toggle_pause(self: &Arc<Self>, run_id: &str) -> Result<&'static str, String> {
+        use std::sync::atomic::Ordering;
+        let run = lock(&self.workflows)
+            .get(run_id)
+            .cloned()
+            .ok_or_else(|| format!("no workflow run {run_id}"))?;
+        match run.status() {
+            crate::workflow::WorkflowRunStatus::Running => {
+                run.pause.store(true, Ordering::Relaxed);
+                run.set_status(crate::workflow::WorkflowRunStatus::Paused);
+                Ok("paused")
+            }
+            crate::workflow::WorkflowRunStatus::Paused => {
+                run.pause.store(false, Ordering::Relaxed);
+                run.set_status(crate::workflow::WorkflowRunStatus::Running);
+                Ok("running")
+            }
+            crate::workflow::WorkflowRunStatus::Stopped
+            | crate::workflow::WorkflowRunStatus::Failed => {
+                run.pause.store(false, Ordering::Relaxed);
+                run.stop.store(false, Ordering::Relaxed);
+                run.set_status(crate::workflow::WorkflowRunStatus::Running);
+                let app = Arc::clone(self);
+                let meta = crate::workflow::WorkflowMeta {
+                    name: run.name.clone(),
+                    description: String::new(),
+                };
+                std::thread::spawn(move || {
+                    if let Err(error) = app.execute_workflow(&run, &meta, Arc::new(|| false)) {
+                        tracing::warn!("workflow resume failed: {error}");
+                    }
+                });
+                Ok("running")
+            }
+            crate::workflow::WorkflowRunStatus::Done => {
+                Err("workflow is done; nothing to resume".to_string())
+            }
+        }
+    }
+
+    /// `x` on the run: stop the whole workflow.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for unknown runs.
+    pub fn workflow_stop_run(&self, run_id: &str) -> Result<(), String> {
+        use std::sync::atomic::Ordering;
+        let run = lock(&self.workflows)
+            .get(run_id)
+            .cloned()
+            .ok_or_else(|| format!("no workflow run {run_id}"))?;
+        run.pause.store(false, Ordering::Relaxed);
+        run.stop.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// `x` on an agent: stop it permanently, without retries.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for unknown runs or agents.
+    pub fn workflow_stop_agent(&self, run_id: &str, seq: usize) -> Result<(), String> {
+        use std::sync::atomic::Ordering;
+        let run = lock(&self.workflows)
+            .get(run_id)
+            .cloned()
+            .ok_or_else(|| format!("no workflow run {run_id}"))?;
+        let control = run
+            .agent_control(seq)
+            .ok_or_else(|| format!("no agent {seq} in run {run_id}"))?;
+        control.cancel.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// `r`: restart the selected agent — its in-flight attempt is cancelled
+    /// and rerun fresh, without consuming the retry budget.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for unknown runs or agents.
+    pub fn workflow_restart_agent(&self, run_id: &str, seq: usize) -> Result<(), String> {
+        use std::sync::atomic::Ordering;
+        let run = lock(&self.workflows)
+            .get(run_id)
+            .cloned()
+            .ok_or_else(|| format!("no workflow run {run_id}"))?;
+        let control = run
+            .agent_control(seq)
+            .ok_or_else(|| format!("no agent {seq} in run {run_id}"))?;
+        control.restart.store(true, Ordering::Relaxed);
+        Ok(())
+    }
+
+    /// `s`: save the run's script as a reusable workflow file in the
+    /// workspace's `.eht/workflows/` directory; returns the path written.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for unknown runs, invalid names, or write failures.
+    pub fn workflow_save(&self, run_id: &str) -> Result<std::path::PathBuf, String> {
+        let run = lock(&self.workflows)
+            .get(run_id)
+            .cloned()
+            .ok_or_else(|| format!("no workflow run {run_id}"))?;
+        if run.name.is_empty()
+            || run
+                .name
+                .chars()
+                .any(|ch| ch == '/' || ch == '\\' || ch == '\0')
+        {
+            return Err(format!("workflow name {:?} cannot be a file", run.name));
+        }
+        let dir = run.workspace.join(".eht/workflows");
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+        let path = dir.join(format!("{}.js", run.name));
+        std::fs::write(&path, &run.script)
+            .map_err(|e| format!("could not write {}: {e}", path.display()))?;
+        Ok(path)
     }
 
     /// One Jev classification for a run about to start; `None` keeps the
@@ -1794,6 +1962,57 @@ impl EhtApp {
         })
     }
 
+    /// Snapshots of every workflow run for the `/workflows` TUI view.
+    #[must_use]
+    pub fn workflow_views(&self) -> Vec<crate::workflow::WorkflowRunView> {
+        self.inner.workflow_views()
+    }
+
+    /// Pause/resume/resume-run for the `/workflows` panel; see Inner.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for unknown runs or unsupported states.
+    pub fn workflow_toggle_pause(&self, run_id: &str) -> Result<&'static str, String> {
+        self.inner.workflow_toggle_pause(run_id)
+    }
+
+    /// Stop a whole workflow run.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for unknown runs.
+    pub fn workflow_stop_run(&self, run_id: &str) -> Result<(), String> {
+        self.inner.workflow_stop_run(run_id)
+    }
+
+    /// Stop one workflow agent without retries.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for unknown runs or agents.
+    pub fn workflow_stop_agent(&self, run_id: &str, seq: usize) -> Result<(), String> {
+        self.inner.workflow_stop_agent(run_id, seq)
+    }
+
+    /// Restart one workflow agent without consuming its retry budget.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for unknown runs or agents.
+    pub fn workflow_restart_agent(&self, run_id: &str, seq: usize) -> Result<(), String> {
+        self.inner.workflow_restart_agent(run_id, seq)
+    }
+
+    /// Save the run's script as a workspace workflow file.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for unknown runs, invalid names, or write failures.
+    pub fn workflow_save(&self, run_id: &str) -> Result<std::path::PathBuf, String> {
+        self.inner.workflow_save(run_id)
+    }
+
     /// Provider picker rows: `auto` first, then the Providers jcode reports as
     /// authenticated, then the rest. Capability flags describe the SDK-backed
     /// features and preserved UI contract (ADR-0015).
@@ -2227,6 +2446,7 @@ impl Inner {
             workspaces: WorkspaceStore::new(),
             browser_once: std::sync::OnceLock::new(),
             workflow_approved: Mutex::new(std::collections::HashSet::new()),
+            workflows: std::sync::Arc::new(Mutex::new(std::collections::HashMap::new())),
             subagent_slots: crate::subagent::SubagentSlots::new(2),
             pending: Mutex::new(HashMap::new()),
             runs: Mutex::new(HashMap::new()),
@@ -3725,6 +3945,94 @@ mod tests {
             .find(|(_, output, _)| output.contains("child report"))
             .unwrap_or_else(|| panic!("workflow tool result missing: {results:?}"));
         assert!(wf_result.1.contains("agents"), "{:?}", wf_result.1);
+        app.shutdown();
+    }
+
+    #[test]
+    fn workflow_snapshot_save_and_pause_controls() {
+        let fake = FakeHarness::start();
+        let sink = Arc::new(Recorder::default());
+        let app = Arc::new(EhtApp::new_for_tests_with_client(
+            Arc::clone(&sink) as Arc<dyn EventSink>,
+            fake.client(),
+        ));
+        let workspace = tempfile::tempdir().unwrap();
+        let session = app.seed_session(workspace.path(), "sdk-session", SessionStatus::Idle);
+
+        app.send_prompt(&session.id, "please run a workflow")
+            .unwrap();
+        wait_until(|| !sink.payloads("tool.question").is_empty());
+        let asked = sink.payloads("tool.question").remove(0);
+        let request_id = asked["requestId"].as_str().unwrap().to_string();
+        app.answer_question(&request_id, "Yes").unwrap();
+        wait_until(|| app.list_sessions()[0].status == SessionStatus::Idle);
+        wait_until(|| !app.workflow_views().is_empty());
+
+        // The snapshot records the finished run and its agent.
+        let views = app.workflow_views();
+        assert_eq!(views.len(), 1);
+        let run = &views[0];
+        assert_eq!(run.status, "done", "{:?}", run.outcome);
+        assert!(!run.agents.is_empty(), "agents recorded in the view");
+        assert!(run.agents.iter().all(|agent| agent.status == "done"));
+
+        // `s` saves a loadable workflow file into the workspace.
+        let path = app.workflow_save(&run.id).unwrap();
+        assert!(path.ends_with(".eht/workflows/t.js"), "{path:?}");
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            crate::workflow::validate_script(&saved).is_ok(),
+            "the saved file must load as a workflow again: {saved}"
+        );
+
+        // `p` on a done run is an error; x/r on unknown ids error.
+        assert!(app.workflow_toggle_pause(&run.id).is_err());
+        assert!(app.workflow_stop_run("no-such-run").is_err());
+        assert!(app.workflow_stop_agent(&run.id, 999).is_err());
+        app.shutdown();
+    }
+
+    #[test]
+    fn p_on_a_stopped_run_resumes_it_through_replay() {
+        let fake = FakeHarness::start();
+        let sink = Arc::new(Recorder::default());
+        let app = Arc::new(EhtApp::new_for_tests_with_client(
+            Arc::clone(&sink) as Arc<dyn EventSink>,
+            fake.client(),
+        ));
+        let workspace = tempfile::tempdir().unwrap();
+        let session = app.seed_session(workspace.path(), "sdk-session", SessionStatus::Idle);
+
+        // Seed a stopped run entry whose script re-runs one instant agent;
+        // `p` must re-execute it on a fresh engine pass.
+        let script =
+            "export const meta = {\"name\":\"t\"}\nconst r = await agent('child task');\nreturn r;";
+        let run = crate::workflow::WorkflowRun::new(
+            "stopped-run".to_string(),
+            "t".to_string(),
+            script.to_string(),
+            json!({}),
+            workspace.path().to_path_buf(),
+            session.id.clone(),
+        );
+        run.set_status(crate::workflow::WorkflowRunStatus::Stopped);
+        lock(&app.inner.workflows).insert(run.id.clone(), Arc::clone(&run));
+
+        assert_eq!(app.workflow_toggle_pause(&run.id).unwrap(), "running");
+        wait_until(|| run.status() == crate::workflow::WorkflowRunStatus::Done);
+        let view = run.view();
+        assert!(
+            view.outcome
+                .as_deref()
+                .unwrap_or("")
+                .contains("child report"),
+            "the resumed run must complete through the harness: {:?}",
+            view.outcome
+        );
+        assert_eq!(
+            view.agents.first().map(|agent| agent.status.as_str()),
+            Some("done")
+        );
         app.shutdown();
     }
 

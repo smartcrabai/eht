@@ -107,9 +107,20 @@ fn event_loop(
     rx: &Receiver<Frame>,
 ) -> Result<()> {
     let mut dirty = true;
+    let mut last_wf_refresh = std::time::Instant::now()
+        .checked_sub(std::time::Duration::from_secs(1))
+        .unwrap_or_else(std::time::Instant::now);
     while !model.quit {
         while let Ok((name, payload)) = rx.try_recv() {
             apply_frame(model, &name, &payload);
+            dirty = true;
+        }
+        // Workflow snapshots refresh on a slow tick while the panel is open
+        // or a run is active; the clone is small next to a redraw.
+        let wf_watching = model.workflows.open || model.workflow_progress_line().is_some();
+        if wf_watching && last_wf_refresh.elapsed() > std::time::Duration::from_millis(500) {
+            model.set_workflow_runs(app.workflow_views());
+            last_wf_refresh = std::time::Instant::now();
             dirty = true;
         }
         if dirty {
@@ -237,6 +248,30 @@ fn execute(app: &EhtApp, action: Action) -> Result<Option<Frame>> {
         Action::SetMode { session_id, mode } => {
             app.set_mode(&session_id, &mode)?;
             Some(("tui.notice".to_string(), json!(format!("Mode set: {mode}"))))
+        }
+        Action::WorkflowPause(run_id) => {
+            let status = app
+                .workflow_toggle_pause(&run_id)
+                .map_err(anyhow::Error::msg)?;
+            notice(format!("Workflow {status}"))
+        }
+        Action::WorkflowStopRun(run_id) => {
+            app.workflow_stop_run(&run_id).map_err(anyhow::Error::msg)?;
+            notice("Workflow stopping".to_string())
+        }
+        Action::WorkflowStopAgent(run_id, seq) => {
+            app.workflow_stop_agent(&run_id, seq)
+                .map_err(anyhow::Error::msg)?;
+            notice(format!("Agent {seq} stopping"))
+        }
+        Action::WorkflowRestartAgent(run_id, seq) => {
+            app.workflow_restart_agent(&run_id, seq)
+                .map_err(anyhow::Error::msg)?;
+            notice(format!("Agent {seq} restarting"))
+        }
+        Action::WorkflowSave(run_id) => {
+            let path = app.workflow_save(&run_id).map_err(anyhow::Error::msg)?;
+            notice(format!("Saved {}", path.display()))
         }
     })
 }

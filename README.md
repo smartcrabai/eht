@@ -153,7 +153,9 @@ contract for the custom tools EHT executes itself: gates block or rewrite,
 observers are fire-and-forget, failures fail open. `ultracode` in a prompt
 drives dynamic workflows (ADR-0025): model-written JavaScript with concurrent
 `agent()` subagents on rquickjs, deterministic, user-approved before running,
-resumable after restarts; `deep-research` is built in. Enter sends
+resumable after restarts; `deep-research` is built in. `/workflows` opens the
+interactive progress view — drill into phases and agents, `p` pause/resume,
+`x` stop, `r` restart, `s` save the script as a reusable workflow. Enter sends
 the prompt to the focused Session, Tab switches Sessions, Ctrl-C interrupts a
 running turn, Ctrl-E expands folded output, and Ctrl-D quits. Open questions
 appear as a popup: arrow keys pick an option, or type a free answer.

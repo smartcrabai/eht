@@ -58,6 +58,16 @@ pub enum Action {
         session_id: String,
         mode: String,
     },
+    /// `p` in the workflows panel: pause, resume, or re-run the run.
+    WorkflowPause(String),
+    /// `x` with run focus: stop the whole run.
+    WorkflowStopRun(String),
+    /// `x` with agent focus: stop that agent.
+    WorkflowStopAgent(String, usize),
+    /// `r`: restart the selected agent.
+    WorkflowRestartAgent(String, usize),
+    /// `s`: save the run's script as a named workflow file.
+    WorkflowSave(String),
 }
 
 /// What one transcript entry holds.
@@ -75,6 +85,101 @@ pub enum EntryKind {
 pub struct Entry {
     pub kind: EntryKind,
     pub text: String,
+}
+
+/// Drill level of the `/workflows` panel.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WfLevel {
+    /// The run list.
+    #[default]
+    Runs,
+    /// Phases of the selected run, with agent counts.
+    Phases,
+    /// Agents of the selected phase.
+    Agents,
+    /// One agent's detail.
+    Detail,
+}
+
+/// State of the `/workflows` panel: selections survive snapshot refreshes
+/// because they index into the latest snapshot each time.
+#[derive(Debug, Default)]
+pub struct WorkflowsPanel {
+    /// Whether the panel is open and capturing keys.
+    pub open: bool,
+    /// Latest snapshot, refreshed by the run loop.
+    pub runs: Vec<crate::workflow::WorkflowRunView>,
+    /// Selected run index.
+    pub run: usize,
+    /// Selected phase index within the run's phase list.
+    pub phase: usize,
+    /// Selected agent index within the filtered agents of the phase.
+    pub agent: usize,
+    /// Drill level.
+    pub level: WfLevel,
+    /// Status filter cycle: 0 = all, then running/queued/done/failed/stopped.
+    pub filter: usize,
+    /// Detail scroll in lines.
+    pub detail_scroll: u16,
+    /// Whether the detail shows prompt and result in full.
+    pub detail_expanded: bool,
+}
+
+/// The synthetic phase grouping agents dispatched outside any `phase()` call.
+pub const WF_NO_PHASE: &str = "(no phase)";
+
+const STATUSES: [&str; 5] = ["running", "queued", "done", "failed", "stopped"];
+
+impl WorkflowsPanel {
+    /// The selected run, if any.
+    #[must_use]
+    pub fn current_run(&self) -> Option<&crate::workflow::WorkflowRunView> {
+        self.runs.get(self.run)
+    }
+
+    /// Phase titles of the selected run, with the synthetic group last when
+    /// any agent lacks a phase.
+    #[must_use]
+    pub fn phases(&self) -> Vec<String> {
+        let Some(run) = self.current_run() else {
+            return Vec::new();
+        };
+        let mut titles = run.phases.clone();
+        if run.agents.iter().any(|agent| agent.phase.is_none()) {
+            titles.push(WF_NO_PHASE.to_string());
+        }
+        if titles.is_empty() && !run.agents.is_empty() {
+            titles.push(WF_NO_PHASE.to_string());
+        }
+        titles
+    }
+
+    /// Agents of the selected phase after the status filter.
+    #[must_use]
+    pub fn agents(&self) -> Vec<&crate::workflow::WorkflowAgentView> {
+        let Some(run) = self.current_run() else {
+            return Vec::new();
+        };
+        let phases = self.phases();
+        let Some(phase) = phases.get(self.phase) else {
+            return Vec::new();
+        };
+        let in_phase: Vec<_> = run
+            .agents
+            .iter()
+            .filter(|agent| {
+                let title = agent.phase.as_deref().unwrap_or(WF_NO_PHASE);
+                title == phase
+            })
+            .collect();
+        match STATUSES.get(self.filter.saturating_sub(1)) {
+            Some(status) if self.filter > 0 => in_phase
+                .into_iter()
+                .filter(|agent| agent.status == *status)
+                .collect(),
+            _ => in_phase,
+        }
+    }
 }
 
 /// An open `eht_question`.
@@ -116,6 +221,8 @@ pub struct Model {
     pub scroll: u16,
     /// Session id to focus once the `sessions` event lists it.
     pending_select: Option<String>,
+    /// The `/workflows` panel.
+    pub workflows: WorkflowsPanel,
     pub quit: bool,
 }
 
@@ -159,6 +266,43 @@ impl Model {
 
     /// Fold one `EhtApp` push event. Malformed payloads are ignored: the
     /// backend owns the contract and a bad frame must not take the UI down.
+    /// Replace the workflow snapshot, clamping selections into range.
+    pub fn set_workflow_runs(&mut self, runs: Vec<crate::workflow::WorkflowRunView>) {
+        self.workflows.runs = runs;
+        let panel = &mut self.workflows;
+        if panel.run >= panel.runs.len() {
+            panel.run = panel.runs.len().saturating_sub(1);
+        }
+        let phase_count = panel.phases().len();
+        if panel.phase >= phase_count {
+            panel.phase = phase_count.saturating_sub(1);
+        }
+        let agent_count = panel.agents().len();
+        if panel.agent >= agent_count {
+            panel.agent = agent_count.saturating_sub(1);
+        }
+    }
+
+    /// One-line progress for the footer, while any run is active.
+    #[must_use]
+    pub fn workflow_progress_line(&self) -> Option<String> {
+        let run = self
+            .workflows
+            .runs
+            .iter()
+            .find(|run| run.status == "running" || run.status == "paused")?;
+        let total = run.agents.len();
+        let done = run
+            .agents
+            .iter()
+            .filter(|agent| agent.status == "done")
+            .count();
+        Some(format!(
+            "workflow {} · {} · {done}/{total} agents",
+            run.name, run.status
+        ))
+    }
+
     pub fn apply_event(&mut self, event: &str, payload: &Value) {
         match event {
             "sessions" => self.apply_sessions(payload),
@@ -339,6 +483,9 @@ impl Model {
         if !self.questions.is_empty() {
             return self.on_question_key(key);
         }
+        if self.workflows.open {
+            return self.on_workflows_key(key);
+        }
         match key.code {
             KeyCode::Tab => self.cycle(1),
             KeyCode::BackTab => self.cycle(-1),
@@ -376,6 +523,118 @@ impl Model {
                 self.remove_question(&request_id);
                 self.input.clear();
                 return Some(Action::Answer { request_id, answer });
+            }
+            _ => {}
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_lines)] // one match arm per key; splitting scatters the contract
+    fn on_workflows_key(&mut self, key: KeyEvent) -> Option<Action> {
+        let panel = &mut self.workflows;
+        match key.code {
+            KeyCode::Esc => {
+                match panel.level {
+                    WfLevel::Runs => panel.open = false,
+                    WfLevel::Phases => panel.level = WfLevel::Runs,
+                    WfLevel::Agents => panel.level = WfLevel::Phases,
+                    WfLevel::Detail => panel.level = WfLevel::Agents,
+                }
+                panel.detail_scroll = 0;
+            }
+            KeyCode::Left => match panel.level {
+                WfLevel::Phases => panel.level = WfLevel::Runs,
+                WfLevel::Agents => panel.level = WfLevel::Phases,
+                WfLevel::Detail => panel.level = WfLevel::Agents,
+                WfLevel::Runs => {}
+            },
+            KeyCode::Up => match panel.level {
+                WfLevel::Runs => panel.run = panel.run.saturating_sub(1),
+                WfLevel::Phases => panel.phase = panel.phase.saturating_sub(1),
+                WfLevel::Agents => panel.agent = panel.agent.saturating_sub(1),
+                WfLevel::Detail => panel.detail_scroll = panel.detail_scroll.saturating_sub(1),
+            },
+            KeyCode::Down => match panel.level {
+                WfLevel::Runs => {
+                    if panel.run + 1 < panel.runs.len() {
+                        panel.run += 1;
+                    }
+                }
+                WfLevel::Phases => {
+                    if panel.phase + 1 < panel.phases().len() {
+                        panel.phase += 1;
+                    }
+                }
+                WfLevel::Agents => {
+                    if panel.agent + 1 < panel.agents().len() {
+                        panel.agent += 1;
+                    }
+                }
+                WfLevel::Detail => panel.detail_scroll = panel.detail_scroll.saturating_add(1),
+            },
+            KeyCode::Enter | KeyCode::Right => match panel.level {
+                WfLevel::Runs => {
+                    if panel.current_run().is_some() {
+                        panel.level = WfLevel::Phases;
+                        panel.phase = 0;
+                        panel.agent = 0;
+                    }
+                }
+                WfLevel::Phases => {
+                    panel.level = WfLevel::Agents;
+                    panel.agent = 0;
+                }
+                WfLevel::Agents => {
+                    if !panel.agents().is_empty() {
+                        panel.level = WfLevel::Detail;
+                        panel.detail_scroll = 0;
+                        panel.detail_expanded = false;
+                    }
+                }
+                WfLevel::Detail => panel.detail_expanded = !panel.detail_expanded,
+            },
+            KeyCode::Char('j') if panel.level == WfLevel::Detail => {
+                panel.detail_scroll = panel.detail_scroll.saturating_add(1);
+            }
+            KeyCode::Char('k') if panel.level == WfLevel::Detail => {
+                panel.detail_scroll = panel.detail_scroll.saturating_sub(1);
+            }
+            KeyCode::Char('f') if panel.level == WfLevel::Agents => {
+                panel.filter = (panel.filter + 1) % 6;
+                panel.agent = 0;
+            }
+            KeyCode::Char('p') => {
+                if let Some(run) = panel.current_run() {
+                    return Some(Action::WorkflowPause(run.id.clone()));
+                }
+            }
+            KeyCode::Char('s') => {
+                if let Some(run) = panel.current_run() {
+                    return Some(Action::WorkflowSave(run.id.clone()));
+                }
+            }
+            KeyCode::Char('x') => match panel.level {
+                WfLevel::Agents | WfLevel::Detail => {
+                    let seq = panel.agents().get(panel.agent).map(|agent| agent.seq);
+                    let run_id = panel.current_run().map(|run| run.id.clone());
+                    if let (Some(run_id), Some(seq)) = (run_id, seq) {
+                        return Some(Action::WorkflowStopAgent(run_id, seq));
+                    }
+                }
+                WfLevel::Runs | WfLevel::Phases => {
+                    if let Some(run) = panel.current_run() {
+                        return Some(Action::WorkflowStopRun(run.id.clone()));
+                    }
+                }
+            },
+            KeyCode::Char('r')
+                if panel.level == WfLevel::Agents || panel.level == WfLevel::Detail =>
+            {
+                let seq = panel.agents().get(panel.agent).map(|agent| agent.seq);
+                let run_id = panel.current_run().map(|run| run.id.clone());
+                if let (Some(run_id), Some(seq)) = (run_id, seq) {
+                    return Some(Action::WorkflowRestartAgent(run_id, seq));
+                }
             }
             _ => {}
         }
@@ -429,6 +688,7 @@ impl Model {
         })
     }
 
+    #[allow(clippy::too_many_lines)]
     fn command(&mut self, command: &str) -> Option<Action> {
         let mut words = command.split_whitespace();
         let name = words.next().unwrap_or("");
@@ -459,6 +719,11 @@ impl Model {
             }),
             ("open", [path]) => Some(Action::OpenWorkspace(absolute(&self.workspace, path))),
             ("resume", []) => need_session(&mut self.notice).map(Action::ResumeSession),
+            ("workflows", []) => {
+                self.workflows.open = true;
+                self.workflows.level = WfLevel::Runs;
+                None
+            }
             ("mode", []) => {
                 let Some(session) = self.current() else {
                     self.notice = Some("No Session selected".to_string());
@@ -618,6 +883,142 @@ mod tests {
         let sessions: Vec<Value> = statuses.iter().map(|(id, s)| session(id, s)).collect();
         model.apply_event("sessions", &json!({ "sessions": sessions }));
         model
+    }
+
+    fn wf_run(
+        id: &str,
+        name: &str,
+        status: &str,
+        agents: usize,
+    ) -> crate::workflow::WorkflowRunView {
+        crate::workflow::WorkflowRunView {
+            id: id.to_string(),
+            name: name.to_string(),
+            status: status.to_string(),
+            agents: (0..agents)
+                .map(|seq| crate::workflow::WorkflowAgentView {
+                    seq,
+                    phase: Some("scan".to_string()),
+                    label: None,
+                    prompt: format!("task {seq}"),
+                    status: "running".to_string(),
+                    attempts: 1,
+                    result: None,
+                    error: None,
+                })
+                .collect(),
+            outcome: None,
+            phases: vec!["scan".to_string()],
+        }
+    }
+
+    fn with_workflows() -> Model {
+        let mut model = with_sessions(&[("a", "idle")]);
+        model.set_workflow_runs(vec![wf_run("r1", "triage", "running", 3)]);
+        type_line(&mut model, "/workflows");
+        model
+    }
+
+    #[test]
+    fn workflows_command_opens_the_panel_and_esc_closes() {
+        let mut model = with_workflows();
+        assert!(model.workflows.open);
+        assert_eq!(model.workflows.runs[0].name, "triage");
+        model.on_key(key(KeyCode::Esc));
+        assert!(!model.workflows.open);
+    }
+
+    #[test]
+    fn p_on_a_run_emits_pause_for_the_selected_run() {
+        let mut model = with_workflows();
+        assert_eq!(
+            model.on_key(key(KeyCode::Char('p'))),
+            Some(Action::WorkflowPause("r1".to_string()))
+        );
+    }
+
+    #[test]
+    fn x_on_run_level_stops_the_run_x_on_agent_level_stops_the_agent() {
+        let mut model = with_workflows();
+        assert_eq!(
+            model.on_key(key(KeyCode::Char('x'))),
+            Some(Action::WorkflowStopRun("r1".to_string())),
+            "run focus stops the whole run"
+        );
+        // Drill: run -> phases -> agents
+        model.on_key(key(KeyCode::Enter));
+        model.on_key(key(KeyCode::Enter));
+        assert_eq!(
+            model.on_key(key(KeyCode::Char('x'))),
+            Some(Action::WorkflowStopAgent("r1".to_string(), 0)),
+            "agent focus stops the selected agent"
+        );
+    }
+
+    #[test]
+    fn r_restarts_the_selected_agent() {
+        let mut model = with_workflows();
+        model.on_key(key(KeyCode::Enter));
+        model.on_key(key(KeyCode::Enter));
+        model.on_key(key(KeyCode::Down));
+        assert_eq!(
+            model.on_key(key(KeyCode::Char('r'))),
+            Some(Action::WorkflowRestartAgent("r1".to_string(), 1))
+        );
+    }
+
+    #[test]
+    fn s_saves_the_run_script() {
+        let mut model = with_workflows();
+        assert_eq!(
+            model.on_key(key(KeyCode::Char('s'))),
+            Some(Action::WorkflowSave("r1".to_string()))
+        );
+    }
+
+    #[test]
+    fn esc_backs_out_one_level_at_a_time() {
+        let mut model = with_workflows();
+        model.on_key(key(KeyCode::Enter));
+        assert_eq!(model.workflows.level, WfLevel::Phases);
+        model.on_key(key(KeyCode::Enter));
+        assert_eq!(model.workflows.level, WfLevel::Agents);
+        model.on_key(key(KeyCode::Enter));
+        assert_eq!(model.workflows.level, WfLevel::Detail);
+        model.on_key(key(KeyCode::Esc));
+        assert_eq!(model.workflows.level, WfLevel::Agents);
+        model.on_key(key(KeyCode::Esc));
+        assert_eq!(model.workflows.level, WfLevel::Phases);
+        model.on_key(key(KeyCode::Esc));
+        assert_eq!(model.workflows.level, WfLevel::Runs);
+        model.on_key(key(KeyCode::Esc));
+        assert!(!model.workflows.open);
+    }
+
+    #[test]
+    fn filter_cycles_and_clamps_the_selection() {
+        let mut model = with_workflows();
+        model.on_key(key(KeyCode::Enter));
+        model.on_key(key(KeyCode::Enter));
+        assert_eq!(model.workflows.agents().len(), 3);
+        model.on_key(key(KeyCode::Char('f')));
+        assert_eq!(model.workflows.filter, 1);
+        // "running" filter keeps all three; cycle to "queued" keeps none.
+        assert_eq!(model.workflows.agents().len(), 3);
+        model.on_key(key(KeyCode::Char('f')));
+        assert_eq!(model.workflows.agents().len(), 0);
+    }
+
+    #[test]
+    fn progress_line_shows_only_active_runs() {
+        let mut model = with_sessions(&[("a", "idle")]);
+        assert!(model.workflow_progress_line().is_none());
+        model.set_workflow_runs(vec![wf_run("r1", "triage", "done", 1)]);
+        assert!(model.workflow_progress_line().is_none());
+        model.set_workflow_runs(vec![wf_run("r1", "triage", "running", 2)]);
+        let line = model.workflow_progress_line().unwrap();
+        assert!(line.contains("triage"), "{line}");
+        assert!(line.contains("0/2"), "{line}");
     }
 
     #[test]

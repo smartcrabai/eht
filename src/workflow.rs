@@ -4,6 +4,7 @@
 //! stall/schema retries, order-and-prompt resume matching, and pre-run user
 //! approval. Large workflow warning threshold at 25 agents.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -318,9 +319,11 @@ impl WorkflowSlots {
     }
 }
 
-/// One agent task in, the report text out.
-pub(crate) type AgentRunner =
-    Arc<dyn Fn(&str, Option<&str>, Duration) -> Result<String, String> + Send + Sync>;
+/// One agent task in, the report text out. The last argument polls
+/// cancellation: turn cancel, run stop, or this agent's own stop/restart.
+pub(crate) type AgentRunner = Arc<
+    dyn Fn(&str, Option<&str>, Duration, &dyn Fn() -> bool) -> Result<String, String> + Send + Sync,
+>;
 
 /// The replay lookup: outer `Some` means a saved record matched, the inner
 /// `Option` is the record's own nullable result.
@@ -328,6 +331,309 @@ type ReplayHit = Option<Option<String>>;
 
 /// Transcript event sink: event name plus payload.
 pub(crate) type EventEmitter = Arc<dyn Fn(&str, Value) + Send + Sync>;
+
+/// Run status shown in the `/workflows` view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub enum WorkflowRunStatus {
+    /// Agents are dispatching or running.
+    Running,
+    /// No new agents start; in-flight agents finish.
+    Paused,
+    /// The run was stopped by the user or a cancelled turn.
+    Stopped,
+    /// The script threw before completing.
+    Failed,
+    /// The script completed.
+    Done,
+}
+
+impl WorkflowRunStatus {
+    /// Wire label for the view.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Paused => "paused",
+            Self::Stopped => "stopped",
+            Self::Failed => "failed",
+            Self::Done => "done",
+        }
+    }
+}
+
+/// Agent status shown in the `/workflows` view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+pub enum WorkflowAgentStatus {
+    /// Dispatched, waiting for a concurrency slot.
+    Queued,
+    /// A child session is running.
+    Running,
+    /// Finished with a result.
+    Done,
+    /// Exhausted retries or hit an unrecoverable error.
+    Failed,
+    /// Stopped by the user.
+    Stopped,
+}
+
+impl WorkflowAgentStatus {
+    /// Wire label for the view.
+    #[must_use]
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::Running => "running",
+            Self::Done => "done",
+            Self::Failed => "failed",
+            Self::Stopped => "stopped",
+        }
+    }
+}
+
+/// Per-agent user controls, shared with the worker thread.
+#[derive(Debug, Default)]
+pub(crate) struct AgentControl {
+    /// Stop this agent for good: cancel the in-flight attempt, no retry.
+    pub cancel: std::sync::atomic::AtomicBool,
+    /// Cancel the in-flight attempt and run it again without consuming the
+    /// retry budget.
+    pub restart: std::sync::atomic::AtomicBool,
+}
+
+/// The cap for a stored agent result, mirroring the subagent report bound.
+const AGENT_RESULT_CAP: usize = 32 * 1024;
+
+/// One agent row of the `/workflows` view.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct WorkflowAgentView {
+    /// Dispatch order within the run.
+    pub seq: usize,
+    /// The `phase()` title active at dispatch, if any.
+    pub phase: Option<String>,
+    /// The agent's label option, if any.
+    pub label: Option<String>,
+    /// The full prompt.
+    pub prompt: String,
+    /// Current status label.
+    pub status: String,
+    /// Attempts so far.
+    pub attempts: u32,
+    /// The result text when done (capped).
+    pub result: Option<String>,
+    /// The last error when failed or stopped.
+    pub error: Option<String>,
+}
+
+pub(crate) struct WorkflowAgentEntry {
+    /// Dispatch order within the run.
+    pub seq: usize,
+    /// The `phase()` title active at dispatch.
+    pub phase: Option<String>,
+    /// The agent's label option.
+    pub label: Option<String>,
+    /// The full prompt.
+    pub prompt: String,
+    /// Live status.
+    pub status: WorkflowAgentStatus,
+    /// Attempts so far.
+    pub attempts: u32,
+    /// The result text when done.
+    pub result: Option<String>,
+    /// The last error.
+    pub error: Option<String>,
+    /// User controls shared with the worker.
+    pub control: Arc<AgentControl>,
+}
+
+impl WorkflowAgentEntry {
+    fn view(&self) -> WorkflowAgentView {
+        WorkflowAgentView {
+            seq: self.seq,
+            phase: self.phase.clone(),
+            label: self.label.clone(),
+            prompt: self.prompt.clone(),
+            status: self.status.label().to_string(),
+            attempts: self.attempts,
+            result: self.result.clone(),
+            error: self.error.clone(),
+        }
+    }
+}
+
+/// One run row of the `/workflows` view.
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct WorkflowRunView {
+    /// The run id.
+    pub id: String,
+    /// The workflow name.
+    pub name: String,
+    /// Current status label.
+    pub status: String,
+    /// Agents in dispatch order.
+    pub agents: Vec<WorkflowAgentView>,
+    /// The final outcome text when finished.
+    pub outcome: Option<String>,
+    /// Phase titles in first-use order.
+    pub phases: Vec<String>,
+}
+
+/// One workflow run's live state, shared between the engine threads, the
+/// app, and the TUI snapshot.
+pub struct WorkflowRun {
+    /// Unique id for control operations.
+    pub id: String,
+    /// The workflow name.
+    pub name: String,
+    /// The validated script source, for `s` save and resume re-runs.
+    pub script: String,
+    /// The original script arguments, for resume re-runs.
+    pub args: Value,
+    /// The workspace agents run in.
+    pub workspace: PathBuf,
+    /// The session the run belongs to.
+    pub session_id: String,
+    /// Pause: no new agent dispatches while set.
+    pub pause: std::sync::atomic::AtomicBool,
+    /// Stop: the whole run unwinds.
+    pub stop: std::sync::atomic::AtomicBool,
+    status: Mutex<WorkflowRunStatus>,
+    agents: Mutex<Vec<WorkflowAgentEntry>>,
+    /// The `phase()` title currently in effect, set from the JS thread.
+    current_phase: Mutex<Option<String>>,
+    /// Phase titles in first-use order.
+    phases: Mutex<Vec<String>>,
+    /// The final outcome text when finished.
+    outcome: Mutex<Option<String>>,
+}
+
+impl WorkflowRun {
+    /// A new run in the running state.
+    #[must_use]
+    pub(crate) fn new(
+        id: String,
+        name: String,
+        script: String,
+        args: Value,
+        workspace: PathBuf,
+        session_id: String,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            id,
+            name,
+            script,
+            args,
+            workspace,
+            session_id,
+            pause: std::sync::atomic::AtomicBool::new(false),
+            stop: std::sync::atomic::AtomicBool::new(false),
+            status: Mutex::new(WorkflowRunStatus::Running),
+            agents: Mutex::new(Vec::new()),
+            current_phase: Mutex::new(None),
+            phases: Mutex::new(Vec::new()),
+            outcome: Mutex::new(None),
+        })
+    }
+
+    /// The run status right now.
+    pub(crate) fn status(&self) -> WorkflowRunStatus {
+        *lock(&self.status)
+    }
+
+    /// Set the run status.
+    pub(crate) fn set_status(&self, status: WorkflowRunStatus) {
+        *lock(&self.status) = status;
+    }
+
+    /// The script's current `phase()` title.
+    pub(crate) fn phase(&self) -> Option<String> {
+        lock(&self.current_phase).clone()
+    }
+
+    /// Record a `phase()` call.
+    pub(crate) fn set_phase(&self, title: &str) {
+        *lock(&self.current_phase) = Some(title.to_string());
+        let mut phases = lock(&self.phases);
+        if !phases.iter().any(|known| known == title) {
+            phases.push(title.to_string());
+        }
+    }
+
+    /// Register a dispatched agent; returns its control handle.
+    pub(crate) fn register_agent(
+        &self,
+        seq: usize,
+        prompt: &str,
+        label: Option<String>,
+    ) -> Arc<AgentControl> {
+        let control = Arc::new(AgentControl::default());
+        let entry = WorkflowAgentEntry {
+            seq,
+            phase: self.phase(),
+            label,
+            prompt: prompt.to_string(),
+            status: WorkflowAgentStatus::Queued,
+            attempts: 0,
+            result: None,
+            error: None,
+            control: Arc::clone(&control),
+        };
+        // A resumed run re-dispatches positions the first pass already
+        // registered: replace the stale row instead of duplicating it.
+        let mut agents = lock(&self.agents);
+        match agents.iter_mut().find(|existing| existing.seq == seq) {
+            Some(existing) => *existing = entry,
+            None => agents.push(entry),
+        }
+        drop(agents);
+        control
+    }
+
+    /// Update one agent's entry.
+    pub(crate) fn update_agent(&self, seq: usize, update: impl FnOnce(&mut WorkflowAgentEntry)) {
+        if let Some(entry) = lock(&self.agents).iter_mut().find(|entry| entry.seq == seq) {
+            update(entry);
+        }
+    }
+
+    /// One agent's control handle, for stop/restart operations.
+    pub(crate) fn agent_control(&self, seq: usize) -> Option<Arc<AgentControl>> {
+        lock(&self.agents)
+            .iter()
+            .find(|entry| entry.seq == seq)
+            .map(|entry| Arc::clone(&entry.control))
+    }
+
+    /// Record the final outcome.
+    pub(crate) fn finish(&self, status: WorkflowRunStatus, outcome: String) {
+        self.set_status(status);
+        *lock(&self.outcome) = Some(outcome);
+    }
+
+    /// A snapshot for the TUI.
+    #[must_use]
+    pub fn view(&self) -> WorkflowRunView {
+        WorkflowRunView {
+            id: self.id.clone(),
+            name: self.name.clone(),
+            status: self.status().label().to_string(),
+            agents: lock(&self.agents)
+                .iter()
+                .map(WorkflowAgentEntry::view)
+                .collect(),
+            outcome: lock(&self.outcome).clone(),
+            phases: lock(&self.phases).clone(),
+        }
+    }
+}
+
+/// Every known run, oldest first insertion order not guaranteed.
+pub(crate) type WorkflowRegistry = Arc<Mutex<HashMap<String, Arc<WorkflowRun>>>>;
+
+/// Snapshot every run for the TUI.
+#[must_use]
+pub(crate) fn registry_views(registry: &WorkflowRegistry) -> Vec<WorkflowRunView> {
+    lock(registry).values().map(|run| run.view()).collect()
+}
 
 /// What the engine needs from the app: child session runner and event sink.
 pub struct WorkflowContext {
@@ -339,6 +645,8 @@ pub struct WorkflowContext {
     pub run_agent: AgentRunner,
     /// Progress events for the transcript.
     pub emit: EventEmitter,
+    /// The run's live state for the `/workflows` view.
+    pub run: Arc<WorkflowRun>,
 }
 
 /// The run summary: counts and the final script result.
@@ -392,6 +700,7 @@ fn run_one_attempt(
     context: &WorkflowContext,
     prompt: &str,
     options: &AgentOptions,
+    cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Result<String, String> {
     let effective_prompt = match &options.schema {
         Some(schema) => format!(
@@ -399,7 +708,12 @@ fn run_one_attempt(
         ),
         None => prompt.to_string(),
     };
-    let text = (context.run_agent)(&effective_prompt, options.model.as_deref(), options.stall)?;
+    let text = (context.run_agent)(
+        &effective_prompt,
+        options.model.as_deref(),
+        options.stall,
+        cancelled,
+    )?;
     if let Some(schema) = &options.schema {
         let parsed: Value = serde_json::from_str(text.trim())
             .map_err(|e| format!("agent answer is not JSON: {e}"))?;
@@ -427,6 +741,12 @@ pub(crate) fn run_agent_call(
     opts: &Value,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Option<String> {
+    use std::sync::atomic::Ordering as AtomicOrdering;
+    let run = &context.run;
+    let label = opts
+        .get("label")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     if cancelled() {
         return None;
     }
@@ -437,43 +757,109 @@ pub(crate) fn run_agent_call(
         );
         return None;
     }
+    let control = run.register_agent(seq, prompt, label.clone());
+    // The agent's own stop counts as cancellation everywhere before its
+    // first attempt starts.
+    let gone = || cancelled() || control.cancel.load(AtomicOrdering::Relaxed);
+    // The pause gate: no new agents start while the run is paused; threads
+    // already inside an attempt finish normally.
+    while run.pause.load(AtomicOrdering::Relaxed) && !gone() {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    if gone() {
+        run.update_agent(seq, |entry| {
+            entry.status = WorkflowAgentStatus::Stopped;
+        });
+        return None;
+    }
     if let Some(replayed) = lock(ledger).lookup(seq, prompt) {
+        run.update_agent(seq, |entry| {
+            entry.status = WorkflowAgentStatus::Done;
+            entry.result = replayed
+                .clone()
+                .map(|text| text.chars().take(AGENT_RESULT_CAP).collect());
+        });
         (context.emit)("workflow.agent", json!({"seq": seq, "replayed": true}));
         return replayed;
     }
-    let label = opts
-        .get("label")
-        .and_then(Value::as_str)
-        .map(str::to_string);
     let options = match parse_agent_options(opts) {
         Ok(options) => options,
         Err(error) => {
+            run.update_agent(seq, |entry| {
+                entry.status = WorkflowAgentStatus::Failed;
+                entry.error = Some(error.clone());
+            });
             (context.emit)("workflow.error", json!({"message": error}));
             return None;
         }
     };
-    if slots.acquire(cancelled).is_err() {
+    if slots.acquire(&gone).is_err() {
+        run.update_agent(seq, |entry| {
+            entry.status = WorkflowAgentStatus::Stopped;
+        });
         return None;
     }
     let _guard = SlotGuard(slots);
     let mut outcome = None;
-    for attempt in 1..=5_u32 {
-        if cancelled() {
+    let mut failures = 0_u32;
+    let mut last_error = String::new();
+    loop {
+        if cancelled() || control.cancel.load(AtomicOrdering::Relaxed) || failures >= 5 {
             break;
         }
-        match run_one_attempt(context, prompt, &options) {
+        let attempt_cancelled = || {
+            cancelled()
+                || control.cancel.load(AtomicOrdering::Relaxed)
+                || control.restart.load(AtomicOrdering::Relaxed)
+        };
+        run.update_agent(seq, |entry| {
+            entry.status = WorkflowAgentStatus::Running;
+            entry.attempts += 1;
+        });
+        match run_one_attempt(context, prompt, &options, &attempt_cancelled) {
             Ok(text) => {
                 outcome = Some(text);
                 break;
             }
             Err(error) => {
+                if control.restart.swap(false, AtomicOrdering::Relaxed) {
+                    // A user restart cancels the attempt but reruns fresh:
+                    // it never consumes the retry budget.
+                    (context.emit)(
+                        "workflow.agent",
+                        json!({"seq": seq, "restarted": true, "label": label}),
+                    );
+                    continue;
+                }
+                if control.cancel.load(AtomicOrdering::Relaxed) || cancelled() {
+                    last_error = error;
+                    break;
+                }
+                failures += 1;
+                last_error.clone_from(&error);
                 (context.emit)(
                     "workflow.agent",
-                    json!({"seq": seq, "attempt": attempt, "retry": error, "label": label}),
+                    json!({"seq": seq, "attempt": failures, "retry": error, "label": label}),
                 );
             }
         }
     }
+    let stopped =
+        outcome.is_none() && (control.cancel.load(AtomicOrdering::Relaxed) || cancelled());
+    run.update_agent(seq, |entry| {
+        if let Some(text) = &outcome {
+            entry.status = WorkflowAgentStatus::Done;
+            entry.result = Some(text.chars().take(AGENT_RESULT_CAP).collect());
+        } else if stopped {
+            entry.status = WorkflowAgentStatus::Stopped;
+            if !last_error.is_empty() {
+                entry.error = Some(last_error.clone());
+            }
+        } else {
+            entry.status = WorkflowAgentStatus::Failed;
+            entry.error = Some(last_error.clone());
+        }
+    });
     lock(ledger).record(seq, prompt, outcome.clone());
     outcome
 }
@@ -579,6 +965,12 @@ pub(crate) fn run_script(
     let counter = Arc::new(AtomicUsize::new(0));
     let slots = Arc::new(WorkflowSlots::new(limits.concurrency));
     let context = Arc::new(context);
+    let cancelled = {
+        let outer = cancelled;
+        let run = Arc::clone(&context.run);
+        Arc::new(move || outer() || run.stop.load(std::sync::atomic::Ordering::Relaxed))
+            as Arc<dyn Fn() -> bool + Send + Sync>
+    };
 
     let handle = std::thread::Builder::new()
         .name("eht-workflow".to_string())
@@ -664,6 +1056,7 @@ pub(crate) fn run_script(
                             .set(
                                 "phase",
                                 Func::from(move |title: String| {
+                                    emit_phase.run.set_phase(&title);
                                     (emit_phase.emit)("workflow.phase", json!({"title": title}));
                                 }),
                             )
@@ -751,6 +1144,7 @@ pub(crate) fn run_script(
                     .len()
                     .saturating_sub(agents_dispatched)
                     .min(agents_dispatched);
+                let failed = outcome.is_err();
                 let outcome_text = match outcome {
                     Ok(text) => text,
                     Err(error) => {
@@ -758,6 +1152,14 @@ pub(crate) fn run_script(
                         error
                     }
                 };
+                let final_status = if (cancelled)() {
+                    crate::workflow::WorkflowRunStatus::Stopped
+                } else if failed {
+                    crate::workflow::WorkflowRunStatus::Failed
+                } else {
+                    crate::workflow::WorkflowRunStatus::Done
+                };
+                context.run.finish(final_status, outcome_text.clone());
                 Ok(WorkflowReport {
                     agents_dispatched,
                     agents_replayed,
@@ -795,19 +1197,32 @@ fn ctx_json_parse<'js>(ctx: &rquickjs::Ctx<'js>, value: &Value) -> rquickjs::Val
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_run() -> Arc<WorkflowRun> {
+        WorkflowRun::new(
+            "test-run".to_string(),
+            "t".to_string(),
+            String::new(),
+            json!({}),
+            PathBuf::from("/tmp"),
+            "test-session".to_string(),
+        )
+    }
 
     fn test_context(delay_ms: u64) -> WorkflowContext {
         WorkflowContext {
             workspace: PathBuf::from("/tmp"),
             state_dir: tempfile::tempdir().unwrap().keep(),
-            run_agent: Arc::new(move |prompt, _model, _stall| {
+            run_agent: Arc::new(move |prompt, _model, _stall, _cancelled| {
                 std::thread::sleep(Duration::from_millis(delay_ms));
                 Ok(format!("answer to {prompt}"))
             }),
             emit: Arc::new(|_event, _payload| {}),
+            run: test_run(),
         }
     }
 
@@ -910,7 +1325,7 @@ mod tests {
         let context = WorkflowContext {
             workspace: PathBuf::from("/tmp"),
             state_dir: tempfile::tempdir().unwrap().keep(),
-            run_agent: Arc::new(move |_prompt, _model, _stall| {
+            run_agent: Arc::new(move |_prompt, _model, _stall, _cancelled| {
                 // First answer fails the schema, second passes.
                 if calls2.fetch_add(1, Ordering::Relaxed) == 0 {
                     Ok("not json".to_string())
@@ -919,6 +1334,7 @@ mod tests {
                 }
             }),
             emit: Arc::new(|_event, _payload| {}),
+            run: test_run(),
         };
         let script = format!(
             "{META}\nconst r = await agent('structured', {{ schema: {{ type: 'object', properties: {{ x: {{ type: 'integer' }} }}, required: ['x'] }} }});\nreturn r;"
@@ -933,14 +1349,211 @@ mod tests {
         let context = WorkflowContext {
             workspace: PathBuf::from("/tmp"),
             state_dir: tempfile::tempdir().unwrap().keep(),
-            run_agent: Arc::new(|_prompt, _model, _stall| Err("child exploded".to_string())),
+            run_agent: Arc::new(|_prompt, _model, _stall, _cancelled| {
+                Err("child exploded".to_string())
+            }),
             emit: Arc::new(|_event, _payload| {}),
+            run: test_run(),
         };
         let script = format!(
             "{META}\nconst r = await agent('doomed');\nreturn r === null ? 'was-null' : 'was-not';"
         );
         let report = run(&script, context).unwrap();
         assert!(report.outcome.contains("was-null"), "{}", report.outcome);
+    }
+
+    /// Run the engine on its own thread so the test can operate the controls.
+    fn run_in_background(
+        script: &str,
+        context: WorkflowContext,
+    ) -> std::thread::JoinHandle<Result<WorkflowReport, String>> {
+        let script = script.to_string();
+        std::thread::spawn(move || run(&script, context))
+    }
+
+    fn wait_for(condition: impl Fn() -> bool) -> bool {
+        for _ in 0..100 {
+            if condition() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        condition()
+    }
+
+    #[test]
+    fn pause_blocks_new_dispatches_until_resumed() {
+        let run_handle = test_run();
+        let started = Arc::new(AtomicUsize::new(0));
+        let started2 = Arc::clone(&started);
+        let context = WorkflowContext {
+            workspace: PathBuf::from("/tmp"),
+            state_dir: tempfile::tempdir().unwrap().keep(),
+            run_agent: Arc::new(move |prompt, _model, _stall, _cancelled| {
+                started2.fetch_add(1, Ordering::Relaxed);
+                Ok(format!("answer to {prompt}"))
+            }),
+            emit: Arc::new(|_event, _payload| {}),
+            run: Arc::clone(&run_handle),
+        };
+        let script = format!(
+            "{META}\nconst a = await agent('first');\nconst b = await agent('second');\nreturn b;"
+        );
+        // Pause before anything starts: the first agent must not dispatch.
+        run_handle.pause.store(true, Ordering::Relaxed);
+        run_handle.set_status(WorkflowRunStatus::Paused);
+        let engine = run_in_background(&script, context);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(
+            started.load(Ordering::Relaxed),
+            0,
+            "no agent may dispatch while paused"
+        );
+        run_handle.pause.store(false, Ordering::Relaxed);
+        run_handle.set_status(WorkflowRunStatus::Running);
+        let report = engine.join().unwrap().unwrap();
+        assert!(report.outcome.contains("second"), "{}", report.outcome);
+        assert_eq!(started.load(Ordering::Relaxed), 2);
+        assert_eq!(run_handle.status(), WorkflowRunStatus::Done);
+        let view = run_handle.view();
+        assert!(
+            view.agents.iter().all(|agent| agent.status == "done"),
+            "{:?}",
+            view.agents
+                .iter()
+                .map(|a| a.status.clone())
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn stop_agent_cancels_without_retrying() {
+        let run_handle = test_run();
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let attempts2 = Arc::clone(&attempts);
+        let context = WorkflowContext {
+            workspace: PathBuf::from("/tmp"),
+            state_dir: tempfile::tempdir().unwrap().keep(),
+            run_agent: Arc::new(move |_prompt, _model, _stall, cancelled| {
+                attempts2.fetch_add(1, Ordering::Relaxed);
+                // The child blocks until its cancellation closure fires,
+                // exactly like the SDK-driven child session.
+                while !cancelled() {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err("cancelled".to_string())
+            }),
+            emit: Arc::new(|_event, _payload| {}),
+            run: Arc::clone(&run_handle),
+        };
+        let script = format!(
+            "{META}\nconst r = await agent('doomed');\nreturn r === null ? 'null' : 'not';"
+        );
+        let engine = run_in_background(&script, context);
+        assert!(wait_for(|| attempts.load(Ordering::Relaxed) >= 1));
+        let control = run_handle.agent_control(0).expect("agent registered");
+        control.cancel.store(true, Ordering::Relaxed);
+        let report = engine.join().unwrap().unwrap();
+        assert!(report.outcome.contains("null"), "{}", report.outcome);
+        assert_eq!(
+            attempts.load(Ordering::Relaxed),
+            1,
+            "a stopped agent must never retry"
+        );
+        let view = run_handle.view();
+        assert_eq!(view.agents[0].status, "stopped");
+    }
+
+    #[test]
+    fn restart_agent_reruns_without_consuming_retry_budget() {
+        let run_handle = test_run();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls2 = Arc::clone(&calls);
+        let context = WorkflowContext {
+            workspace: PathBuf::from("/tmp"),
+            state_dir: tempfile::tempdir().unwrap().keep(),
+            run_agent: Arc::new(move |_prompt, _model, _stall, cancelled| {
+                let call = calls2.fetch_add(1, Ordering::Relaxed);
+                if call == 0 {
+                    // The first attempt blocks until the restart cancels it.
+                    while !cancelled() {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    return Err("cancelled for restart".to_string());
+                }
+                Ok("fresh answer".to_string())
+            }),
+            emit: Arc::new(|_event, _payload| {}),
+            run: Arc::clone(&run_handle),
+        };
+        let script = format!("{META}\nconst r = await agent('flaky');\nreturn r;");
+        let engine = run_in_background(&script, context);
+        assert!(wait_for(|| calls.load(Ordering::Relaxed) >= 1));
+        let control = run_handle.agent_control(0).expect("agent registered");
+        control.restart.store(true, Ordering::Relaxed);
+        let report = engine.join().unwrap().unwrap();
+        assert!(
+            report.outcome.contains("fresh answer"),
+            "{}",
+            report.outcome
+        );
+        let view = run_handle.view();
+        assert_eq!(view.agents[0].status, "done");
+        assert_eq!(
+            view.agents[0].attempts, 2,
+            "the restart ran one fresh attempt"
+        );
+    }
+
+    #[test]
+    fn stop_run_unwinds_the_script() {
+        let run_handle = test_run();
+        let context = WorkflowContext {
+            workspace: PathBuf::from("/tmp"),
+            state_dir: tempfile::tempdir().unwrap().keep(),
+            run_agent: Arc::new(move |_prompt, _model, _stall, cancelled| {
+                while !cancelled() {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err("cancelled".to_string())
+            }),
+            emit: Arc::new(|_event, _payload| {}),
+            run: Arc::clone(&run_handle),
+        };
+        let script = format!("{META}\nconst r = await agent('blocking');\nreturn r;");
+        let engine = run_in_background(&script, context);
+        assert!(wait_for(|| {
+            run_handle
+                .view()
+                .agents
+                .first()
+                .is_some_and(|agent| agent.status == "running")
+        }));
+        run_handle.stop.store(true, Ordering::Relaxed);
+        let report = engine.join().unwrap().unwrap();
+        // The script completes with null because the agent never resolves a
+        // value; the run is marked stopped either way.
+        assert_eq!(
+            run_handle.status(),
+            WorkflowRunStatus::Stopped,
+            "{}",
+            report.outcome
+        );
+    }
+
+    #[test]
+    fn phase_titles_group_agents_in_the_view() {
+        let context = test_context(0);
+        let run_handle = Arc::clone(&context.run);
+        let script = format!(
+            "{META}\nphase('scan');\nconst a = await agent('in-scan');\nphase('fix');\nconst b = await agent('in-fix');\nreturn 'done';"
+        );
+        let report = run(&script, context).unwrap();
+        assert!(report.outcome.contains("done"), "{}", report.outcome);
+        let view = run_handle.view();
+        assert_eq!(view.phases, vec!["scan".to_string(), "fix".to_string()]);
+        assert_eq!(view.agents[0].phase.as_deref(), Some("scan"));
+        assert_eq!(view.agents[1].phase.as_deref(), Some("fix"));
     }
 
     #[test]
@@ -951,11 +1564,12 @@ mod tests {
         let make_context = |calls: Arc<AtomicUsize>| WorkflowContext {
             workspace: PathBuf::from("/tmp"),
             state_dir: state_dir.clone(),
-            run_agent: Arc::new(move |prompt, _model, _stall| {
+            run_agent: Arc::new(move |prompt, _model, _stall, _cancelled| {
                 calls.fetch_add(1, Ordering::Relaxed);
                 Ok(format!("answer to {prompt}"))
             }),
             emit: Arc::new(|_event, _payload| {}),
+            run: test_run(),
         };
         let script = format!("{META}\nconst r = await agent('same prompt');\nreturn r;");
         let first = run(&script, make_context(Arc::clone(&calls))).unwrap();

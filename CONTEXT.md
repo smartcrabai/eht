@@ -3,7 +3,14 @@
 A terminal UI. It operates the coding agent jcode and provides its own UX,
 including HTML generation, questions, and Plan Mode.
 
-## Language
+## SKILL.state
+
+仕様 P（不変）・状態 Σ・観測 O だけをモデルに渡す長時間実行プロトコル
+（arXiv:2608.26263、ADR-0017）。1 ステップ = 1 jcode ターン。ターン末は
+`eht_state_update` で RFC 7396 patch と status（continue/done/blocked）を
+返す。検証を通らない patch は Σ を変えない。履歴はステップごとに消去する。
+
+# Language
 
 **Provider**: A jcode provider reported as authenticated by
 `jcode --no-update auth status --json`. The SDK's provider catalog is not an

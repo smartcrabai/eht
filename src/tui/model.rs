@@ -157,34 +157,8 @@ impl Model {
     /// backend owns the contract and a bad frame must not take the UI down.
     pub fn apply_event(&mut self, event: &str, payload: &Value) {
         match event {
-            "sessions" => {
-                let Some(sessions) = payload
-                    .get("sessions")
-                    .and_then(|s| Vec::<SessionView>::deserialize(s).ok())
-                else {
-                    return;
-                };
-                let focused = self
-                    .pending_select
-                    .take()
-                    .or_else(|| self.current().map(|s| s.id.clone()));
-                self.sessions = sessions;
-                self.selected = focused
-                    .and_then(|id| self.sessions.iter().position(|s| s.id == id))
-                    .unwrap_or(0);
-            }
-            "stream" => {
-                let (Some(session_ref), Some(category), Some(text)) = (
-                    payload.get("sessionRef").and_then(Value::as_str),
-                    payload
-                        .get("category")
-                        .and_then(|c| VisibilityCategory::deserialize(c).ok()),
-                    payload.get("text").and_then(Value::as_str),
-                ) else {
-                    return;
-                };
-                self.push(session_ref, EntryKind::Output(category), text);
-            }
+            "sessions" => self.apply_sessions(payload),
+            "stream" => self.apply_stream(payload),
             "tool.question" => {
                 if let Ok(question) = QuestionView::deserialize(payload)
                     && !self
@@ -245,6 +219,21 @@ impl Model {
                     .join("\n\n");
                 self.push(session_ref, EntryKind::Card, &text);
             }
+            "skill.state" => {
+                let Some(session_ref) = payload.get("sessionRef").and_then(Value::as_str) else {
+                    return;
+                };
+                let phase = payload.get("phase").and_then(Value::as_str).unwrap_or("");
+                let steps = payload.get("steps").and_then(Value::as_u64).unwrap_or(0);
+                // Per-step events are progress noise; only terminal states
+                // earn a transcript entry.
+                let text = match phase {
+                    "done" => format!("SKILL.state: done after {steps} steps"),
+                    "blocked" => format!("SKILL.state: blocked after {steps} steps"),
+                    _ => return,
+                };
+                self.push(session_ref, EntryKind::Card, &text);
+            }
             "plan.mode" => {
                 if let (Some(id), Some(active)) = (
                     payload.get("sessionId").and_then(Value::as_str),
@@ -255,6 +244,36 @@ impl Model {
             }
             _ => {}
         }
+    }
+
+    fn apply_sessions(&mut self, payload: &Value) {
+        let Some(sessions) = payload
+            .get("sessions")
+            .and_then(|s| Vec::<SessionView>::deserialize(s).ok())
+        else {
+            return;
+        };
+        let focused = self
+            .pending_select
+            .take()
+            .or_else(|| self.current().map(|s| s.id.clone()));
+        self.sessions = sessions;
+        self.selected = focused
+            .and_then(|id| self.sessions.iter().position(|s| s.id == id))
+            .unwrap_or(0);
+    }
+
+    fn apply_stream(&mut self, payload: &Value) {
+        let (Some(session_ref), Some(category), Some(text)) = (
+            payload.get("sessionRef").and_then(Value::as_str),
+            payload
+                .get("category")
+                .and_then(|c| VisibilityCategory::deserialize(c).ok()),
+            payload.get("text").and_then(Value::as_str),
+        ) else {
+            return;
+        };
+        self.push(session_ref, EntryKind::Output(category), text);
     }
 
     fn record_card_url(&mut self, session_ref: &str, payload: &Value) {

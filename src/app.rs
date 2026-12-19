@@ -29,6 +29,7 @@ use crate::event::{StreamChunk, TurnAccumulator};
 use crate::jcode;
 use crate::plan_mode::{self, PlanDecision, PlanModeResult};
 use crate::session::{SessionStore, WorkspaceStore};
+use crate::skill_state::{RunPhase, RunState, SkillStore, StepStatus, coding_spec, step_prompt};
 use crate::tools::{self, EhtTool, Question};
 use crate::types::{
     AUTO_PROVIDER, CapabilityFlags, GridBlock, JCODE_CAPABILITIES, ProviderId, ReasoningEffort,
@@ -255,6 +256,13 @@ impl RunControl {
         Ok(true)
     }
 
+    /// Send the next SKILL.state step after a `TurnDone`: the SDK turn is
+    /// over, so the one-message-per-turn guard is lifted before resending.
+    fn send_step(&self, prompt: &str) -> Result<bool> {
+        lock(&self.state).message = MessageState::NotSent;
+        self.send_message(prompt)
+    }
+
     fn cancel(&self) {
         let request = {
             let mut state = lock(&self.state);
@@ -346,6 +354,8 @@ struct Inner {
     config_dir: Option<PathBuf>,
     /// Lazily started terminal-browser page server; `None` when it cannot bind.
     browser_once: std::sync::OnceLock<Option<Arc<BrowserServer>>>,
+    /// Active SKILL.state runs by Session id.
+    skill_runs: Mutex<HashMap<String, Arc<RunState>>>,
     sessions: SessionStore,
     workspaces: WorkspaceStore,
     pending: Mutex<HashMap<String, PendingQuestion>>,
@@ -381,6 +391,101 @@ fn require_session_tools(client: &JcodeClient) -> Result<()> {
 }
 
 impl Inner {
+    fn emit_skill_state(&self, session_id: &str, run: &RunState) {
+        let phase = *lock(&run.phase);
+        self.sink.emit(
+            "skill.state",
+            json!({
+                "sessionId": session_id,
+                "sessionRef": self.session_ref(session_id),
+                "phase": match phase {
+                    RunPhase::Active => "active",
+                    RunPhase::Done => "done",
+                    RunPhase::Blocked => "blocked",
+                },
+                "steps": run.steps.load(Ordering::Relaxed),
+            }),
+        );
+    }
+
+    /// SKILL.state stepping at a turn's `Done` chunk. Returns true when the
+    /// pump must keep going: a nudge for a missing update, or the cleared
+    /// next step carrying only (P, Sigma, O).
+    fn skill_step(
+        &self,
+        session_id: &str,
+        control: &RunControl,
+        client: &JcodeClient,
+        native_ref: &str,
+        turn_text: &str,
+    ) -> bool {
+        let Some(run) = lock(&self.skill_runs).get(session_id).cloned() else {
+            return false;
+        };
+        if *lock(&run.phase) != RunPhase::Active {
+            return false;
+        }
+        let updated = *lock(&run.updated_this_turn);
+        if !updated {
+            let retries = run.retries.fetch_add(1, Ordering::Relaxed) + 1;
+            if retries >= crate::skill_state::MAX_RETRIES {
+                *lock(&run.phase) = RunPhase::Blocked;
+                self.emit_skill_state(session_id, &run);
+                return false;
+            }
+            return control
+                .send_step(
+                    "You ended the turn without calling eht_state_update. Call it now with a valid state_patch and status.",
+                )
+                .unwrap_or(false);
+        }
+        *lock(&run.updated_this_turn) = false;
+        let status = lock(&run.last_status)
+            .take()
+            .unwrap_or(StepStatus::Continue);
+        match status {
+            StepStatus::Done => {
+                *lock(&run.phase) = RunPhase::Done;
+                self.emit_skill_state(session_id, &run);
+                false
+            }
+            StepStatus::Blocked => {
+                *lock(&run.phase) = RunPhase::Blocked;
+                self.emit_skill_state(session_id, &run);
+                false
+            }
+            StepStatus::Continue => {
+                let steps = run.steps.fetch_add(1, Ordering::Relaxed) + 1;
+                if steps >= crate::skill_state::MAX_STEPS {
+                    *lock(&run.phase) = RunPhase::Blocked;
+                    self.emit_skill_state(session_id, &run);
+                    return false;
+                }
+                // Reasoning is discarded before the next step: only the fresh
+                // (P, Sigma, O) triple is ever sent.
+                if let Err(error) = client.clear(native_ref) {
+                    tracing::error!(%error, "could not clear the SDK history for a skill step");
+                    *lock(&run.phase) = RunPhase::Blocked;
+                    self.emit_skill_state(session_id, &run);
+                    return false;
+                }
+                let state = match run.store.state() {
+                    Ok(state) => state,
+                    Err(error) => {
+                        tracing::error!(%error, "could not read the skill state");
+                        *lock(&run.phase) = RunPhase::Blocked;
+                        self.emit_skill_state(session_id, &run);
+                        return false;
+                    }
+                };
+                let observation = format!("Final response of the previous turn:\n{turn_text}");
+                let prompt = step_prompt(run.store.spec(), &state, &observation);
+                self.emit_skill_state(session_id, &run);
+                control.send_step(&prompt).unwrap_or(false)
+            }
+        }
+    }
+
     /// Shared by the TUI action and the terminal-browser POST handler.
     fn answer_question(&self, request_id: &str, answer: &str) -> Result<(), String> {
         let pending = lock(&self.pending).get(request_id).cloned();
@@ -729,6 +834,13 @@ impl Inner {
                             }),
                         );
                     }
+                    if self.skill_step(session_id, control, client, native_ref, &text) {
+                        // The accumulator is terminal after Done; the next
+                        // step's events start a fresh one.
+                        accumulator = TurnAccumulator::default();
+                        emitted_user_output = false;
+                        continue;
+                    }
                     match self.finish_turn(session_id, turn, SessionStatus::Idle) {
                         Ok(done) => settled = done,
                         Err(error) => {
@@ -827,6 +939,15 @@ impl Inner {
         let Some(active) = self.retire_run(session_id, turn) else {
             return Ok(false);
         };
+        // A turn that ends while its skill run is still Active was interrupted
+        // or failed mid-loop — the driver only reaches this point for done or
+        // blocked runs, which already carry their terminal phase.
+        if let Some(run) = lock(&self.skill_runs).get(session_id).cloned()
+            && *lock(&run.phase) == RunPhase::Active
+        {
+            *lock(&run.phase) = RunPhase::Blocked;
+            self.emit_skill_state(session_id, &run);
+        }
         record_turn_metrics(active.started_at);
         let status_result = self.set_status(session_id, status);
         active.control.complete();
@@ -1109,6 +1230,77 @@ impl EhtApp {
     ///
     /// Returns an error for blank arguments, an unknown Session, a duplicate
     /// live turn, or a persisted Fast-mode preference that the SDK cannot apply.
+    /// Activate a SKILL.state run on a Session with the built-in coding spec
+    /// and drive the first step. `goal` becomes both the initial state goal
+    /// and the first observation. Activation fails when a run exists already.
+    pub fn start_skill_run(&self, session_id: &str, goal: &str) -> Result<()> {
+        let session = self.require_session(session_id)?;
+        let spec = coding_spec();
+        let initial = json!({ "goal": goal });
+        let store = SkillStore::activate(&session.workspace.path, &session.id, &spec, &initial)
+            .map_err(|message| anyhow!(message))?;
+        let run = Arc::new(RunState::new(store));
+        lock(&self.inner.skill_runs).insert(session.id.clone(), Arc::clone(&run));
+        self.inner.emit_skill_state(&session.id, &run);
+        let prompt = step_prompt(run.store.spec(), &initial, goal);
+        if let Err(error) = self.send_prompt_inner(&session.id, &prompt) {
+            lock(&self.inner.skill_runs).remove(&session.id);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Resume a run whose files survive an app restart: the spec hash is
+    /// verified before anything is trusted. The SDK history is gone by then,
+    /// which the protocol already assumes — every step starts cleared.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the Session is unknown, already running, has no
+    /// valid skill files, or the first step cannot be sent.
+    pub fn resume_skill_run(&self, session_id: &str) -> Result<()> {
+        let session = self.require_session(session_id)?;
+        if lock(&self.inner.skill_runs).contains_key(&session.id) {
+            bail!("Session {} already has an active skill run", session.id);
+        }
+        let store = SkillStore::open(&session.workspace.path, &session.id)
+            .map_err(|message| anyhow!(message))?
+            .ok_or_else(|| anyhow!("Session {} has no skill run to resume", session.id))?;
+        let state = store.state().map_err(|message| anyhow!(message))?;
+        let run = Arc::new(RunState::new(store));
+        lock(&self.inner.skill_runs).insert(session.id.clone(), Arc::clone(&run));
+        self.inner.emit_skill_state(&session.id, &run);
+        let prompt = step_prompt(
+            run.store.spec(),
+            &state,
+            "The run resumes after a restart; continue from the state.",
+        );
+        if let Err(error) = self.send_prompt_inner(&session.id, &prompt) {
+            lock(&self.inner.skill_runs).remove(&session.id);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Send a user prompt; rejected while a SKILL.state loop owns the Session.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for blank arguments, an unknown Session, a duplicate
+    /// live turn, an active skill run, or a persisted Fast-mode preference
+    /// that the SDK cannot apply.
+    pub fn send_prompt(&self, session_id: &str, text: &str) -> Result<()> {
+        if lock(&self.inner.skill_runs)
+            .get(session_id)
+            .is_some_and(|run| *lock(&run.phase) == RunPhase::Active)
+        {
+            bail!(
+                "Session {session_id} is running a SKILL.state loop; wait for done/blocked or interrupt it"
+            );
+        }
+        self.send_prompt_inner(session_id, text)
+    }
+
     #[tracing::instrument(
         name = "jcode.sdk.turn",
         level = "info",
@@ -1120,7 +1312,7 @@ impl EhtApp {
         ),
         err(level = "warn", Display)
     )]
-    pub fn send_prompt(&self, session_id: &str, text: &str) -> Result<()> {
+    fn send_prompt_inner(&self, session_id: &str, text: &str) -> Result<()> {
         let span = tracing::Span::current();
         let session_id = require_arg("sendPrompt sessionId", session_id)?;
         let text = require_arg("sendPrompt text", text)?;
@@ -1370,6 +1562,7 @@ impl Inner {
             pending: Mutex::new(HashMap::new()),
             runs: Mutex::new(HashMap::new()),
             plan_modes: Mutex::new(HashMap::new()),
+            skill_runs: Mutex::new(HashMap::new()),
             visibility: Mutex::new(VisibilitySettings::default()),
             turn_seq: AtomicU64::new(0),
         }
@@ -1553,7 +1746,7 @@ fn build_tools(inner: &Arc<Inner>, session_id: &str) -> Vec<EhtTool> {
     let question_session = session_id.to_string();
     let plan = Arc::clone(inner);
     let plan_session = session_id.to_string();
-    vec![
+    let mut list = vec![
         tools::html_tool(move |blocks: Vec<GridBlock>| {
             let session_ref = html.session_ref(&html_session);
             let browser_url = html.browser_server().map(|server| {
@@ -1589,7 +1782,79 @@ fn build_tools(inner: &Arc<Inner>, session_id: &str) -> Vec<EhtTool> {
                 }),
             );
         }),
-    ]
+    ];
+    if lock(&inner.skill_runs)
+        .get(session_id)
+        .is_some_and(|run| *lock(&run.phase) == RunPhase::Active)
+    {
+        let state = Arc::clone(inner);
+        let state_session = session_id.to_string();
+        list.push(EhtTool {
+            name: "eht_state_update".to_string(),
+            description: concat!(
+                "End the current SKILL.state step: apply an RFC 7396 merge patch to the ",
+                "structured state and report the step status. The patch is validated against ",
+                "the state schema; an invalid patch is rejected and never changes the state."
+            )
+            .to_string(),
+            input_schema: json!({
+                "type": "object",
+                "required": ["state_patch", "status"],
+                "properties": {
+                    "state_patch": {"type": "object"},
+                    "status": {"enum": ["continue", "done", "blocked"]}
+                }
+            }),
+            handler: Arc::new(move |input| handle_state_update(&state, &state_session, &input)),
+        });
+    }
+    list
+}
+
+/// The `eht_state_update` handler: validate, apply, audit — or count a retry.
+fn handle_state_update(
+    inner: &Arc<Inner>,
+    session_id: &str,
+    input: &Value,
+) -> Result<Value, String> {
+    let Some(run) = lock(&inner.skill_runs).get(session_id).cloned() else {
+        return Err("no active skill run on this Session".to_string());
+    };
+    if *lock(&run.phase) != RunPhase::Active {
+        return Err("the skill run is not active".to_string());
+    }
+    let patch = input
+        .get("state_patch")
+        .cloned()
+        .ok_or_else(|| "missing state_patch".to_string())?;
+    let status = match input.get("status").and_then(Value::as_str) {
+        Some("continue") => StepStatus::Continue,
+        Some("done") => StepStatus::Done,
+        Some("blocked") => StepStatus::Blocked,
+        other => return Err(format!("invalid status: {other:?}")),
+    };
+    match run.store.apply(&patch) {
+        Ok(_) => {
+            *lock(&run.updated_this_turn) = true;
+            *lock(&run.last_status) = Some(status);
+            inner.emit_skill_state(session_id, &run);
+            Ok(json!({ "applied": true, "status": status.as_str() }))
+        }
+        Err(error) => {
+            let retries = run.retries.fetch_add(1, Ordering::Relaxed) + 1;
+            if retries >= crate::skill_state::MAX_RETRIES {
+                *lock(&run.phase) = RunPhase::Blocked;
+                inner.emit_skill_state(session_id, &run);
+                Err(format!(
+                    "{error}; retry budget exhausted — the run is blocked"
+                ))
+            } else {
+                Err(format!(
+                    "{error}; the state is unchanged — fix the patch and call eht_state_update again"
+                ))
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1721,6 +1986,7 @@ mod tests {
         attach_count: usize,
         cancel_count: usize,
         ignore_cancel_reply: bool,
+        skill_prompts: usize,
     }
 
     #[cfg(unix)]
@@ -1901,6 +2167,43 @@ mod tests {
                                             session_id,
                                             text: "waiting".to_string(),
                                             message_id: Some("message-hold".to_string()),
+                                        }),
+                                    )
+                                    .unwrap();
+                                }
+                                _ if content.contains("SKILL.state") => {
+                                    let step = {
+                                        let mut state = lock(&server_state);
+                                        state.skill_prompts += 1;
+                                        state.skill_prompts
+                                    };
+                                    let (patch, status) = if step >= 2 {
+                                        (
+                                            json!({"tests": {"cmd": "cargo test", "status": "passing"}}),
+                                            "done",
+                                        )
+                                    } else {
+                                        (json!({"decisions": ["d1"]}), "continue")
+                                    };
+                                    api::write_frame(
+                                        &mut writer,
+                                        &ServerFrame::event(ApiEvent::TextDelta {
+                                            session_id: session_id.clone(),
+                                            text: format!("step {step}"),
+                                            message_id: Some(format!("skill-{step}")),
+                                        }),
+                                    )
+                                    .unwrap();
+                                    api::write_frame(
+                                        &mut writer,
+                                        &ServerFrame::event(ApiEvent::ToolCall {
+                                            session_id,
+                                            call_id: format!("skill-call-{step}"),
+                                            name: "eht_state_update".to_string(),
+                                            input: json!({
+                                                "state_patch": patch,
+                                                "status": status,
+                                            }),
                                         }),
                                     )
                                     .unwrap();
@@ -2397,6 +2700,158 @@ mod tests {
         let answered = h.sink.payloads("tool.question.answered");
         assert_eq!(answered.len(), 1, "{answered:?}");
         assert_eq!(answered[0]["requestId"].as_str().unwrap(), request_id);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn skill_run_steps_until_done_and_records_patches() {
+        let fake = FakeHarness::start();
+        let sink = Arc::new(Recorder::default());
+        let app = Arc::new(EhtApp::new_for_tests_with_client(
+            Arc::clone(&sink) as Arc<dyn EventSink>,
+            fake.client(),
+        ));
+        let workspace = tempfile::tempdir().unwrap();
+        let session = app.seed_session(workspace.path(), "sdk-session", SessionStatus::Idle);
+
+        app.start_skill_run(&session.id, "build the thing").unwrap();
+        wait_until(|| app.list_sessions()[0].status == SessionStatus::Idle);
+
+        // Two steps: the first reports continue, the driver clears and resends,
+        // the second reports done and the run terminates.
+        assert_eq!(lock(&fake.state).sent_sessions.len(), 2);
+        let run = lock(&app.inner.skill_runs)
+            .get(&session.id)
+            .cloned()
+            .unwrap();
+        assert_eq!(*lock(&run.phase), crate::skill_state::RunPhase::Done);
+        let state = run.store.state().unwrap();
+        assert_eq!(state["decisions"], json!(["d1"]));
+        assert_eq!(state["tests"]["status"], "passing");
+        let log = std::fs::read_to_string(
+            workspace
+                .path()
+                .join(".eht/state")
+                .join(&session.id)
+                .join("patches.jsonl"),
+        )
+        .unwrap();
+        assert_eq!(log.lines().count(), 2, "{log}");
+        // The skill.state event stream ends in done.
+        let events = sink.payloads("skill.state");
+        let phases: Vec<&str> = events.iter().filter_map(|p| p["phase"].as_str()).collect();
+        assert_eq!(phases.last(), Some(&"done"), "{phases:?}");
+        // The spec file matches its recorded hash.
+        let dir = workspace.path().join(".eht/state").join(&session.id);
+        let body = std::fs::read(dir.join("skill.json")).unwrap();
+        let recorded = std::fs::read_to_string(dir.join("skill.sha256")).unwrap();
+        assert_eq!(
+            recorded.trim(),
+            <sha2::Sha256 as sha2::Digest>::digest(&body).iter().fold(
+                String::new(),
+                |mut out, b| {
+                    use std::fmt::Write as _;
+                    let _ = write!(out, "{b:02x}");
+                    out
+                }
+            ),
+        );
+        app.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resume_skill_run_reloads_state_and_continues() {
+        let fake = FakeHarness::start();
+        let sink = Arc::new(Recorder::default());
+        let app = Arc::new(EhtApp::new_for_tests_with_client(
+            Arc::clone(&sink) as Arc<dyn EventSink>,
+            fake.client(),
+        ));
+        let workspace = tempfile::tempdir().unwrap();
+        let session = app.seed_session(workspace.path(), "sdk-session", SessionStatus::Idle);
+        // Files survive from an earlier process: one applied patch is on disk.
+        let store = crate::skill_state::SkillStore::activate(
+            workspace.path(),
+            &session.id,
+            &crate::skill_state::coding_spec(),
+            &json!({"goal": "g"}),
+        )
+        .unwrap();
+        store.apply(&json!({"decisions": ["kept"]})).unwrap();
+        drop(store);
+
+        app.resume_skill_run(&session.id).unwrap();
+        wait_until(|| app.list_sessions()[0].status == SessionStatus::Idle);
+        // The fake drove the loop to completion: the run restarted stepping.
+        assert!(lock(&fake.state).skill_prompts >= 1);
+        // The audit log proves continuity: one pre-restart patch plus the two
+        // step patches the fake applied after resuming.
+        let log = std::fs::read_to_string(
+            workspace
+                .path()
+                .join(".eht/state")
+                .join(&session.id)
+                .join("patches.jsonl"),
+        )
+        .unwrap();
+        assert_eq!(log.lines().count(), 3, "{log}");
+        assert!(log.contains("kept"), "{log}");
+        app.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn interrupting_a_skill_run_marks_it_blocked_and_frees_the_session() {
+        let fake = FakeHarness::start();
+        let sink = Arc::new(Recorder::default());
+        let app = Arc::new(EhtApp::new_for_tests_with_client(
+            Arc::clone(&sink) as Arc<dyn EventSink>,
+            fake.client(),
+        ));
+        let workspace = tempfile::tempdir().unwrap();
+        let session = app.seed_session(workspace.path(), "sdk-session", SessionStatus::Idle);
+        app.start_skill_run(&session.id, "goal").unwrap();
+        wait_until(|| app.list_sessions()[0].status == SessionStatus::Running);
+        app.interrupt(&session.id).unwrap();
+        wait_until(|| app.list_sessions()[0].status == SessionStatus::Idle);
+        let run = lock(&app.inner.skill_runs)
+            .get(&session.id)
+            .cloned()
+            .unwrap();
+        assert_eq!(*lock(&run.phase), crate::skill_state::RunPhase::Blocked);
+        // The Session accepts user input again.
+        assert!(app.send_prompt(&session.id, "hello").is_ok());
+        wait_until(|| app.list_sessions()[0].status == SessionStatus::Idle);
+        app.shutdown();
+    }
+
+    #[test]
+    fn user_prompts_are_rejected_while_a_skill_run_is_active() {
+        let h = harness();
+        let session = h
+            .app
+            .seed_session(h.workspace.path(), "jc-1", SessionStatus::Idle);
+        let store = crate::skill_state::SkillStore::activate(
+            h.workspace.path(),
+            &session.id,
+            &crate::skill_state::coding_spec(),
+            &json!({"goal": "g"}),
+        )
+        .unwrap();
+        lock(&h.app.inner.skill_runs).insert(
+            session.id.clone(),
+            Arc::new(crate::skill_state::RunState::new(store)),
+        );
+        assert!(h.app.send_prompt(&session.id, "hello").is_err());
+        // A terminal run no longer blocks user input.
+        let run = lock(&h.app.inner.skill_runs)
+            .get(&session.id)
+            .cloned()
+            .unwrap();
+        *lock(&run.phase) = crate::skill_state::RunPhase::Done;
+        // The turn itself runs on a worker thread, so acceptance is enough.
+        assert!(h.app.send_prompt(&session.id, "hello").is_ok());
     }
 
     #[test]

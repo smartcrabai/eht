@@ -21,6 +21,7 @@ const CONFIG_FILE: &str = "config.yaml";
 #[serde(default, deny_unknown_fields)]
 pub struct Config {
     pub models: ModelsConfig,
+    pub routing: RoutingConfig,
     pub modes: ModesConfig,
     pub ui: UiConfig,
 }
@@ -39,6 +40,16 @@ pub struct ModelsConfig {
     pub advisor: Option<String>,
     /// Reasoning effort for new Sessions; unset keeps the jcode default.
     pub reasoning_effort: Option<ReasoningEffort>,
+}
+
+/// Jev model routing (PR10): unset or empty `candidates` disables routing.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RoutingConfig {
+    /// The models Jev may pick; empty means no routing.
+    pub candidates: Option<Vec<String>>,
+    /// The decision model; unset uses `typesafe/jev-1.13`.
+    pub jev: Option<String>,
 }
 
 /// `Interactive` / `PlanGoal` behavior and the optional gates around it.
@@ -101,6 +112,10 @@ impl Config {
         let visibility = over.ui.visibility;
         let base = self.ui.visibility;
         Self {
+            routing: RoutingConfig {
+                candidates: over.routing.candidates.or(self.routing.candidates),
+                jev: over.routing.jev.or(self.routing.jev),
+            },
             models: ModelsConfig {
                 default: over.models.default.or(self.models.default),
                 plan: over.models.plan.or(self.models.plan),

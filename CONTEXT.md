@@ -61,6 +61,9 @@ They do not imply provider selection or native Plan Mode support; those remain
 distinct limitations.
 _Avoid_: Provider-specific guarantee
 
+**Routing** — one opt-in Jev classification at skill-run start picks the
+run's model from `routing.candidates` (ADR-0023); failure never blocks.
+
 **Advisor** — a read-only child session on `models.advisor` invoked before
 plan approval and before completion; reference-only, failure never blocks
 (ADR-0022).

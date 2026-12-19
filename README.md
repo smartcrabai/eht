@@ -145,7 +145,10 @@ with a bounded retry budget. The model can delegate self-contained subtasks to
 `eht_subagent` child sessions (`models.subagent`, capped at two concurrent
 children); cancelling the parent turn cancels its children. With
 `models.advisor` set, a read-only advisor reviews the plan before approval and
-the work before completion — reference only, never blocking. Enter sends
+the work before completion — reference only, never blocking. With
+`routing.candidates` and `OPENROUTER_API_KEY` set, one Jev classification picks
+each skill run's model before it starts (paid per call, opt-in only); failure
+keeps the default. Enter sends
 the prompt to the focused Session, Tab switches Sessions, Ctrl-C interrupts a
 running turn, Ctrl-E expands folded output, and Ctrl-D quits. Open questions
 appear as a popup: arrow keys pick an option, or type a free answer.

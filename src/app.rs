@@ -417,6 +417,28 @@ impl Inner {
     /// and the first observation. Activation fails when a run exists already.
     pub(crate) fn start_skill_run(self: &Arc<Self>, session_id: &str, goal: &str) -> Result<()> {
         let session = self.require_session(session_id)?;
+        // Jev routing (PR10): one classification picks the run's model before
+        // its first prompt. No key, no candidates, or any failure leaves the
+        // session default — routing never blocks the run.
+        if let Some(decision) = self.route_models(&session, goal) {
+            match (self.connect)() {
+                Ok(client) => {
+                    if let Err(error) = client.set_model(&session.native_ref, &decision.model) {
+                        tracing::warn!("routing: could not set the routed model: {error}");
+                    } else {
+                        self.sink.emit(
+                            "routing",
+                            json!({
+                                "sessionRef": self.session_ref(&session.id),
+                                "model": decision.model,
+                                "reason": decision.reason,
+                            }),
+                        );
+                    }
+                }
+                Err(error) => tracing::warn!("routing: could not connect: {error}"),
+            }
+        }
         let spec = coding_spec();
         let initial = json!({ "goal": goal });
         let store = SkillStore::activate(&session.workspace.path, &session.id, &spec, &initial)
@@ -591,6 +613,32 @@ impl Inner {
         *text = format!(
             "You are in the goal-setting phase of a PlanGoal session. Pin down the goal and approach with the user; do not write code or modify files. When the goal and plan are concrete, present them with eht_plan — the user decides.{grilling}{spec}\n\nThe user's input: {text}"
         );
+    }
+
+    /// One Jev classification for a run about to start; `None` keeps the
+    /// session default. Reads `OPENROUTER_API_KEY`; absent key or any failure
+    /// disables routing silently — the run must never depend on it.
+    fn route_models(
+        &self,
+        session: &Session,
+        goal: &str,
+    ) -> Option<crate::routing::RoutingDecision> {
+        let cfg = config::load(self.config_dir.as_deref(), Some(&session.workspace.path)).ok()?;
+        let candidates = cfg.routing.candidates.filter(|list| !list.is_empty())?;
+        let key = std::env::var("OPENROUTER_API_KEY")
+            .ok()
+            .filter(|k| !k.is_empty())?;
+        let jev = cfg
+            .routing
+            .jev
+            .unwrap_or_else(|| crate::routing::DEFAULT_JEV_MODEL.to_string());
+        match crate::routing::decide(&key, &jev, goal, &candidates) {
+            Ok(decision) => Some(decision),
+            Err(error) => {
+                tracing::warn!("{error}");
+                None
+            }
+        }
     }
 
     /// The advisor (PR9): a read-only child session on `models.advisor`,
@@ -3349,6 +3397,71 @@ mod tests {
                 }
             ),
         );
+        app.shutdown();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn jev_routing_picks_the_run_model() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buffer = [0_u8; 16384];
+            let _ = stream.read(&mut buffer).unwrap();
+            let body = r#"{"choices":[{"message":{"content":"{\"model\":\"strong-model\",\"reason\":\"hard\"}"}}]}"#;
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
+                body.len(),
+                body
+            )
+            .unwrap();
+        });
+        // SAFETY: tests in this binary do not read these variables except the
+        // routing path, which only this test configures.
+        unsafe {
+            std::env::set_var("OPENROUTER_API_KEY", "test-key");
+            std::env::set_var("EHT_OPENROUTER_URL", format!("http://{address}"));
+        }
+        let fake = FakeHarness::start();
+        let sink = Arc::new(Recorder::default());
+        let app = Arc::new(EhtApp::new_for_tests_with_client(
+            Arc::clone(&sink) as Arc<dyn EventSink>,
+            fake.client(),
+        ));
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(workspace.path().join(".eht")).unwrap();
+        std::fs::write(
+            workspace.path().join(".eht/config.yaml"),
+            "routing:\n  candidates:\n    - cheap-model\n    - strong-model\n",
+        )
+        .unwrap();
+        let session = app.seed_session(workspace.path(), "sdk-session", SessionStatus::Idle);
+
+        app.start_skill_run(&session.id, "a routing test").unwrap();
+        wait_until(|| {
+            lock(&fake.state)
+                .models_set
+                .iter()
+                .any(|m| m == "strong-model")
+        });
+        wait_until(|| lock(&fake.state).skill_prompts >= 2);
+        wait_until(|| app.list_sessions()[0].status == SessionStatus::Idle);
+        let events = sink.payloads("routing");
+        assert!(
+            events
+                .iter()
+                .any(|payload| payload["model"] == "strong-model"),
+            "the routing decision must be in the transcript: {events:?}"
+        );
+        unsafe {
+            std::env::remove_var("OPENROUTER_API_KEY");
+            std::env::remove_var("EHT_OPENROUTER_URL");
+        }
+        server.join().unwrap();
         app.shutdown();
     }
 

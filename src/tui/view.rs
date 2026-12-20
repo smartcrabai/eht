@@ -1,15 +1,15 @@
-//! Draws a [`Model`]: Session sidebar, transcript, input line, status line,
-//! and the question popup on top when one is open.
+//! Draws a [`Model`]: the single-session transcript, input line, status
+//! line, and the question popup on top when one is open (ADR-0016).
 
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
 
 use crate::domain::magic_words::find_magic_words;
 use crate::domain::visibility::apply_visibility;
-use crate::types::{SessionStatus, VisibilityCategory};
+use crate::types::VisibilityCategory;
 
 use super::model::{EntryKind, Model};
 
@@ -20,18 +20,14 @@ pub fn draw(frame: &mut Frame<'_>, model: &Model) {
         Constraint::Length(1),
     ])
     .areas(frame.area());
-    let [sidebar, main] =
-        Layout::horizontal([Constraint::Length(28), Constraint::Min(10)]).areas(body);
-
-    draw_sessions(frame, model, sidebar);
-    draw_transcript(frame, model, main);
+    draw_transcript(frame, model, body);
     draw_input(frame, model, input);
     draw_status(frame, model, status);
     if model.workflows.open {
-        draw_workflows(frame, model, frame.area());
+        draw_workflows(frame, model, body);
     }
     if !model.questions.is_empty() {
-        draw_question(frame, model, frame.area());
+        draw_question(frame, model, body);
     }
 }
 
@@ -228,39 +224,6 @@ fn draw_workflows(frame: &mut Frame<'_>, model: &Model, area: Rect) {
     );
 }
 
-fn status_glyph(status: SessionStatus) -> (&'static str, Color) {
-    match status {
-        SessionStatus::Running => ("●", Color::Green),
-        SessionStatus::WaitingForInput => ("?", Color::Yellow),
-        SessionStatus::Idle => ("○", Color::Gray),
-        SessionStatus::Error => ("✕", Color::Red),
-    }
-}
-
-fn draw_sessions(frame: &mut Frame<'_>, model: &Model, area: Rect) {
-    let items: Vec<ListItem<'_>> = model
-        .sessions
-        .iter()
-        .map(|session| {
-            let (glyph, color) = status_glyph(session.status);
-            let short: String = session.id.chars().take(8).collect();
-            let mut spans = vec![Span::styled(glyph, color), Span::raw(format!(" {short}"))];
-            if model.plan_mode(&session.id) {
-                spans.push(Span::styled(" plan", Color::Magenta));
-            }
-            ListItem::new(Line::from(spans))
-        })
-        .collect();
-    let mut state = ListState::default().with_selected(Some(model.selected));
-    frame.render_stateful_widget(
-        List::new(items)
-            .block(Block::default().borders(Borders::ALL).title(" Sessions "))
-            .highlight_style(Style::default().add_modifier(Modifier::REVERSED)),
-        area,
-        &mut state,
-    );
-}
-
 fn category_style(category: VisibilityCategory) -> Style {
     match category {
         VisibilityCategory::UserOutput => Style::default(),
@@ -274,7 +237,7 @@ fn category_style(category: VisibilityCategory) -> Style {
 fn transcript_text(model: &Model) -> Text<'_> {
     let Some(session) = model.current() else {
         return Text::from(format!(
-            "Workspace {}\nNo Session yet. /new creates one; /help lists commands.",
+            "Workspace {}\nStarting a session… /help lists commands.",
             model.workspace
         ));
     };
@@ -363,10 +326,16 @@ fn input_line(input: &str) -> Line<'_> {
 }
 
 fn draw_input(frame: &mut Frame<'_>, model: &Model, area: Rect) {
-    let editing = model.questions.is_empty();
+    use super::model::Focus;
+    let editing = model.focus == Focus::Input;
     let text = if editing { model.input.as_str() } else { "" };
+    let title = if editing {
+        ""
+    } else {
+        " input · Tab to focus "
+    };
     frame.render_widget(
-        Paragraph::new(input_line(text)).block(Block::default().borders(Borders::ALL)),
+        Paragraph::new(input_line(text)).block(Block::default().borders(Borders::ALL).title(title)),
         area,
     );
     if editing {

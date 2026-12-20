@@ -129,11 +129,15 @@ cargo run
 ## Usage
 
 ```sh
-eht [workspace]   # default: the current directory
+eht [workspace]            # default: the current directory
+eht --continue [workspace] # reopen the most recent Session of that workspace
+eht --resume <id> [workspace]  # reopen one Session by id (no id: lists ids and exits)
 ```
 
-`/new [provider]` creates a Session, `/mode interactive|plangoal` switches
-the Session mode, `/help` lists every command. In PlanGoal mode turns are
+EHT opens straight into one Session on one screen — a new one is created at
+launch (Claude Code style), so `/new` is only needed to replace it.
+`/mode interactive|plangoal` switches the Session mode, `/help` lists every
+command. In PlanGoal mode turns are
 read-only planning rounds on the plan model until you approve a presented
 plan; the approval starts a SKILL.state run that drives itself to done. With
 `modes.quint` or `modes.alloy` in `config.yaml`, planning first requires a
@@ -155,10 +159,15 @@ drives dynamic workflows (ADR-0025): model-written JavaScript with concurrent
 `agent()` subagents on rquickjs, deterministic, user-approved before running,
 resumable after restarts; `deep-research` is built in. `/workflows` opens the
 interactive progress view — drill into phases and agents, `p` pause/resume,
-`x` stop, `r` restart, `s` save the script as a reusable workflow. Enter sends
-the prompt to the focused Session, Tab switches Sessions, Ctrl-C interrupts a
-running turn, Ctrl-E expands folded output, and Ctrl-D quits. Open questions
-appear as a popup: arrow keys pick an option, or type a free answer.
+`x` stop, `r` restart, `s` save the script as a reusable workflow.
+
+Overlays never block the rest of the UI: Tab cycles keyboard focus between
+the input line, an open `/workflows` panel, and an open question popup, and
+keys a focused surface does not use are left to the others — you can keep
+typing prompts or commands while a workflow panel or a question is open.
+Ctrl-C interrupts a running turn, Ctrl-E expands folded output, and Ctrl-D
+quits. Open questions appear as a popup: arrow keys pick an option, or type a
+free answer.
 
 ## terminal-browser
 

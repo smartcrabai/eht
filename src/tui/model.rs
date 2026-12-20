@@ -196,6 +196,19 @@ pub struct QuestionView {
     pub browser_url: Option<String>,
 }
 
+/// Keyboard focus: which surface keys go to. Tab cycles through the open
+/// surfaces, so a modal never blocks the rest of the UI (owner e11211).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Focus {
+    /// The prompt input line.
+    #[default]
+    Input,
+    /// The `/workflows` panel.
+    Workflows,
+    /// The question popup.
+    Question,
+}
+
 #[derive(Debug, Default)]
 pub struct Model {
     pub workspace: String,
@@ -223,10 +236,12 @@ pub struct Model {
     pending_select: Option<String>,
     /// The `/workflows` panel.
     pub workflows: WorkflowsPanel,
+    /// Which surface keys go to.
+    pub focus: Focus,
     pub quit: bool,
 }
 
-const HELP: &str = "/new [provider]  /open <dir>  /resume  /browse  /model <id>  /effort <level>  /plan on|off  /show tool|output|thought hidden|rolling|full  /quit · Tab: next session · Ctrl-C: interrupt · Ctrl-E: expand · PgUp/PgDn: scroll";
+const HELP: &str = "/new [provider]  /open <dir>  /workflows  /browse  /model <id>  /effort <level>  /plan on|off  /show tool|output|thought hidden|rolling|full  /quit · Tab: focus input/panel/question · Ctrl-C: interrupt · Ctrl-E: expand · PgUp/PgDn: scroll";
 
 impl Model {
     #[must_use]
@@ -308,6 +323,7 @@ impl Model {
             "sessions" => self.apply_sessions(payload),
             "stream" => self.apply_stream(payload),
             "tool.question" => {
+                self.focus = Focus::Question;
                 if let Ok(question) = QuestionView::deserialize(payload)
                     && !self
                         .questions
@@ -438,6 +454,9 @@ impl Model {
             self.option_cursor = 0;
             self.input.clear();
         }
+        if self.questions.is_empty() && self.focus == Focus::Question {
+            self.focus = Focus::Input;
+        }
     }
 
     /// Append to a transcript; consecutive output of one category joins the
@@ -480,17 +499,28 @@ impl Model {
             }
             _ => {}
         }
-        if !self.questions.is_empty() {
-            return self.on_question_key(key);
+        // Scrolling works in every focus: a modal never blocks inspection.
+        match key.code {
+            KeyCode::PageUp => {
+                self.scroll = self.scroll.saturating_add(10);
+                return None;
+            }
+            KeyCode::PageDown => {
+                self.scroll = self.scroll.saturating_sub(10);
+                return None;
+            }
+            KeyCode::Tab | KeyCode::BackTab => {
+                self.cycle_focus(key.code == KeyCode::BackTab);
+                return None;
+            }
+            _ => {}
         }
-        if self.workflows.open {
-            return self.on_workflows_key(key);
+        match self.focus {
+            Focus::Question if !self.questions.is_empty() => return self.on_question_key(key),
+            Focus::Workflows if self.workflows.open => return self.on_workflows_key(key),
+            _ => {}
         }
         match key.code {
-            KeyCode::Tab => self.cycle(1),
-            KeyCode::BackTab => self.cycle(-1),
-            KeyCode::PageUp => self.scroll = self.scroll.saturating_add(10),
-            KeyCode::PageDown => self.scroll = self.scroll.saturating_sub(10),
             KeyCode::Enter => return self.submit(),
             KeyCode::Backspace => {
                 self.input.pop();
@@ -499,6 +529,27 @@ impl Model {
             _ => {}
         }
         None
+    }
+
+    /// Cycle keyboard focus through the open surfaces: input, the workflows
+    /// panel when open, the question popup while a question waits.
+    fn cycle_focus(&mut self, backwards: bool) {
+        let mut surfaces = vec![Focus::Input];
+        if self.workflows.open {
+            surfaces.push(Focus::Workflows);
+        }
+        if !self.questions.is_empty() {
+            surfaces.push(Focus::Question);
+        }
+        let current = surfaces
+            .iter()
+            .position(|surface| *surface == self.focus)
+            .unwrap_or(0)
+            .cast_signed();
+        let len = surfaces.len().cast_signed();
+        let step = if backwards { -1 } else { 1 };
+        let next = (current + step).rem_euclid(len).cast_unsigned();
+        self.focus = surfaces[next];
     }
 
     fn on_question_key(&mut self, key: KeyEvent) -> Option<Action> {
@@ -535,7 +586,10 @@ impl Model {
         match key.code {
             KeyCode::Esc => {
                 match panel.level {
-                    WfLevel::Runs => panel.open = false,
+                    WfLevel::Runs => {
+                        panel.open = false;
+                        self.focus = Focus::Input;
+                    }
                     WfLevel::Phases => panel.level = WfLevel::Runs,
                     WfLevel::Agents => panel.level = WfLevel::Phases,
                     WfLevel::Detail => panel.level = WfLevel::Agents,
@@ -654,17 +708,6 @@ impl Model {
         }
     }
 
-    fn cycle(&mut self, step: isize) {
-        if self.sessions.is_empty() {
-            return;
-        }
-        let len = self.sessions.len().cast_signed();
-        self.selected = (self.selected.cast_signed() + step)
-            .rem_euclid(len)
-            .cast_unsigned();
-        self.scroll = 0;
-    }
-
     fn submit(&mut self) -> Option<Action> {
         let line = std::mem::take(&mut self.input);
         let line = line.trim();
@@ -721,6 +764,7 @@ impl Model {
             ("resume", []) => need_session(&mut self.notice).map(Action::ResumeSession),
             ("workflows", []) => {
                 self.workflows.open = true;
+                self.focus = Focus::Workflows;
                 self.workflows.level = WfLevel::Runs;
                 None
             }
@@ -1025,16 +1069,55 @@ mod tests {
     #[test]
     fn prompt_is_sent_to_the_focused_session_and_recorded() {
         let mut model = with_sessions(&[("a", "idle"), ("b", "idle")]);
-        model.on_key(key(KeyCode::Tab));
         assert_eq!(
             type_line(&mut model, "hello"),
             Some(Action::Send {
-                session_id: "b".into(),
+                session_id: "a".into(),
                 text: "hello".into()
             })
         );
-        assert_eq!(model.transcript("n-b")[0].kind, EntryKind::Prompt);
+        assert_eq!(model.transcript("n-a")[0].kind, EntryKind::Prompt);
         assert_eq!(model.input, "");
+    }
+
+    #[test]
+    fn tab_cycles_focus_through_open_surfaces() {
+        let mut model = with_sessions(&[("a", "idle")]);
+        assert_eq!(model.focus, Focus::Input);
+        // Only the input exists: Tab stays on it.
+        model.on_key(key(KeyCode::Tab));
+        assert_eq!(model.focus, Focus::Input);
+        // Opening the panel adds a surface; opening steals focus.
+        model.command("workflows");
+        assert_eq!(model.focus, Focus::Workflows);
+        model.on_key(key(KeyCode::Tab));
+        assert_eq!(model.focus, Focus::Input);
+        model.on_key(key(KeyCode::Tab));
+        assert_eq!(model.focus, Focus::Workflows);
+        // Input keys reach the input line even while the panel is open:
+        // the panel does not block typing (owner e11211).
+        model.on_key(key(KeyCode::Tab));
+        assert_eq!(model.focus, Focus::Input);
+        model.on_key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::empty()));
+        assert_eq!(model.input, "x");
+        // Closing the panel drops its surface.
+        model.focus = Focus::Workflows;
+        model.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()));
+        assert!(!model.workflows.open);
+        assert_eq!(model.focus, Focus::Input);
+    }
+
+    #[test]
+    fn question_focus_returns_to_input_after_the_answer() {
+        let mut model = with_sessions(&[("a", "running")]);
+        model.apply_event(
+            "tool.question",
+            &json!({"requestId": "q1", "sessionRef": "n-a", "question": "pick?", "options": ["yes"]}),
+        );
+        assert_eq!(model.focus, Focus::Question);
+        model.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::empty()));
+        assert!(model.questions.is_empty(), "question answered");
+        assert_eq!(model.focus, Focus::Input);
     }
 
     #[test]

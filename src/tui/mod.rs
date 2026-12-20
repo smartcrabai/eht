@@ -80,6 +80,20 @@ pub fn channel_sink() -> (Arc<ChannelSink>, Sender<Frame>, Receiver<Frame>) {
     (Arc::new(ChannelSink(tx.clone())), tx, rx)
 }
 
+/// What the UI does about a session at startup (ADR-0016): Claude Code style,
+/// a session exists the moment the UI opens — no `/new` needed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Startup {
+    /// Create a fresh session on the auto provider.
+    New,
+    /// Resume the most recent session of the workspace; falls back to `New`.
+    Continue,
+    /// Resume this session id.
+    Resume(String),
+    /// Bare `--resume`: list the workspace's sessions on stdout and exit.
+    ListAndExit,
+}
+
 /// Run the UI until the user quits. The terminal is restored on every exit
 /// path, including errors.
 ///
@@ -89,11 +103,24 @@ pub fn channel_sink() -> (Arc<ChannelSink>, Sender<Frame>, Receiver<Frame>) {
 pub fn run(
     app: &Arc<EhtApp>,
     workspace: String,
+    startup: Startup,
     tx: &Sender<Frame>,
     rx: &Receiver<Frame>,
 ) -> Result<()> {
-    let mut model = Model::new(workspace, app.visibility());
+    let mut model = Model::new(workspace.clone(), app.visibility());
     let mut terminal = ratatui::init();
+    match startup {
+        Startup::New | Startup::Continue => dispatch(
+            app,
+            tx,
+            Action::CreateSession {
+                provider: crate::types::AUTO_PROVIDER.to_string(),
+                workspace,
+            },
+        ),
+        Startup::Resume(id) => dispatch(app, tx, Action::ResumeSession(id)),
+        Startup::ListAndExit => {}
+    }
     let result = event_loop(&mut terminal, app, &mut model, tx, rx);
     ratatui::restore();
     result
@@ -208,7 +235,7 @@ fn execute(app: &EhtApp, action: Action) -> Result<Option<Frame>> {
         }
         Action::ResumeSession(id) => {
             app.resume_session(&id)?;
-            notice("Attached".to_string())
+            Some(("tui.select".to_string(), json!(id)))
         }
         Action::Send { session_id, text } => {
             app.send_prompt(&session_id, &text)?;

@@ -22,7 +22,7 @@ chrono = { version = "0.4", default-features = false, features = [
   "std",
 ] }
 home = "0.5"
-jsonschema = "0.63"
+jsonschema = "0.66"
 opentelemetry = "0.33.0"
 rquickjs = { version = "0.15", features = ["full-async", "macro"] }
 ratatui = { version = "0.30", features = ["unstable-rendered-line-info"] }

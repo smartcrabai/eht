@@ -17,8 +17,9 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{
-    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyboardEnhancementFlags,
-    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyboardEnhancementFlags, MouseEventKind, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::execute;
 use serde_json::{Value, json};
@@ -70,6 +71,11 @@ type Frame = (String, Value);
 
 const TICK: Duration = Duration::from_millis(50);
 const SPINNER_TICK: Duration = Duration::from_millis(100);
+/// Terminal events handled before the next redraw, so that a fast wheel or a
+/// long unbracketed paste does not cost one frame per event.
+const MAX_EVENTS_PER_FRAME: usize = 256;
+/// Transcript rows per wheel step.
+const WHEEL_ROWS: i16 = 3;
 
 /// Forwards `EhtApp` push events to the UI thread.
 pub struct ChannelSink(Sender<Frame>);
@@ -107,6 +113,7 @@ pub enum Startup {
 fn enter_modes(out: &mut impl Write) -> io::Result<()> {
     execute!(
         out,
+        EnableMouseCapture,
         EnableBracketedPaste,
         PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
     )
@@ -115,7 +122,12 @@ fn enter_modes(out: &mut impl Write) -> io::Result<()> {
 /// Undo [`enter_modes`]. Must run before the alternate screen closes, because
 /// terminals keep separate keyboard modes for it.
 fn leave_modes(out: &mut impl Write) -> io::Result<()> {
-    execute!(out, PopKeyboardEnhancementFlags, DisableBracketedPaste)
+    execute!(
+        out,
+        PopKeyboardEnhancementFlags,
+        DisableBracketedPaste,
+        DisableMouseCapture
+    )
 }
 
 /// Leave the terminal modes before the panic hook that is installed now runs.
@@ -201,25 +213,44 @@ fn event_loop(
         } else {
             TICK
         };
-        if event::poll(poll)? {
-            match event::read()? {
-                Event::Key(key) => {
-                    let (action, changed) = model.handle_key(key);
-                    if let Some(action) = action {
-                        dispatch(app, tx, action);
-                    }
-                    dirty |= changed;
-                }
-                Event::Paste(text) => {
-                    model.on_paste(&text);
-                    dirty = true;
-                }
-                Event::Resize(..) => dirty = true,
-                _ => {}
+        let mut wait = poll;
+        for _ in 0..MAX_EVENTS_PER_FRAME {
+            if model.quit || !event::poll(wait)? {
+                break;
             }
+            wait = Duration::ZERO;
+            let (action, changed) = handle_event(model, event::read()?);
+            if let Some(action) = action {
+                dispatch(app, tx, action);
+            }
+            dirty |= changed;
         }
     }
     Ok(())
+}
+
+/// Fold one terminal event; returns the backend call it asks for and whether
+/// the screen changed.
+fn handle_event(model: &mut Model, event: Event) -> (Option<Action>, bool) {
+    let changed = match event {
+        Event::Key(key) => return model.handle_key(key),
+        Event::Paste(text) => {
+            model.on_paste(&text);
+            true
+        }
+        Event::Mouse(mouse) => {
+            let scroll = model.scroll;
+            match mouse.kind {
+                MouseEventKind::ScrollUp => model.scroll_transcript(-WHEEL_ROWS),
+                MouseEventKind::ScrollDown => model.scroll_transcript(WHEEL_ROWS),
+                _ => {}
+            }
+            model.scroll != scroll
+        }
+        Event::Resize(..) => true,
+        _ => false,
+    };
+    (None, changed)
 }
 
 fn apply_frame(model: &mut Model, name: &str, payload: &Value) -> bool {
@@ -406,9 +437,37 @@ mod tests {
             modes.sort_unstable();
             modes
         };
-        assert!(switched(&enter, 'h').contains(&2004), "{enter:?}");
+        for mode in [1000, 2004] {
+            assert!(switched(&enter, 'h').contains(&mode), "{mode}: {enter:?}");
+        }
         assert_eq!(switched(&enter, 'h'), switched(&leave, 'l'));
         assert!(enter.contains("\x1b[>1u") && leave.contains("\x1b[<1u"));
+    }
+
+    #[test]
+    fn only_wheel_events_of_the_mouse_do_something() {
+        use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent};
+
+        let mut model = Model::new("/w".into(), crate::types::VisibilitySettings::default());
+        model.transcript_tail.set(20);
+        let mut send = |kind| {
+            let event = MouseEvent {
+                kind,
+                column: 1,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            };
+            let (action, changed) = handle_event(&mut model, Event::Mouse(event));
+            assert_eq!(action, None);
+            (changed, model.scroll)
+        };
+        assert_eq!(send(MouseEventKind::Moved), (false, None));
+        assert_eq!(send(MouseEventKind::Down(MouseButton::Left)), (false, None));
+        assert_eq!(send(MouseEventKind::ScrollDown), (false, None));
+        assert_eq!(send(MouseEventKind::ScrollUp), (true, Some(17)));
+        assert_eq!(send(MouseEventKind::ScrollUp), (true, Some(14)));
+        send(MouseEventKind::ScrollDown);
+        assert_eq!(send(MouseEventKind::ScrollDown), (true, None));
     }
 
     /// A panic hook is process-wide, so the panic happens in a second process

@@ -131,3 +131,7 @@ run_composer_at_both_sizes() {
 @test "normal TUI exit releases the terminal modes" {
   run_composer_at_both_sizes cleanup
 }
+
+@test "mouse wheel scrolls the transcript away from the tail" {
+  run_composer_at_both_sizes wheel
+}

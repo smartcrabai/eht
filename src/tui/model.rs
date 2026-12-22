@@ -259,8 +259,11 @@ pub struct Model {
     pub visibility: VisibilitySettings,
     /// Shows folded Rolling output in full.
     pub expanded: bool,
-    /// Lines scrolled up from the bottom of the transcript.
-    pub scroll: u16,
+    /// First transcript row on show, which new output does not move; `None`
+    /// follows the tail.
+    pub scroll: Option<u16>,
+    /// First row of the transcript's tail, as last drawn.
+    pub(crate) transcript_tail: Cell<u16>,
     /// Session id to focus once the `sessions` event lists it.
     pending_select: Option<String>,
     /// The `/workflows` panel.
@@ -301,7 +304,7 @@ const COMMANDS: [(&str, &str, &str); 12] = [
     ("workflows", "", "show workflow runs"),
 ];
 
-const HELP: &str = "/new [provider]  /open <dir>  /workflows  /browse  /model <id>  /effort <level>  /plan on|off  /show tool|output|thought hidden|rolling|full  /quit · Enter: send · Ctrl-J: newline · Up/Down: history · Tab: complete / or @, else focus input/panel/question · Ctrl-C: interrupt · Ctrl-E: expand · PgUp/PgDn: scroll";
+const HELP: &str = "/new [provider]  /open <dir>  /workflows  /browse  /model <id>  /effort <level>  /plan on|off  /show tool|output|thought hidden|rolling|full  /quit · Enter: send · Ctrl-J: newline · Up/Down: history · Tab: complete / or @, else focus input/panel/question · Ctrl-C: interrupt · Ctrl-E: expand · wheel/PgUp/PgDn: scroll · End: latest";
 
 impl Model {
     #[must_use]
@@ -383,9 +386,9 @@ impl Model {
     pub fn select(&mut self, session_id: &str) {
         match self.sessions.iter().position(|s| s.id == session_id) {
             Some(index) => {
-                if self.selected != index || self.scroll != 0 {
+                if self.selected != index || self.scroll.is_some() {
                     self.selected = index;
-                    self.scroll = 0;
+                    self.scroll = None;
                     self.invalidate_transcript();
                 }
             }
@@ -948,11 +951,16 @@ impl Model {
         // Unmodified paging scrolls the transcript in every focus.
         match key.code {
             KeyCode::PageUp => {
-                self.scroll = self.scroll.saturating_add(10);
+                self.scroll_transcript(-10);
                 return None;
             }
             KeyCode::PageDown => {
-                self.scroll = self.scroll.saturating_sub(10);
+                self.scroll_transcript(10);
+                return None;
+            }
+            // At the tail, End belongs to the composer.
+            KeyCode::End if self.scroll.is_some() => {
+                self.scroll = None;
                 return None;
             }
             KeyCode::Tab | KeyCode::BackTab => {
@@ -993,6 +1001,13 @@ impl Model {
         let step = if backwards { -1 } else { 1 };
         let next = (current + step).rem_euclid(len).cast_unsigned();
         self.focus = surfaces[next];
+    }
+
+    /// Scroll the transcript by `delta` rows; reaching the tail follows it.
+    pub(crate) fn scroll_transcript(&mut self, delta: i16) {
+        let tail = self.transcript_tail.get();
+        let top = self.scroll.unwrap_or(tail).min(tail);
+        self.scroll = Some(top.saturating_add_signed(delta)).filter(|top| *top < tail);
     }
 
     fn scroll_question(&mut self, delta: i16) {
@@ -1191,7 +1206,7 @@ impl Model {
         if let Some(session) = self.current() {
             let native_ref = session.native_ref.clone();
             self.push(&native_ref, EntryKind::Failure, &text);
-            self.scroll = 0;
+            self.scroll = None;
         }
         self.notice = Some(text);
     }
@@ -1216,7 +1231,7 @@ impl Model {
         };
         let (id, native_ref) = (session.id.clone(), session.native_ref.clone());
         self.push(&native_ref, EntryKind::Prompt, line);
-        self.scroll = 0;
+        self.scroll = None;
         Some(Action::Send {
             session_id: id,
             text: line.to_string(),
@@ -1245,7 +1260,7 @@ impl Model {
                     .current()
                     .map_or_else(String::new, |session| session.native_ref.clone());
                 self.push(&session_ref, EntryKind::Card, HELP);
-                self.scroll = 0;
+                self.scroll = None;
                 None
             }
             ("new", []) => Some(Action::CreateSession {

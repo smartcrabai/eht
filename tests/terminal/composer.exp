@@ -55,8 +55,29 @@ proc check_paste {} {
     }
 }
 
+proc check_wheel {} {
+    global spawn_id timeout
+    send -- [string repeat "/help\r" 16]
+    # ratatui sends changed cells only, so wait for the redraws to end instead
+    # of for a phrase that may arrive in pieces.
+    expect {
+        -timeout 1
+        -re {.+} { exp_continue }
+        eof { fail "eht exited before displaying transcript content" }
+        timeout {}
+    }
+    # Only the "lines below" marker contains this arrow.
+    send -- "\033\[<64;10;5M"
+    expect {
+        -exact {↓} {}
+        eof { fail "eht exited after wheel up" }
+        timeout { fail "wheel up did not move the transcript away from its tail" }
+    }
+}
+
 switch -- $scenario {
     paste { check_paste }
+    wheel { check_wheel }
     cleanup {}
     default { fail "unknown scenario: $scenario" }
 }
@@ -65,7 +86,7 @@ expect {
     eof {
         if {$scenario eq "cleanup"} {
             set output $expect_out(buffer)
-            foreach {mode label} {2004 {bracketed paste}} {
+            foreach {mode label} {1000 {mouse capture} 2004 {bracketed paste}} {
                 set disabled [format {\x1b\[\?([0-9]+;)*%s(;[0-9]+)*l} $mode]
                 if {![regexp -- $disabled $output]} { fail "normal exit did not disable $label" }
             }

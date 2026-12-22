@@ -279,10 +279,18 @@ fn draw_transcript(frame: &mut Frame<'_>, model: &Model, area: Rect) {
     let total = model.line_count(area.width, || {
         u16::try_from(paragraph.line_count(area.width)).unwrap_or(u16::MAX)
     });
-    let bottom = total.saturating_sub(area.height);
+    let tail = total.saturating_sub(area.height);
+    model.transcript_tail.set(tail);
+    let Some(top) = model.scroll.filter(|top| *top < tail) else {
+        frame.render_widget(paragraph.scroll((tail, 0)), area);
+        return;
+    };
+    let [rows, marker] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
+    let below = total - top - rows.height;
+    frame.render_widget(paragraph.scroll((top, 0)), rows);
     frame.render_widget(
-        paragraph.scroll((bottom.saturating_sub(model.scroll), 0)),
-        area,
+        Line::from(format!("↓ {below} lines below")).dark_gray(),
+        marker,
     );
 }
 
@@ -774,6 +782,109 @@ mod tests {
     }
 
     #[test]
+    fn transcript_paging_shows_unseen_lines_and_end_returns_to_tail() {
+        use ratatui::crossterm::event::KeyCode;
+
+        let mut model = model_with_session();
+        for n in 1..=60 {
+            submit(&mut model, &format!("paging-row-{n:02}"));
+        }
+        let at_tail = |model: &Model| {
+            let screen = rendered(model);
+            assert!(screen.contains("paging-row-60"), "{screen}");
+            assert!(!screen.contains("lines below"), "{screen}");
+        };
+        at_tail(&model);
+        for return_key in [KeyCode::PageDown, KeyCode::End] {
+            press(&mut model, KeyCode::PageUp);
+            let screen = rendered(&model);
+            let last = screen
+                .lines()
+                .filter_map(|row| row.split_once("paging-row-"))
+                .filter_map(|(_, number)| number.get(..2)?.parse::<u16>().ok())
+                .max()
+                .unwrap();
+            assert!(last < 60, "{screen}");
+            assert!(
+                screen.contains(&format!("↓ {} lines below", 60 - last)),
+                "{screen}"
+            );
+            press(&mut model, return_key);
+            at_tail(&model);
+        }
+    }
+
+    #[test]
+    fn a_scrolled_transcript_holds_its_place_and_stops_at_both_ends() {
+        use ratatui::crossterm::event::KeyCode;
+
+        let mut model = model_with_session();
+        press(&mut model, KeyCode::PageUp);
+        assert_eq!(model.scroll, None, "nothing to scroll yet");
+        for n in 1..=60 {
+            submit(&mut model, &format!("row-{n:02}"));
+        }
+        let first = |model: &Model| rows(&snapshot(model, 76, 24))[2].trim_end().to_string();
+        first(&model);
+        model.scroll_transcript(-3);
+        let held = first(&model);
+        let below = |model: &Model| {
+            let screen = rows(&snapshot(model, 76, 24)).join("\n");
+            let (_, rest) = screen
+                .split_once("↓ ")
+                .unwrap_or_else(|| panic!("{screen}"));
+            rest.split_once(" lines below")
+                .unwrap()
+                .0
+                .parse::<u16>()
+                .unwrap()
+        };
+        let before = below(&model);
+        model.apply_event(
+            "stream",
+            &json!({"sessionRef": "n-1", "category": "userOutput", "text": "a\nb"}),
+        );
+        assert_eq!(first(&model), held, "new output moved the page");
+        assert_eq!(below(&model), before + 2);
+        for _ in 0..20 {
+            press(&mut model, KeyCode::PageUp);
+        }
+        assert_eq!(first(&model), "› row-01");
+        press(&mut model, KeyCode::PageDown);
+        assert_eq!(
+            first(&model),
+            "› row-11",
+            "no dead key presses past the top"
+        );
+        press(&mut model, KeyCode::End);
+        assert_eq!(model.scroll, None);
+    }
+
+    #[test]
+    fn end_moves_the_composer_cursor_only_at_the_tail() {
+        use ratatui::crossterm::event::KeyCode;
+
+        let mut model = model_with_session();
+        for n in 1..=60 {
+            submit(&mut model, &format!("row-{n:02}"));
+        }
+        rendered(&model);
+        model.on_paste("draft");
+        for code in [
+            KeyCode::Home,
+            KeyCode::PageUp,
+            KeyCode::End,
+            KeyCode::Char('<'),
+        ] {
+            press(&mut model, code);
+        }
+        assert_eq!(model.input, "<draft");
+        press(&mut model, KeyCode::End);
+        press(&mut model, KeyCode::Char('>'));
+        assert_eq!(model.input, "<draft>");
+    }
+
+    #[test]
     fn hidden_thoughts_stay_off_screen_and_output_shows() {
         let mut model = model_with_session();
         model.apply_event(
@@ -1114,7 +1225,7 @@ mod tests {
                             assert!(rendered.contains(text), "{rendered}");
                         }
                         assert_eq!(model.questions.len(), 1);
-                        assert_eq!(model.scroll, 0);
+                        assert_eq!(model.scroll, None);
                     }
                     assert!(screen(&model).contains(endpoint));
                 }
@@ -1160,6 +1271,10 @@ mod tests {
                 "requestId": "approval", "sessionRef": "n-1", "options": ["Approve"],
                 "question": format!("Approve this Alloy specification of the plan?\n\n```\n{source}\n```")
             });
+            let reply = json!({
+                "sessionRef": "n-1", "category": "userOutput", "text": "row\n".repeat(40)
+            });
+            model.apply_event("stream", &reply);
             let screen = |m: &Model| rows(&snapshot(m, width, height)).join("\n");
             for answer_key in [KeyCode::Enter, KeyCode::Char('1')] {
                 model.apply_event("tool.question", &question);
@@ -1176,10 +1291,11 @@ mod tests {
                     assert!(screen(&model).contains(expected));
                 }
                 assert!(screen(&model).contains("1. Approve"));
-                assert_eq!(model.scroll, 0);
+                assert_eq!(model.scroll, None);
                 press(&mut model, KeyCode::PageUp);
-                assert_eq!(model.scroll, 10);
+                assert_eq!(model.scroll, Some(model.transcript_tail.get() - 10));
                 press(&mut model, KeyCode::PageDown);
+                assert_eq!(model.scroll, None);
                 assert_eq!(
                     model.on_key(KeyEvent::new(answer_key, KeyModifiers::NONE)),
                     Some(Action::Answer {

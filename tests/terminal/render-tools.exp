@@ -1,10 +1,12 @@
 # GNU Screen supplies a VT cell grid. Its UTF-8 copy buffer preserves the
-# current viewport (unlike hardcopy on older Screen versions).
+# current viewport (unlike hardcopy on older Screen versions). `snapshot`
+# explains how to read that buffer on both Screen 4.00.03 (macOS) and later.
 lassign $argv binary workspace sandbox width height scenario approval_key
 if {$scenario eq ""} { set scenario render-tools }
 set size ${width}x${height}
 set session eht-$size
 set dump [file join $sandbox $size.txt]
+set capture 0
 set env(TERM) xterm-256color
 unset -nocomplain env(COLUMNS) env(LINES)
 log_user 0
@@ -14,26 +16,71 @@ if {$scenario eq "render-alloy-approval"} {
     # Restrict only EHT's PATH. Screen and Expect keep their normal tools.
     set command [linsert $command 0 /usr/bin/env "PATH=[file join $sandbox terminal-path]"]
 }
-spawn -noecho sh -c {stty cols "$1" rows "$2" || exit; name=$3; shift 3; exec screen -U -c /dev/null -S "$name" "$@"} pty $width $height $session {*}$command
+# Screen holds back the window's output while it displays a message, and every
+# capture ends with one ("Copied ... characters"). Without these two settings,
+# frequent captures would keep the viewport at its first frame.
+set screenrc [file join $sandbox $size.screenrc]
+set file [open $screenrc w]
+puts $file "msgwait 0\nmsgminwait 0"
+close $file
+spawn -noecho sh -c {stty cols "$1" rows "$2" || exit; name=$3 rc=$4; shift 4; exec screen -U -c "$rc" -S "$name" "$@"} pty $width $height $session $screenrc {*}$command
 
-proc snapshot {} {
-    global session dump
-    file delete -force $dump
-    # Screen can repaint while entering/leaving copy mode. Drain its attached
-    # PTY while the command runs so that repaint cannot block the export.
-    if {[catch {exec screen -S $session -X eval copy {stuff "H L$ "} "writebuf -e UTF-8 $dump" &}]} { return "" }
-    expect {
-        -timeout 1
-        -re {.+} { exp_continue -continue_timer }
-        eof { fail "eht exited while capturing the viewport" "" }
-        timeout {}
+# Screen repaints while it enters and leaves copy mode. Drain its attached PTY
+# while a command runs so that a full PTY cannot block the Screen server.
+proc drain {milliseconds} {
+    set deadline [expr {[clock milliseconds] + $milliseconds}]
+    while {[clock milliseconds] < $deadline} {
+        expect {
+            -timeout 0
+            -re {.+} {}
+            eof { fail "eht exited while capturing the viewport" "" }
+            timeout { after 10 }
+        }
     }
-    if {![file exists $dump]} { return "" }
-    set file [open $dump r]
-    fconfigure $file -encoding utf-8
-    set text [read $file]
-    close $file
-    return $text
+}
+
+# Run one Screen command and wait until its client has exited, draining the PTY
+# in the meantime. Returns 0 when the command failed or did not finish.
+proc screen_command {args} {
+    global session
+    if {[catch {open |[list screen -S $session -X {*}$args 2>@1] r} client]} { return 0 }
+    fconfigure $client -blocking 0
+    set deadline [expr {[clock milliseconds] + 2000}]
+    while {[clock milliseconds] < $deadline} {
+        read $client
+        if {[eof $client]} {
+            fconfigure $client -blocking 1
+            return [expr {![catch {close $client}]}]
+        }
+        drain 20
+    }
+    catch {close $client}
+    return 0
+}
+
+# Screen 4.00.03 (macOS) handles keys queued by `stuff` only after the whole
+# `eval` has finished, so a `writebuf` in the same `eval` saves the buffer as it
+# was before the copy: empty at first, one capture behind afterwards. Copy and
+# save in separate round trips, and mark the buffer first so that a copy that
+# has not happened yet is recognized instead of being returned as a viewport.
+proc snapshot {} {
+    global session dump capture
+    set marker "eht-capture-[incr capture]"
+    if {![screen_command register . $marker]} { return "" }
+    if {![screen_command eval copy {stuff "H L$ "}]} { return "" }
+    set deadline [expr {[clock milliseconds] + 2000}]
+    while {[clock milliseconds] < $deadline} {
+        file delete -force $dump
+        if {[screen_command writebuf -e UTF-8 $dump] && [file exists $dump]} {
+            set file [open $dump r]
+            fconfigure $file -encoding utf-8
+            set text [read $file]
+            close $file
+            if {$text ne "" && [string trim $text] ne $marker} { return $text }
+        }
+        drain 50
+    }
+    return ""
 }
 
 proc fail {message screen} {

@@ -41,6 +41,14 @@ start_fixture() {
       ln -s "$(command -v git)" "$sandbox/terminal-path/git"
     fi
   fi
+  # Creating a Session asks the jcode CLI for its login state. Answer that probe
+  # here so the test needs neither an installed jcode nor a provider login.
+  cat >"$sandbox/jcode" <<'JCODE'
+#!/bin/sh
+echo '{"any_available":true,"providers":[{"id":"fake","display_name":"Fake","status":"available"}]}'
+JCODE
+  chmod 700 "$sandbox/jcode"
+  export EHT_JCODE_BINARY="$sandbox/jcode"
   "$bins/eht-fake-harness" >"$sandbox/harness.log" 2>&1 3>&- &
   harness_pid=$!
   for ((i = 0; i < 100; i++)); do

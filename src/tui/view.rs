@@ -1089,12 +1089,14 @@ mod tests {
             },
         ];
         for (index, event) in events.into_iter().enumerate() {
-            let Some(StreamChunk::Tool(tool)) = turn.push(event) else {
-                panic!("missing tool projection");
-            };
-            assert!(tool.input.len() <= MAX_TEXT_BYTES + '…'.len_utf8());
-            assert!(tool.display_argument.len() <= 2048 + '…'.len_utf8());
-            model.apply_event("stream", &json!({"sessionRef": "n-1", "tool": tool}));
+            if let Some(chunk) = turn.push(event) {
+                let StreamChunk::Tool(tool) = chunk else {
+                    panic!("missing tool projection");
+                };
+                assert!(tool.input.len() <= 2048 + '…'.len_utf8());
+                assert!(tool.display_argument.len() <= 2048 + '…'.len_utf8());
+                model.apply_event("stream", &json!({"sessionRef": "n-1", "tool": tool}));
+            }
             if index >= 2 {
                 let state = if index == 2 { "running" } else { "done" };
                 assert!(rendered(&model).contains(&format!("edit src/important.rs · {state}")));

@@ -3,8 +3,7 @@
 use std::collections::HashMap;
 use std::time::Instant;
 
-use serde::de::{IgnoredAny, MapAccess, Visitor};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 
 use jcode_sdk::ApiEvent;
 use serde_json::Value;
@@ -72,19 +71,11 @@ impl ToolBlock {
     }
 
     pub(crate) fn set_custom_input(&mut self, input: &Value) {
-        self.input = input.to_string();
+        self.input = bounded_detail(&input.to_string());
         self.display_argument = TOOL_ARGUMENT_KEYS
             .iter()
             .find_map(|key| input[*key].as_str())
             .map_or_else(String::new, bounded_detail);
-    }
-
-    fn append_input(&mut self, delta: &str) {
-        let before = self.input.len();
-        append_bounded(&mut self.input, delta, MAX_TEXT_BYTES);
-        if self.input.len() != before {
-            self.display_argument = argument_from_prefix(&self.input);
-        }
     }
 
     pub(crate) fn append_output(&mut self, text: &str) {
@@ -94,33 +85,72 @@ impl ToolBlock {
 
 const TOOL_ARGUMENT_KEYS: [&str; 4] = ["command", "path", "file_path", "task"];
 
-fn argument_from_prefix(input: &str) -> String {
-    struct Arguments<'a>(&'a mut [Option<String>; TOOL_ARGUMENT_KEYS.len()]);
+/// Finds the argument to display in a tool input that arrives in pieces. Each
+/// byte is looked at once, because inputs can be large and pieces tiny.
+#[derive(Debug, Default)]
+struct ArgumentScanner {
+    depth: usize,
+    in_string: bool,
+    escaped: bool,
+    /// Whether a `:` came since the last `,` of the outer object.
+    after_colon: bool,
+    /// Which of [`TOOL_ARGUMENT_KEYS`] the value belongs to.
+    key: Option<usize>,
+    /// The outer key or wanted value being read, still escaped.
+    raw: String,
+    values: [Option<String>; TOOL_ARGUMENT_KEYS.len()],
+}
 
-    impl<'de> Visitor<'de> for Arguments<'_> {
-        type Value = ();
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("a tool input object")
-        }
-
-        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
-            while let Some(key) = map.next_key::<String>()? {
-                if let Some(index) = TOOL_ARGUMENT_KEYS.iter().position(|name| *name == key) {
-                    let value: Value = map.next_value()?;
-                    self.0[index] = value.as_str().map(bounded_detail);
-                } else {
-                    map.next_value::<IgnoredAny>()?;
+impl ArgumentScanner {
+    fn push(&mut self, delta: &str) {
+        for c in delta.chars() {
+            if self.in_string {
+                if c == '"' && !self.escaped {
+                    self.in_string = false;
+                    self.close_string();
+                    continue;
                 }
+                self.escaped = c == '\\' && !self.escaped;
+                let wanted = self.depth == 1 && (!self.after_colon || self.key.is_some());
+                if wanted && self.raw.len() < MAX_TEXT_BYTES {
+                    self.raw.push(c);
+                }
+                continue;
             }
-            Ok(())
+            match c {
+                '"' => {
+                    self.in_string = true;
+                    self.raw.clear();
+                }
+                '{' | '[' => self.depth += 1,
+                '}' | ']' => self.depth = self.depth.saturating_sub(1),
+                ':' if self.depth == 1 => self.after_colon = true,
+                ',' if self.depth == 1 => {
+                    self.after_colon = false;
+                    self.key = None;
+                }
+                _ => {}
+            }
         }
     }
 
-    let mut arguments = [None, None, None, None];
-    // Keep complete fields even when a later token or the closing brace is missing.
-    let _ = serde_json::Deserializer::from_str(input).deserialize_map(Arguments(&mut arguments));
-    arguments.into_iter().flatten().next().unwrap_or_default()
+    fn close_string(&mut self) {
+        if self.depth != 1 {
+            return;
+        }
+        let text = serde_json::from_str::<String>(&format!("\"{}\"", self.raw)).ok();
+        if !self.after_colon {
+            self.key = TOOL_ARGUMENT_KEYS
+                .iter()
+                .position(|key| text.as_deref() == Some(key));
+        } else if let Some(key) = self.key {
+            self.values[key] = text.as_deref().map(bounded_detail);
+        }
+    }
+
+    fn argument(&self) -> &str {
+        self.values.iter().flatten().next().map_or("", |text| text)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,6 +197,8 @@ pub struct TurnAccumulator {
     text_bytes: usize,
     terminal: bool,
     tools: HashMap<String, ToolBlock>,
+    /// Scanners of the running tools' inputs by call id.
+    arguments: HashMap<String, ArgumentScanner>,
     last_started: Option<String>,
 }
 
@@ -220,9 +252,15 @@ impl TurnAccumulator {
                 } else {
                     call_id
                 };
+                let scanner = self.arguments.entry(call_id.clone()).or_default();
+                scanner.push(&delta);
+                let argument = scanner.argument().to_string();
                 let tool = self.tool(call_id, String::new());
-                tool.append_input(&delta);
-                (!tool.name.is_empty()).then(|| StreamChunk::Tool(tool.clone()))
+                append_bounded(&mut tool.input, &delta, MAX_TOOL_DETAIL_BYTES);
+                // Only the argument is displayed, and most pieces leave it be.
+                let changed = tool.display_argument != argument;
+                tool.display_argument = argument;
+                (changed && !tool.name.is_empty()).then(|| StreamChunk::Tool(tool.clone()))
             }
             ApiEvent::ToolOutputDelta { call_id, delta, .. } => {
                 let tool = self.tool(call_id, String::new());
@@ -236,6 +274,7 @@ impl TurnAccumulator {
                 error,
                 ..
             } => {
+                self.arguments.remove(&call_id);
                 let mut tool = self
                     .tools
                     .remove(&call_id)
@@ -370,16 +409,30 @@ mod tests {
 
     #[test]
     fn tool_arguments_respect_json_boundaries_and_key_precedence() {
-        assert_eq!(
-            argument_from_prefix(
-                r#"{"metadata":{"command":"ignored"},"path":"a\u0020b","task":"unfinished"#
+        for (input, expected) in [
+            (
+                r#"{"metadata":{"command":"ignored"},"path":"a\u0020b","task":"unfinished"#,
+                "a b",
             ),
-            "a b"
-        );
-        assert_eq!(
-            argument_from_prefix(r#"{"file_path":"other","path":"local","command":"pwd""#),
-            "pwd"
-        );
+            (
+                r#"{"file_path":"other","path":"local","command":"pwd""#,
+                "pwd",
+            ),
+            (
+                r#"{"content":"\"path\":\"no\"\\","n":[1,{"path":"no"}],"path":"say \"日本\"""#,
+                "say \"日本\"",
+            ),
+            (r#"{"task": 1, "path""#, ""),
+        ] {
+            let mut whole = ArgumentScanner::default();
+            whole.push(input);
+            assert_eq!(whole.argument(), expected);
+            let mut pieces = ArgumentScanner::default();
+            for c in input.chars() {
+                pieces.push(c.encode_utf8(&mut [0; 4]));
+            }
+            assert_eq!(pieces.argument(), expected, "one character at a time");
+        }
         let mut custom = ToolBlock::new("custom".into(), "eht_subagent".into());
         custom.set_custom_input(&serde_json::json!({"task": "review the plan"}));
         custom.finish(None);
@@ -420,6 +473,35 @@ mod tests {
             }),
             None
         );
+    }
+
+    #[test]
+    fn a_large_streamed_input_costs_no_more_than_its_size() {
+        let mut turn = TurnAccumulator::default();
+        turn.push(ApiEvent::ToolStart {
+            session_id: "s".into(),
+            call_id: "write".into(),
+            name: "write".into(),
+        });
+        let content = "some file text\\n".repeat(16 * 1024);
+        let input = format!(r#"{{"path":"notes.txt","content":"{content}"}}"#);
+        let begin = Instant::now();
+        let mut emitted = 0;
+        let mut shown = Vec::new();
+        for delta in input.as_bytes().chunks(16) {
+            let chunk = turn.push(ApiEvent::ToolInputDelta {
+                session_id: "s".into(),
+                call_id: "write".into(),
+                delta: String::from_utf8(delta.to_vec()).unwrap(),
+            });
+            if let Some(StreamChunk::Tool(tool)) = chunk {
+                emitted += serde_json::to_string(&tool).unwrap().len();
+                shown.push(tool.display_argument);
+            }
+            assert!(emitted < input.len(), "emitted {emitted} bytes so far");
+            assert!(begin.elapsed().as_secs() < 5, "took too long");
+        }
+        assert_eq!(shown, ["notes.txt"]);
     }
 
     #[test]

@@ -36,6 +36,7 @@ pub struct FakeHarness {
 
 #[cfg(unix)]
 #[derive(Default)]
+#[expect(clippy::struct_excessive_bools, reason = "independent test knobs")]
 pub struct FakeHarnessState {
     /// Recorded tool configuration.
     pub configuration: Option<ToolConfiguration>,
@@ -69,6 +70,10 @@ pub struct FakeHarnessState {
     pub history: Vec<jcode_sdk::api::HistoryMessage>,
     /// Test hook: refuse `get_history`.
     pub refuse_history: bool,
+    /// Answers to permission requests: (request id, decision).
+    pub permissions: Vec<(String, jcode_sdk::api::PermissionDecision)>,
+    /// Test hook: refuse permission answers, as a bridge without support does.
+    pub refuse_permissions: bool,
     turn: Option<turns::HeldTurn>,
 }
 
@@ -310,7 +315,7 @@ impl FakeHarness {
                                     let mut state = lock(&server_state);
                                     state.sent_sessions.push(session_id.clone());
                                     state.delivered.push(content.clone());
-                                    if content == "hold" {
+                                    if matches!(content.as_str(), "hold" | "permission") {
                                         state.hold(&session_id, &writer);
                                     }
                                 }
@@ -369,6 +374,9 @@ impl FakeHarness {
                                             }),
                                         )
                                         .unwrap();
+                                    }
+                                    "permission" => {
+                                        lock(&server_state).ask_permission("permission-1");
                                     }
                                     "hold" => {
                                         api::write_frame(
@@ -667,6 +675,14 @@ impl FakeHarness {
                                     )
                                     .unwrap();
                                 }
+                            }
+                            ApiRequest::PermissionResponse {
+                                request_id,
+                                decision,
+                                ..
+                            } => {
+                                let answer = lock(&server_state).permit(request_id, decision);
+                                reply(&mut *lock(&writer), frame.id, answer);
                             }
                             ApiRequest::GetHistory { session_id } => {
                                 let state = lock(&server_state);

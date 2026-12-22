@@ -105,7 +105,11 @@ pub(super) fn question(model: &Model, width: u16) -> Option<Dock<'_>> {
     const LABEL: &str = "Answer: ";
     let question = model.questions.first()?;
     let waiting = model.questions.len() - 1;
-    let mut title = "? Question".to_string();
+    let mut title = if question.permission {
+        "? Permission".to_string()
+    } else {
+        "? Question".to_string()
+    };
     if waiting > 0 {
         use std::fmt::Write as _;
         let _ = write!(title, " · {waiting} more waiting");
@@ -151,7 +155,9 @@ pub(super) fn question(model: &Model, width: u16) -> Option<Dock<'_>> {
     } else {
         0
     };
-    let hint = if question
+    let hint = if question.permission {
+        "↑↓ select · 1–3 send · Shift-PgUp/Dn scroll · Enter · Tab message"
+    } else if question
         .options
         .as_ref()
         .is_some_and(|options| !options.is_empty())

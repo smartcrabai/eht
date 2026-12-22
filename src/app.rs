@@ -11,6 +11,7 @@
 //! - ADR-0015: EHT tools are per-session custom SDK tools, not home MCP servers.
 
 mod history;
+mod permission;
 mod steering;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -154,7 +155,8 @@ impl From<Session> for SessionView {
     }
 }
 
-/// One `eht_question` awaiting the user's answer through the UI.
+/// One `eht_question` or permission request awaiting the user's answer
+/// through the UI.
 #[derive(Clone)]
 struct PendingQuestion {
     request_id: String,
@@ -165,6 +167,8 @@ struct PendingQuestion {
     question: String,
     options: Option<Vec<String>>,
     answer: Arc<QuestionAnswer>,
+    /// Set for a permission request of the daemon.
+    permission: Option<permission::Permission>,
 }
 
 #[derive(Default)]
@@ -1463,6 +1467,36 @@ impl Inner {
         }
     }
 
+    /// The Session runs again once no other question of it is open.
+    fn stop_waiting(&self, answered: &PendingQuestion) -> Result<()> {
+        // A turn that ends sets the final status under the same lock.
+        let _runs = lock(&self.runs);
+        let still_waiting = lock(&self.pending).values().any(|other| {
+            other.session_id == answered.session_id
+                && other.request_id != answered.request_id
+                && !other.answer.is_answered()
+        });
+        let waiting = self
+            .sessions
+            .get(&answered.session_id)
+            .is_some_and(|session| session.status == SessionStatus::WaitingForInput);
+        if waiting && !still_waiting {
+            self.set_status(&answered.session_id, SessionStatus::Running)?;
+        }
+        Ok(())
+    }
+
+    fn emit_answered(&self, pending: &PendingQuestion) {
+        self.sink.emit(
+            "tool.question.answered",
+            json!({
+                "requestId": pending.request_id,
+                "sessionId": pending.session_id,
+                "sessionRef": pending.session_ref,
+            }),
+        );
+    }
+
     /// Shared by the TUI action and the terminal-browser POST handler.
     fn answer_question(&self, request_id: &str, answer: &str) -> Result<(), String> {
         let pending = lock(&self.pending).get(request_id).cloned();
@@ -1472,10 +1506,10 @@ impl Inner {
         if pending.answer.is_answered() {
             return Err(format!("Question already answered: {request_id}"));
         }
-        if let Some(session) = self.sessions.get(&pending.session_id)
-            && session.status == SessionStatus::WaitingForInput
-            && let Err(error) = self.set_status(&session.id, SessionStatus::Running)
-        {
+        if let Some(permission) = &pending.permission {
+            return self.answer_permission(&pending, permission, answer);
+        }
+        if let Err(error) = self.stop_waiting(&pending) {
             lock(&self.pending).remove(request_id);
             self.reject_pending_question(&pending);
             return Err(error.to_string());
@@ -1483,14 +1517,7 @@ impl Inner {
         if !pending.answer.complete(Ok(answer.to_string())) {
             return Err(format!("Question already answered: {request_id}"));
         }
-        self.sink.emit(
-            "tool.question.answered",
-            json!({
-                "requestId": pending.request_id,
-                "sessionId": pending.session_id,
-                "sessionRef": pending.session_ref,
-            }),
-        );
+        self.emit_answered(&pending);
         Ok(())
     }
 
@@ -1574,7 +1601,7 @@ impl Inner {
             let mut questions = lock(&self.pending);
             if let Some(existing) = questions
                 .values()
-                .find(|pending| pending.session_id == session_id)
+                .find(|pending| pending.session_id == session_id && pending.permission.is_none())
             {
                 if existing.question != question || existing.options != options {
                     return Err(
@@ -1592,6 +1619,7 @@ impl Inner {
                     question: question.clone(),
                     options: options.clone(),
                     answer: Arc::default(),
+                    permission: None,
                 };
                 questions.insert(pending.request_id.clone(), pending.clone());
                 (pending, true)
@@ -1654,6 +1682,9 @@ impl Inner {
     }
 
     fn cancel_questions_for_session(&self, session_id: &str, status: SessionStatus) -> usize {
+        // Neither the end of the turn nor a new permission request may come
+        // between the steps.
+        let _runs = lock(&self.runs);
         let pending: Vec<PendingQuestion> = {
             let mut questions = lock(&self.pending);
             let request_ids: Vec<String> = questions
@@ -1850,6 +1881,21 @@ impl Inner {
                     self.input_injected(session_id, &client_ids, &point);
                     continue;
                 }
+                Some(ApiEvent::PermissionRequest {
+                    request_id,
+                    tool_name,
+                    description,
+                    ..
+                }) => {
+                    self.request_permission(
+                        session_id,
+                        client,
+                        &request_id,
+                        &tool_name,
+                        &description,
+                    );
+                    continue;
+                }
                 Some(event) => event,
                 None if client.is_closed() => {
                     settled = self.fail_turn(
@@ -2030,6 +2076,7 @@ impl Inner {
             return None;
         }
         let run = runs.remove(session_id)?;
+        self.withdraw_permissions(session_id);
         report();
         if status == SessionStatus::Error || run.control.is_cancelled() {
             self.return_inputs(session_id, InputQueue::take_all);
@@ -3199,6 +3246,8 @@ mod tests {
 
     #[cfg(unix)]
     mod history;
+    #[cfg(unix)]
+    mod permission;
     #[cfg(unix)]
     mod steering;
 

@@ -203,7 +203,7 @@ impl WorkflowsPanel {
     }
 }
 
-/// An open `eht_question`.
+/// An open `eht_question` or permission request.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct QuestionView {
@@ -215,6 +215,9 @@ pub struct QuestionView {
     /// Loopback question page for terminal-browser; absent without the server.
     #[serde(default)]
     pub browser_url: Option<String>,
+    /// A permission request takes one of its options, never typed text.
+    #[serde(default)]
+    pub permission: bool,
 }
 
 /// Keyboard focus: which surface keys go to. Tab cycles through the open
@@ -570,7 +573,11 @@ impl Model {
                         .iter()
                         .any(|q| q.request_id == question.request_id)
                 {
-                    self.focus = Focus::Question;
+                    // The next key of someone who is typing must not grant
+                    // a permission.
+                    if !question.permission || self.input.is_empty() {
+                        self.focus = Focus::Question;
+                    }
                     self.questions.push(question);
                     self.revision += 1;
                 }
@@ -877,7 +884,8 @@ impl Model {
 
     /// Insert pasted text into the focused text field. Pasting never submits.
     pub(crate) fn on_paste(&mut self, text: &str) {
-        if self.focus == Focus::Question && !self.questions.is_empty() {
+        let question = self.questions.first();
+        if self.focus == Focus::Question && question.is_some_and(|q| !q.permission) {
             self.question_answer.insert(text);
             self.question_scroll = None;
         } else {
@@ -1156,6 +1164,7 @@ impl Model {
                 return Some(Action::Answer { request_id, answer });
             }
             KeyCode::Up | KeyCode::Down => {}
+            _ if self.questions[0].permission => {}
             _ => {
                 let revision = self.question_answer.revision;
                 self.question_answer.on_key(key);

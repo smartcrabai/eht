@@ -8,18 +8,24 @@ use crate::testharness::Race;
 use crate::tui::model::{Action, EntryKind, Model};
 
 /// The UI model on a live app and a fake daemon, without the event loop.
-struct Screen {
-    model: Model,
+pub(super) struct Screen {
+    pub(super) model: Model,
     seen: usize,
     sink: Arc<Recorder>,
-    app: Arc<EhtApp>,
-    fake: FakeHarness,
+    pub(super) app: Arc<EhtApp>,
+    pub(super) fake: FakeHarness,
     _workspace: tempfile::TempDir,
 }
 
 impl Screen {
     /// A Session with the turn `hold`, which ends only on demand.
     fn holding(fake: FakeHarness) -> Self {
+        let mut screen = Self::running(fake, "hold");
+        screen.until(|screen| screen.rows().contains("waiting"));
+        screen
+    }
+
+    pub(super) fn running(fake: FakeHarness, prompt: &str) -> Self {
         let sink = Arc::new(Recorder::default());
         let app = Arc::new(EhtApp::new_for_tests_with_client(
             Arc::clone(&sink) as Arc<dyn EventSink>,
@@ -37,12 +43,11 @@ impl Screen {
             _workspace: workspace,
         };
         screen.sync();
-        screen.enter("hold");
-        screen.until(|screen| screen.rows().contains("waiting"));
+        screen.enter(prompt);
         screen
     }
 
-    fn sync(&mut self) {
+    pub(super) fn sync(&mut self) {
         let events = lock(&self.sink.events)[self.seen..].to_vec();
         self.seen += events.len();
         for (event, payload) in events {
@@ -50,7 +55,7 @@ impl Screen {
         }
     }
 
-    fn until(&mut self, done: impl Fn(&Self) -> bool) {
+    pub(super) fn until(&mut self, done: impl Fn(&Self) -> bool) {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             self.sync();
@@ -62,7 +67,7 @@ impl Screen {
         }
     }
 
-    fn rows(&self) -> String {
+    pub(super) fn rows(&self) -> String {
         screen_rows(&render_turn(&self.model, 76, 24)).join("\n")
     }
 
@@ -70,14 +75,14 @@ impl Screen {
         self.model.on_key(KeyEvent::new(code, KeyModifiers::NONE))
     }
 
-    fn type_text(&mut self, text: &str) {
+    pub(super) fn type_text(&mut self, text: &str) {
         for c in text.chars() {
             self.key(KeyCode::Char(c));
         }
     }
 
     /// Enter a line and deliver it at once, as a fast worker thread would.
-    fn enter(&mut self, text: &str) {
+    pub(super) fn enter(&mut self, text: &str) {
         self.type_text(text);
         let action = self.key(KeyCode::Enter).unwrap();
         crate::tui::accept(&self.app, &action);
@@ -85,13 +90,36 @@ impl Screen {
         self.sync();
     }
 
-    fn escape(&mut self) {
+    /// Press keys and carry out what they ask for.
+    pub(super) fn press(&mut self, codes: &[KeyCode]) {
+        for code in codes {
+            if let Some(action) = self.key(*code) {
+                self.act(action);
+            }
+        }
+    }
+
+    pub(super) fn status(&self, status: SessionStatus) -> bool {
+        let current = self.model.current();
+        current.is_some_and(|session| session.status == status)
+    }
+
+    /// Carry out an action on this thread; a failure becomes a notice.
+    fn act(&mut self, action: Action) {
+        crate::tui::accept(&self.app, &action);
+        if let Err(error) = crate::tui::execute(&self.app, action) {
+            self.model.notice = Some(error.to_string());
+        }
+        self.sync();
+    }
+
+    pub(super) fn escape(&mut self) {
         let action = self.key(KeyCode::Esc).unwrap();
         crate::tui::execute(&self.app, action).unwrap();
         self.sync();
     }
 
-    fn idle(&self) -> bool {
+    pub(super) fn idle(&self) -> bool {
         self.model
             .current()
             .is_some_and(|session| session.status == SessionStatus::Idle)

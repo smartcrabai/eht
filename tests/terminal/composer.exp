@@ -130,7 +130,17 @@ proc check_steering {} {
     await {Inte} "the end of the interrupted turn"
 }
 
+proc check_permission {} {
+    global spawn_id timeout
+    send -- "permission\r"
+    # Blank cells are skipped, so no spaces arrive.
+    await {Permission.*cargo.*always.*Deny} "the permission request"
+    send -- "3"
+    await {Deny} "the daemon's reply to the decision"
+}
+
 switch -- $scenario {
+    permission { check_permission }
     steering { check_steering }
     paste { check_paste }
     wheel { check_wheel }

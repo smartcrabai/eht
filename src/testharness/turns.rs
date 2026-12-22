@@ -3,7 +3,9 @@
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 
-use jcode_sdk::api::{self, ApiEvent, ErrorCode, HistoryMessage, HistoryTool, ServerFrame};
+use jcode_sdk::api::{
+    self, ApiEvent, ErrorCode, HistoryMessage, HistoryTool, PermissionDecision, ServerFrame,
+};
 
 use super::{FakeHarness, FakeHarnessState, lock};
 
@@ -99,6 +101,34 @@ impl FakeHarnessState {
         }
     }
 
+    pub(super) fn ask_permission(&self, request_id: &str) {
+        if let Some(turn) = &self.turn {
+            let event = ApiEvent::PermissionRequest {
+                session_id: turn.session_id.clone(),
+                request_id: request_id.into(),
+                tool_name: "bash".into(),
+                description: "cargo test\nin the workspace".into(),
+            };
+            send(&turn.writer, event);
+        }
+    }
+
+    /// The open turn goes on after an answer and ends with the last one.
+    pub(super) fn permit(&mut self, id: String, decision: PermissionDecision) -> ApiEvent {
+        if self.refuse_permissions {
+            return ApiEvent::Error {
+                code: ErrorCode::InvalidRequest,
+                message: "no `permissions` capability".into(),
+            };
+        }
+        self.permissions.push((id, decision));
+        if let Some(turn) = &self.turn {
+            let answer = text(&turn.session_id, &format!("{decision:?}"));
+            send(&turn.writer, answer);
+        }
+        ApiEvent::Ok
+    }
+
     fn inject(&mut self) {
         let Some(turn) = self.turn.as_ref().filter(|_| !self.held.is_empty()) else {
             return;
@@ -125,6 +155,11 @@ impl FakeHarness {
     /// End the open turn; soft interrupts it holds stay queued.
     pub fn finish(&self) {
         lock(&self.state).finish();
+    }
+
+    /// Ask for one more permission in the open turn.
+    pub fn ask_permission(&self, request_id: &str) {
+        lock(&self.state).ask_permission(request_id);
     }
 
     /// Drop the connection in the middle of the open turn.

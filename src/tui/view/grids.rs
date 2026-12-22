@@ -373,6 +373,7 @@ fn oversized_workflows_grids_keep_the_selection_visible() {
                 question: "Keep this question visible?".into(),
                 options: None,
                 browser_url: None,
+                permission: false,
             });
         }
         let buffer = snapshot(&model, width, height);

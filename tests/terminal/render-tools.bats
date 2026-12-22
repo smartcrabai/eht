@@ -143,3 +143,7 @@ run_composer_at_both_sizes() {
 @test "an input entered during a turn is queued, and Esc returns it to the composer" {
   run_composer_at_both_sizes steering
 }
+
+@test "a permission request is answered in the dock" {
+  run_composer_at_both_sizes permission
+}

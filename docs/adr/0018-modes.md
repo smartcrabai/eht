@@ -14,7 +14,7 @@ switches mid-turn (`tests/formal/plangoal.qnt`).
 
 The user decides: the `eht_plan` schema no longer carries the model's `choice`;
 the tool only validates and presents. `Inner::present_plan` asks the approval
-question through the same question machinery as `eht_question` — TUI popup and
+question through the same question machinery as `eht_question` — TUI bottom dock and
 terminal-browser page included. Picking one of the five option labels approves;
 any other (free-text) answer is revision feedback handed back to the model as
 the tool result. An approval is consumed once, at the end of the turn, when

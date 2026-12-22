@@ -435,7 +435,7 @@ pub(crate) struct AgentControl {
 const AGENT_RESULT_CAP: usize = 32 * 1024;
 
 /// One tool call of an agent, shown in the agent detail.
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct WorkflowToolCallView {
     /// The tool name.
     pub name: String,
@@ -444,7 +444,7 @@ pub struct WorkflowToolCallView {
 }
 
 /// One agent row of the `/workflows` view.
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct WorkflowAgentView {
     /// Dispatch order within the run.
     pub seq: usize,
@@ -510,7 +510,7 @@ impl WorkflowAgentEntry {
 }
 
 /// One run row of the `/workflows` view.
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct WorkflowRunView {
     /// The run id.
     pub id: String,

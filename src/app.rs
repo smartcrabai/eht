@@ -26,7 +26,7 @@ use serde_json::{Map, Value, json};
 use crate::browser::{BrowserServer, Page};
 use crate::config;
 use crate::config::DefaultMode;
-use crate::event::{StreamChunk, TurnAccumulator};
+use crate::event::{StreamChunk, ToolBlock, TurnAccumulator};
 use crate::jcode;
 use crate::plan_mode::{self, PlanModeResult, PlanProposal};
 use crate::session::{SessionStore, WorkspaceStore};
@@ -980,6 +980,7 @@ impl Inner {
     fn advisor_opinion(
         self: &Arc<Self>,
         workspace: &std::path::Path,
+        session_ref: &str,
         subject: &str,
         content: &str,
     ) -> Option<String> {
@@ -1008,6 +1009,7 @@ impl Inner {
         self.sink.emit(
             "tool.advisor",
             json!({
+                "sessionRef": session_ref,
                 "subject": subject,
                 "opinion": text,
             }),
@@ -1176,6 +1178,7 @@ impl Inner {
         if let Some(session) = self.sessions.get(session_id)
             && let Some(opinion) = self.advisor_opinion(
                 &session.workspace.path,
+                &session.native_ref,
                 "the plan the user is about to approve",
                 &format!("{}\n\n{}", proposal.title, proposal.html),
             )
@@ -1540,6 +1543,7 @@ impl Inner {
     )]
     #[allow(clippy::needless_pass_by_value)]
     fn execute_custom_tool(
+        &self,
         client: &JcodeClient,
         expected_session: &str,
         tools: &[EhtTool],
@@ -1551,6 +1555,9 @@ impl Inner {
         cwd: &std::path::Path,
     ) -> Result<()> {
         let started_at = Instant::now();
+        let mut block = ToolBlock::new(call_id.into(), name.into());
+        block.set_custom_input(&input);
+        self.emit_tool(expected_session, &block);
         let span = tracing::info_span!(
             "jcode.sdk.tool_call",
             session_ref = %session_id,
@@ -1560,23 +1567,33 @@ impl Inner {
         TOOL_CALLS.add(1, &[]);
         // PR11 hooks: the pre_tool gate chain runs first; a block becomes the
         // tool error without touching the handler, mirroring jcode's contract.
-        let gate = crate::hooks::run_gates(
+        let sink = Arc::clone(&self.sink);
+        let session_ref = expected_session.to_owned();
+        let report_hook = move |hook_name: &str, reason: &str| {
+            sink.emit(
+                "tool.hook",
+                json!({"sessionRef": session_ref, "name": hook_name, "reason": reason}),
+            );
+        };
+        let gate = crate::hooks::run_gates_reporting(
             &hooks.pre_tool.lines(),
             name,
             &input,
             session_id,
             cwd,
             Duration::from_millis(hooks.pre_tool_timeout_ms.unwrap_or(5000)),
+            &report_hook,
         );
         let result = span.in_scope(|| match gate {
             crate::hooks::GateOutcome::Block { reason } => {
-                crate::hooks::spawn_observers(
+                crate::hooks::spawn_observers_reporting(
                     &hooks.post_tool.lines(),
                     name,
                     &input,
                     session_id,
                     cwd,
                     "error",
+                    report_hook,
                 );
                 Err(reason)
             }
@@ -1591,13 +1608,14 @@ impl Inner {
                 } else {
                     Err(format!("unknown EHT custom tool: {name}"))
                 };
-                crate::hooks::spawn_observers(
+                crate::hooks::spawn_observers_reporting(
                     &hooks.post_tool.lines(),
                     name,
                     &observer_input,
                     session_id,
                     cwd,
                     if verdict.is_ok() { "ok" } else { "error" },
+                    report_hook,
                 );
                 // `[pre_tool context]` additions append to a successful object
                 // result, exactly like jcode's contract; non-object results are
@@ -1616,6 +1634,9 @@ impl Inner {
             Ok(output) => (output.to_string(), None),
             Err(error) => (String::new(), Some(error)),
         };
+        block.append_output(&output);
+        block.finish(error.as_deref());
+        self.emit_tool(expected_session, &block);
         client.submit_tool_result(session_id, call_id, &output, error)?;
         Ok(())
     }
@@ -1697,7 +1718,7 @@ impl Inner {
                     name,
                     input,
                 } => {
-                    if let Err(error) = Self::execute_custom_tool(
+                    if let Err(error) = self.execute_custom_tool(
                         client,
                         native_ref,
                         tools,
@@ -1721,6 +1742,10 @@ impl Inner {
                         break;
                     }
                 }
+                StreamChunk::Tool(tool) => self.emit_tool(native_ref, &tool),
+                StreamChunk::Usage(usage) => self
+                    .sink
+                    .emit("stream", json!({"sessionRef": native_ref, "usage": usage})),
                 StreamChunk::Delta { category, text } => {
                     emitted_user_output |= category == VisibilityCategory::UserOutput;
                     self.sink.emit(
@@ -1799,12 +1824,17 @@ impl Inner {
         }
     }
 
+    fn emit_tool(&self, session_ref: &str, tool: &ToolBlock) {
+        self.sink
+            .emit("stream", json!({"sessionRef": session_ref, "tool": tool}));
+    }
+
     fn emit_stream_error(&self, session_ref: &str, message: impl Into<String>) {
         self.sink.emit(
             "stream",
             json!({
                 "sessionRef": session_ref,
-                "category": VisibilityCategory::UserOutput,
+                "error": true,
                 "text": message.into(),
             }),
         );
@@ -2614,6 +2644,22 @@ fn drive_turn(
 
     let tools = build_tools(inner, session_id);
     configure_session_tools(&client, &native_ref, &tools, plan_mode)?;
+    {
+        let runs = lock(&inner.runs);
+        if runs.get(session_id).is_none_or(|run| run.turn != turn) {
+            return Ok(());
+        }
+        inner.sink.emit(
+            "runtime.info",
+            json!({
+                "sessionRef": native_ref,
+                "provider": runtime.provider,
+                "model": runtime.model,
+                "effort": runtime.reasoning_effort,
+                "planMode": plan_mode,
+            }),
+        );
+    }
     if !control.send_message(prompt)? {
         inner.finish_turn(session_id, turn, SessionStatus::Idle)?;
         return Ok(());
@@ -2859,6 +2905,7 @@ fn handle_state_update(
                     let state = run.store.state().unwrap_or_default();
                     inner.advisor_opinion(
                         &session.workspace.path,
+                        &session.native_ref,
                         "the completed work before it closes",
                         &serde_json::to_string_pretty(&state).unwrap_or_default(),
                     )
@@ -3002,6 +3049,269 @@ mod tests {
         std::thread::spawn(move || {
             (tool.handler)(json!({ "question": "ship it?", "options": ["yes", "no"] }))
         })
+    }
+
+    #[cfg(unix)]
+    fn scripted_turn(
+        prompt: &str,
+        provider: &str,
+        cutoff: Option<&str>,
+    ) -> crate::tui::model::Model {
+        let fake = FakeHarness::start();
+        lock(&fake.state).runtime_provider = Some(provider.into());
+        let sink = Arc::new(Recorder::default());
+        let app = EhtApp::new_for_tests_with_client(
+            Arc::clone(&sink) as Arc<dyn EventSink>,
+            fake.client(),
+        );
+        let workspace = tempfile::tempdir().unwrap();
+        let session = app.seed_session(workspace.path(), "sdk-session", SessionStatus::Idle);
+        app.send_prompt(&session.id, prompt).unwrap();
+        wait_until(|| {
+            sink.payloads("sessions").last().is_some_and(|payload| {
+                matches!(
+                    payload["sessions"][0]["status"].as_str(),
+                    Some("idle" | "error")
+                )
+            }) && !sink.payloads("stream").is_empty()
+        });
+        let mut model =
+            crate::tui::model::Model::new("/workspace".into(), VisibilitySettings::default());
+        for (event, payload) in &*lock(&sink.events) {
+            model.apply_event(event, payload);
+            if cutoff.is_some_and(|text| payload["text"] == text) {
+                break;
+            }
+        }
+        model
+    }
+
+    #[cfg(unix)]
+    use crate::tui::view::test_support::{rows as screen_rows, snapshot as render_turn};
+
+    #[cfg(unix)]
+    #[test]
+    fn interleaved_calls_keep_separate_tool_blocks_and_result_lines() {
+        let model = scripted_turn("render-tools", "Anthropic API", None);
+        for (width, height) in [(100, 30), (76, 24)] {
+            let rows = screen_rows(&render_turn(&model, width, height));
+            let screen = rows.join("\n");
+            let headers: Vec<_> = rows
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| row.contains('●') && row.contains("edit"))
+                .collect();
+            assert_eq!(
+                headers.len(),
+                2,
+                "{width}x{height}: expected two tool blocks:\n{screen}"
+            );
+            for (index, (row, header)) in headers.iter().enumerate() {
+                let (path, first, second) = if header.contains("alpha.txt") {
+                    ("alpha.txt", "alpha-result", "alpha-detail")
+                } else {
+                    ("beta.txt", "beta-result", "beta-detail")
+                };
+                assert!(header.contains(path), "missing assembled path: {header}");
+                let end = headers.get(index + 1).map_or(rows.len(), |(next, _)| *next);
+                let block = &rows[row + 1..end];
+                let first_row = block.iter().position(|line| line.contains(first));
+                let second_row = block.iter().position(|line| line.contains(second));
+                assert!(
+                    matches!((first_row, second_row), (Some(a), Some(b)) if a < b),
+                    "wrong result for {path}: {block:?}"
+                );
+            }
+            assert_eq!(screen.matches("alpha.txt").count(), 1, "{screen}");
+            assert_eq!(screen.matches("beta.txt").count(), 1, "{screen}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn running_tool_and_working_status_snapshot() {
+        let model = scripted_turn("render-tools", "Anthropic API", Some("applying changes"));
+        for (width, height) in [(100, 30), (76, 24)] {
+            let rows = screen_rows(&render_turn(&model, width, height));
+            let screen = rows.join("\n");
+            assert!(
+                rows.iter().any(|row| row.contains('●')
+                    && row.contains("alpha.txt")
+                    && row.contains("edit")),
+                "{screen}"
+            );
+            assert!(
+                rows.iter()
+                    .any(|row| row.contains('•') && row.contains("applying changes")),
+                "{screen}"
+            );
+            let working = rows
+                .iter()
+                .find(|row| row.to_lowercase().contains("working"))
+                .unwrap_or_else(|| panic!("no working line:\n{screen}"));
+            let spinner = working.to_lowercase().find("working").unwrap();
+            assert!(
+                !working[..spinner].trim().is_empty(),
+                "missing spinner: {working}"
+            );
+            assert!(
+                working.contains("Ctrl-C") && !working.contains("Esc"),
+                "{working}"
+            );
+            assert!(
+                working
+                    .as_bytes()
+                    .windows(2)
+                    .any(|pair| pair[0].is_ascii_digit() && pair[1] == b's'),
+                "missing seconds: {working}"
+            );
+            assert!(!screen.contains("alpha-result"), "{screen}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn show_and_ctrl_e_control_tool_output() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut model = scripted_turn("render-tools", "Anthropic API", None);
+        let screen = |model: &_| screen_rows(&render_turn(model, 100, 30)).join("\n");
+        let command = |model: &mut crate::tui::model::Model, command: &str| {
+            for c in command.chars() {
+                model.on_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+            }
+            model.on_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        };
+        command(&mut model, "/show tool hidden");
+        let hidden = screen(&model);
+        assert!(
+            !hidden.contains("alpha-result") && !hidden.contains("alpha.txt"),
+            "{hidden}"
+        );
+        command(&mut model, "/show tool rolling");
+        model.visibility.rolling_max_lines = 1;
+        let folded = screen(&model);
+        assert!(
+            folded.contains("alpha-result") && !folded.contains("alpha-detail"),
+            "{folded}"
+        );
+        model.on_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        let expanded = screen(&model);
+        assert!(
+            expanded.contains("alpha-result") && expanded.contains("alpha-detail"),
+            "{expanded}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn edit_diff_snapshot_uses_foreground_only() {
+        use ratatui::style::Color;
+
+        let model = scripted_turn("render-diff", "Anthropic API", None);
+        for (width, height) in [(100, 30), (76, 24)] {
+            let buffer = render_turn(&model, width, height);
+            let rows = screen_rows(&buffer);
+            for (sign, line, colors) in [
+                ('-', "old sentence", [Color::Red, Color::LightRed]),
+                ('+', "new sentence", [Color::Green, Color::LightGreen]),
+            ] {
+                let (y, x) = rows
+                    .iter()
+                    .enumerate()
+                    .find_map(|(y, row)| {
+                        let byte = row.find(line)?;
+                        let prefix = &row[..byte];
+                        let x = prefix.chars().count();
+                        let cell = &buffer[(u16::try_from(x).unwrap(), u16::try_from(y).unwrap())];
+                        (prefix.trim_end().ends_with(sign) && colors.contains(&cell.fg))
+                            .then_some((y, x))
+                    })
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "missing colored diff line {sign}{line}:\n{}",
+                            rows.join("\n")
+                        )
+                    });
+                for col in x..x + line.len() {
+                    let cell = &buffer[(u16::try_from(col).unwrap(), u16::try_from(y).unwrap())];
+                    assert!(
+                        colors.contains(&cell.fg),
+                        "wrong foreground for {line}: {cell:?}"
+                    );
+                    assert_eq!(
+                        cell.bg,
+                        Color::Reset,
+                        "diff cannot set a background: {line}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn abnormal_stop_snapshot_is_marked_as_failure_not_assistant_output() {
+        let model = scripted_turn("render-stop", "Anthropic API", None);
+        for (width, height) in [(100, 30), (76, 24)] {
+            let rows = screen_rows(&render_turn(&model, width, height));
+            assert!(
+                rows.iter().any(|row| row.trim_start().starts_with('✗')
+                    && row.contains("provider rejected request")),
+                "{}",
+                rows.join("\n")
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn subagent_is_a_named_agent_block() {
+        let model = scripted_turn("use a subagent", "Anthropic API", None);
+        let rows = screen_rows(&render_turn(&model, 100, 30));
+        assert!(
+            rows.iter().any(|row| {
+                row.trim_start()
+                    .strip_prefix("● agent ")
+                    .is_some_and(|name_and_state| !name_and_state.trim().is_empty())
+            }),
+            "{}",
+            rows.join("\n")
+        );
+    }
+
+    #[cfg(unix)]
+    fn assert_remaining_context(prompt: &str, provider: &str, percent: Option<&str>) {
+        let model = scripted_turn(prompt, provider, None);
+        let rows = screen_rows(&render_turn(&model, 100, 30));
+        let footer = rows.last().unwrap().to_lowercase();
+        if let Some(percent) = percent {
+            assert!(
+                footer.contains(percent) && footer.contains("context"),
+                "{provider}: {footer}"
+            );
+        } else {
+            assert!(!footer.contains("context"), "{provider}: {footer}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn anthropic_remaining_context_counts_separate_cache_tokens() {
+        assert_remaining_context("render-usage", "Anthropic API", Some("55%"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn openai_remaining_context_does_not_double_count_cache_tokens() {
+        assert_remaining_context("render-usage", "OpenAI", Some("70%"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remaining_context_is_hidden_without_known_provider_or_budget() {
+        assert_remaining_context("render-usage", "Unrecognized provider", None);
+        assert_remaining_context("render-no-budget", "Anthropic API", None);
     }
 
     #[cfg(unix)]
@@ -3569,7 +3879,22 @@ mod tests {
                 .iter()
                 .any(|(_, _, err)| err.as_ref().is_some_and(|e| e.contains("hook-denied")))
         });
+        let mut model = crate::tui::model::Model::new(
+            "/workspace".into(),
+            crate::types::VisibilitySettings::default(),
+        );
+        for (event, payload) in &*lock(&sink.events) {
+            model.apply_event(event, payload);
+        }
+        let rows = screen_rows(&render_turn(&model, 100, 30));
         app.shutdown();
+        assert!(
+            rows.iter().any(|row| {
+                row.trim_start().starts_with("✗ hook ") && row.contains("hook-denied")
+            }),
+            "missing hook denial in transcript:\n{}",
+            rows.join("\n")
+        );
     }
 
     #[cfg(unix)]
@@ -3852,11 +4177,33 @@ mod tests {
         ));
         let workspace = tempfile::tempdir().unwrap();
         let session = app.seed_session(workspace.path(), "sdk-session", SessionStatus::Idle);
+        app.set_model(&session.id, "saved-model").unwrap();
+        app.set_plan_mode(&session.id, false).unwrap();
         app.set_mode(&session.id, "plangoal").unwrap();
+        let footer = || {
+            let mut model =
+                crate::tui::model::Model::new("/w".into(), VisibilitySettings::default());
+            for (event, payload) in &*lock(&sink.events) {
+                model.apply_event(event, payload);
+            }
+            screen_rows(&render_turn(&model, 76, 24)).pop().unwrap()
+        };
 
         app.send_prompt(&session.id, "build x").unwrap();
         // The planning turn carries the goal-setting preamble.
         wait_until(|| !sink.payloads("tool.question").is_empty());
+        let waiting_footer = footer();
+        assert!(
+            waiting_footer.starts_with("gpt-4.1-mini"),
+            "{waiting_footer}"
+        );
+        assert!(waiting_footer.contains(" · plan"), "{waiting_footer}");
+        assert!(
+            !lock(&fake.state)
+                .effective_tools
+                .iter()
+                .any(|tool| tool == "edit")
+        );
         let asked = sink.payloads("tool.question").remove(0);
         let request_id = asked["requestId"].as_str().unwrap().to_string();
         // Picking the first option approves the plan.
@@ -3864,6 +4211,10 @@ mod tests {
         // The approving turn ends, then the skill run drives itself to done.
         wait_until(|| lock(&fake.state).skill_prompts >= 2);
         wait_until(|| app.list_sessions()[0].status == SessionStatus::Idle);
+        wait_until(|| {
+            let idle_footer = footer();
+            idle_footer.starts_with("saved-model") && !idle_footer.contains(" · plan")
+        });
         let run = lock(&app.inner.skill_runs)
             .get(&session.id)
             .cloned()

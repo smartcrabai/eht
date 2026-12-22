@@ -1,0 +1,499 @@
+//! Non-blocking panes above the composer.
+
+use std::borrow::Cow;
+
+use ratatui::{
+    Frame,
+    layout::{Constraint, Layout, Rect},
+    style::{Color, Style, Stylize},
+    text::{Line, Span},
+    widgets::{Block, Borders, Paragraph, Wrap},
+};
+
+use super::Model;
+
+pub(super) struct Dock<'a> {
+    title: Line<'a>,
+    lines: Vec<Line<'a>>,
+    selected: usize,
+    scroll: Option<u16>,
+}
+
+fn rows(lines: &[Line<'_>], width: u16) -> u16 {
+    u16::try_from(
+        Paragraph::new(lines.to_vec())
+            .wrap(Wrap { trim: false })
+            .line_count(width),
+    )
+    .unwrap_or(u16::MAX)
+}
+
+impl<'a> Dock<'a> {
+    fn new(
+        title: impl Into<Line<'a>>,
+        lines: Vec<Line<'a>>,
+        selected: usize,
+        scroll: Option<u16>,
+    ) -> Self {
+        Self {
+            title: title.into().bold(),
+            lines,
+            selected,
+            scroll,
+        }
+    }
+
+    fn heading_height(&self, width: u16) -> u16 {
+        rows(std::slice::from_ref(&self.title), width)
+    }
+
+    pub(super) fn height(&self, width: u16) -> u16 {
+        self.heading_height(width)
+            .saturating_add(rows(&self.lines, width))
+            .saturating_add(1)
+    }
+
+    pub(super) fn draw(self, frame: &mut Frame<'_>, area: Rect) -> (u16, u16, u16) {
+        if area.is_empty() {
+            return (0, 0, 0);
+        }
+        let area = if area.height > 2 {
+            let rule = Block::default()
+                .borders(Borders::TOP)
+                .border_style(Color::DarkGray);
+            let inner = rule.inner(area);
+            frame.render_widget(rule, area);
+            inner
+        } else {
+            area
+        };
+        let heading_height = self
+            .heading_height(area.width)
+            .min(area.height.saturating_sub(1).max(1));
+        let [title, content] =
+            Layout::vertical([Constraint::Length(heading_height), Constraint::Min(0)]).areas(area);
+        let wrap = Wrap { trim: false };
+        let selected_end = rows(
+            &self.lines[..self.selected.saturating_add(1).min(self.lines.len())],
+            content.width,
+        );
+        let max_scroll = rows(&self.lines, content.width).saturating_sub(content.height);
+        let offset = self
+            .scroll
+            .unwrap_or_else(|| selected_end.saturating_sub(content.height))
+            .min(max_scroll);
+        frame.render_widget(Paragraph::new(self.title).wrap(wrap), title);
+        frame.render_widget(
+            Paragraph::new(self.lines).wrap(wrap).scroll((offset, 0)),
+            content,
+        );
+        (offset, max_scroll, content.height)
+    }
+}
+
+pub(super) fn question(model: &Model) -> Option<Dock<'_>> {
+    let question = model.questions.first()?;
+    let waiting = model.questions.len() - 1;
+    let mut title = "? Question".to_string();
+    if waiting > 0 {
+        use std::fmt::Write as _;
+        let _ = write!(title, " · {waiting} more waiting");
+    }
+    let mut lines: Vec<_> = question.question.lines().map(Line::from).collect();
+    let option_start = lines.len();
+    lines.extend(
+        question
+            .options
+            .iter()
+            .flatten()
+            .enumerate()
+            .map(|(index, option)| {
+                let selected = index == model.option_cursor && model.question_answer.is_empty();
+                let line = Line::from(format!(
+                    "{} {}. {option}",
+                    if selected { '›' } else { ' ' },
+                    index + 1
+                ));
+                if selected { line.reversed() } else { line }
+            }),
+    );
+    let selected = if !model.question_answer.is_empty() {
+        lines.len()
+    } else if question
+        .options
+        .as_ref()
+        .is_some_and(|options| !options.is_empty())
+    {
+        option_start + model.option_cursor
+    } else {
+        0
+    };
+    if !model.question_answer.is_empty() {
+        lines.push(Line::from(vec![
+            "Answer: ".into(),
+            model.question_answer.as_str().into(),
+        ]));
+    }
+    let hint = if question
+        .options
+        .as_ref()
+        .is_some_and(|options| !options.is_empty())
+    {
+        "↑↓ select · 1–9 send if answer empty · Shift-PgUp/Dn scroll · Enter · Tab"
+    } else {
+        "↑↓ / Shift-PgUp/Dn scroll · type answer · Enter send · Tab message"
+    };
+    lines.push(Line::from(hint).dark_gray());
+    Some(Dock::new(title, lines, selected, model.question_scroll))
+}
+
+/// One-line agent counts by status, for phase rows and the footer.
+fn wf_counts<'a>(agents: impl Iterator<Item = &'a crate::workflow::WorkflowAgentView>) -> String {
+    let mut counts = [0usize; 5];
+    for agent in agents {
+        let index = match agent.status.as_str() {
+            "running" => 0,
+            "queued" => 1,
+            "done" => 2,
+            "failed" => 3,
+            "stopped" => 4,
+            _ => continue,
+        };
+        counts[index] += 1;
+    }
+    let mut parts = Vec::new();
+    for (count, status) in counts
+        .iter()
+        .zip(["running", "queued", "done", "failed", "stopped"])
+    {
+        if *count > 0 {
+            parts.push(format!("{count} {status}"));
+        }
+    }
+    if parts.is_empty() {
+        "idle".to_string()
+    } else {
+        parts.join(" · ")
+    }
+}
+
+fn char_prefix(text: &str, cap: usize) -> &str {
+    &text[..text
+        .char_indices()
+        .nth(cap)
+        .map_or(text.len(), |(byte, _)| byte)]
+}
+
+fn wf_status_color(status: &str) -> Color {
+    match status {
+        "running" => Color::Green,
+        "queued" | "paused" => Color::Yellow,
+        "done" => Color::Gray,
+        "failed" | "stopped" => Color::Red,
+        _ => Color::White,
+    }
+}
+
+fn workflow_row<'a>(
+    selected: bool,
+    prefix: Span<'a>,
+    label: Cow<'a, str>,
+    style: impl Into<Style>,
+    suffix: String,
+    width: u16,
+) -> Line<'a> {
+    let width = usize::from(width);
+    let suffix_width = super::unicode_width(&suffix);
+    let label_width = width.saturating_sub(2 + prefix.width() + suffix_width);
+    let text = label.split(char::is_control).next().unwrap_or_default();
+    let label = if label_width == 0 {
+        Cow::Borrowed("")
+    } else if text.len() == label.len() && super::unicode_width(text) <= label_width {
+        label
+    } else {
+        Cow::Owned(format!("{}…", super::clipped(text, label_width - 1)))
+    };
+    let suffix = if suffix_width <= width.saturating_sub(2 + prefix.width()) {
+        suffix
+    } else {
+        super::clipped(&suffix, width.saturating_sub(2 + prefix.width())).to_owned()
+    };
+    let line = Line::from(vec![
+        if selected { "> ".into() } else { "  ".into() },
+        prefix,
+        Span::styled(label, style),
+        Span::raw(suffix),
+    ]);
+    if selected { line.reversed() } else { line }
+}
+
+#[allow(clippy::too_many_lines)]
+pub(super) fn workflows(model: &Model, width: u16) -> Dock<'_> {
+    use crate::tui::model::WfLevel;
+    let panel = &model.workflows;
+    let mut lines: Vec<Line<'_>> = Vec::new();
+    match panel.level {
+        WfLevel::Runs => {
+            if panel.runs.is_empty() {
+                lines.push(Line::from(
+                    "No workflow runs yet. ultracode or eht_workflow starts one.",
+                ));
+            }
+            for (i, run) in panel.runs.iter().enumerate() {
+                let selected = i == panel.run;
+                lines.push(workflow_row(
+                    selected,
+                    Span::default(),
+                    Cow::Borrowed(&run.name),
+                    wf_status_color(&run.status),
+                    format!(
+                        " · {} · {} agents · {}",
+                        run.status,
+                        run.agents.len(),
+                        wf_counts(run.agents.iter())
+                    ),
+                    width,
+                ));
+            }
+        }
+        WfLevel::Phases => {
+            let phases = panel.phases();
+            let Some(run) = panel.current_run() else {
+                lines.push(Line::from("Run gone."));
+                return Dock::new("Workflows", lines, 0, None);
+            };
+            lines.push(Line::from(format!(
+                "{} · {} · {} agents",
+                run.name,
+                run.status,
+                run.agents.len()
+            )));
+            lines.push(Line::default());
+            for (i, phase) in phases.into_iter().enumerate() {
+                let selected = i == panel.phase;
+                let agents = run.agents.iter().filter(|agent| {
+                    agent
+                        .phase
+                        .as_deref()
+                        .unwrap_or(crate::tui::model::WF_NO_PHASE)
+                        == phase.as_str()
+                });
+                let suffix = format!(" — {}", wf_counts(agents));
+                lines.push(workflow_row(
+                    selected,
+                    Span::default(),
+                    Cow::Owned(phase),
+                    Style::default(),
+                    suffix,
+                    width,
+                ));
+            }
+        }
+        WfLevel::Agents => {
+            const FILTERS: [&str; 6] = ["all", "running", "queued", "done", "failed", "stopped"];
+            let agents = panel.agents();
+            lines.push(Line::from(format!(
+                "agents · filter: {} (f cycles)",
+                FILTERS[panel.filter]
+            )));
+            lines.push(Line::default());
+            for (i, agent) in agents.iter().enumerate() {
+                let selected = i == panel.agent;
+                let label = agent
+                    .label
+                    .as_deref()
+                    .map_or_else(|| Cow::Owned(format!("agent {}", agent.seq)), Cow::Borrowed);
+                lines.push(workflow_row(
+                    selected,
+                    Span::styled(format!("#{:<3}", agent.seq), Color::DarkGray),
+                    label,
+                    wf_status_color(&agent.status),
+                    format!(" · {}", agent.status),
+                    width,
+                ));
+            }
+            if agents.is_empty() {
+                lines.push(Line::from("No agents in this view."));
+            }
+        }
+        WfLevel::Detail => {
+            let agents = panel.agents();
+            if let Some(agent) = agents.get(panel.agent) {
+                let cap = if panel.detail_expanded {
+                    usize::MAX
+                } else {
+                    400
+                };
+                lines.push(Line::from(format!(
+                    "agent #{} · {} · attempts {}{}",
+                    agent.seq,
+                    agent.status,
+                    agent.attempts,
+                    agent
+                        .label
+                        .as_ref()
+                        .map(|label| format!(" · {label}"))
+                        .unwrap_or_default()
+                )));
+                lines.push(Line::default());
+                lines.push(Line::from("prompt:".dark_gray()));
+                for line in char_prefix(&agent.prompt, cap).lines() {
+                    lines.push(Line::from(format!("  {line}")));
+                }
+                if !agent.tool_calls.is_empty() {
+                    lines.push(Line::default());
+                    lines.push(Line::from("tool calls:".dark_gray()));
+                    for call in &agent.tool_calls {
+                        let color = match call.state.as_str() {
+                            "running" => Color::Yellow,
+                            "failed" => Color::Red,
+                            _ => Color::Green,
+                        };
+                        lines.push(Line::from(vec![
+                            Span::raw(format!("  {}", call.name)),
+                            Span::styled(format!(" · {}", call.state), color),
+                        ]));
+                    }
+                }
+                if let Some(error) = &agent.error {
+                    lines.push(Line::default());
+                    lines.push(Line::styled("error:".to_string(), Color::Red));
+                    for line in error.lines() {
+                        lines.push(Line::from(format!("  {line}")));
+                    }
+                }
+                if let Some(result) = &agent.result {
+                    lines.push(Line::default());
+                    lines.push(Line::from("result:".dark_gray()));
+                    for line in char_prefix(result, cap).lines() {
+                        lines.push(Line::from(format!("  {line}")));
+                    }
+                }
+                lines.push(Line::default());
+                lines.push(Line::from(
+                    "Enter expands/collapses · j/k scroll · Esc back".dark_gray(),
+                ));
+            } else {
+                lines.push(Line::from("Agent gone."));
+            }
+        }
+    }
+    let (selected, scroll) = match panel.level {
+        WfLevel::Runs => (panel.run, None),
+        WfLevel::Phases => (panel.phase + 2, None),
+        WfLevel::Agents => (panel.agent + 2, None),
+        WfLevel::Detail => (0, Some(panel.detail_scroll)),
+    };
+    let esc = if matches!(panel.level, WfLevel::Runs) {
+        "hide"
+    } else {
+        "back"
+    };
+    Dock::new(
+        format!(
+            "Workflows · ↑↓ select · Enter drill · Esc {esc} · p pause/resume · x stop · r restart · s save · f filter"
+        ),
+        lines,
+        selected,
+        scroll,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    use super::*;
+    use crate::{
+        tui::model::{Focus, WfLevel},
+        workflow::{WorkflowAgentView, WorkflowRunView},
+    };
+
+    #[test]
+    fn workflow_dock_preserves_phase_counts_and_detail_boundaries() {
+        let mut model = Model::new("/w".into(), crate::types::VisibilitySettings::default());
+        let detail =
+            |label: &str| format!("{}\n{label}界\n{label} tail", "x".repeat(398 - label.len()));
+        let agent = |seq, phase: &str, status: &str| WorkflowAgentView {
+            seq,
+            phase: Some(phase.into()),
+            label: None,
+            prompt: detail("prompt"),
+            status: status.into(),
+            attempts: 1,
+            result: Some(detail("result")),
+            error: None,
+            tool_calls: vec![],
+        };
+        model.set_workflow_runs(vec![WorkflowRunView {
+            id: "run".into(),
+            name: "Build".into(),
+            status: "running".into(),
+            agents: vec![
+                agent(0, "build", "done"),
+                agent(1, "build", "running"),
+                agent(2, "other", "failed"),
+            ],
+            phases: vec!["build".into(), "other".into()],
+            outcome: None,
+        }]);
+        model.workflows.open = true;
+        model.focus = Focus::Workflows;
+        let press = |m: &mut Model, code| {
+            m.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+        };
+        let lines = |m: &Model| {
+            workflows(m, 100)
+                .lines
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+        };
+
+        assert!(
+            workflows(&model, 100)
+                .title
+                .to_string()
+                .contains("Esc hide")
+        );
+        press(&mut model, KeyCode::Enter);
+        assert!(
+            workflows(&model, 100)
+                .title
+                .to_string()
+                .contains("Esc back")
+        );
+        let phases = lines(&model);
+        assert!(
+            phases
+                .iter()
+                .any(|line| line.ends_with("1 running · 1 done")),
+            "{phases:?}"
+        );
+        assert!(
+            phases
+                .iter()
+                .any(|line| line.contains("other") && line.ends_with("1 failed")),
+            "{phases:?}"
+        );
+        press(&mut model, KeyCode::Enter);
+        press(&mut model, KeyCode::Enter);
+        assert_eq!(model.workflows.level, WfLevel::Detail);
+        for expanded in [false, true] {
+            let rendered = lines(&model);
+            for label in ["prompt", "result"] {
+                assert!(rendered.contains(&format!("  {label}界")), "{rendered:?}");
+                assert_eq!(rendered.contains(&format!("  {label} tail")), expanded);
+            }
+            press(&mut model, KeyCode::Enter);
+        }
+        for level in [WfLevel::Agents, WfLevel::Phases, WfLevel::Runs] {
+            press(&mut model, KeyCode::Esc);
+            assert_eq!(model.workflows.level, level);
+            assert!(model.workflows.open);
+        }
+        press(&mut model, KeyCode::Esc);
+        assert!(!model.workflows.open);
+        assert_eq!(model.focus, Focus::Input);
+    }
+}

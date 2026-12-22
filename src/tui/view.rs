@@ -1,227 +1,99 @@
-//! Draws a [`Model`]: the single-session transcript, input line, status
-//! line, and the question popup on top when one is open (ADR-0016).
+//! Renders the single-session transcript, bottom dock, composer and footer.
+
+mod dock;
+
+#[cfg(test)]
+mod grids;
 
 use ratatui::Frame;
-use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
-use ratatui::widgets::{Block, Borders, Clear, Paragraph, Wrap};
+use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 
 use crate::domain::magic_words::find_magic_words;
-use crate::domain::visibility::apply_visibility;
-use crate::types::VisibilityCategory;
+use crate::domain::visibility::{VisibilityProjection, apply_visibility};
+use crate::event::{ToolBlock, ToolState};
+use crate::types::{ReasoningEffort, SessionStatus, VisibilityCategory, VisibilityMode};
 
-use super::model::{EntryKind, Model};
+use super::model::{EntryKind, Focus, Model};
 
 pub fn draw(frame: &mut Frame<'_>, model: &Model) {
-    let [body, input, status] = Layout::vertical([
-        Constraint::Min(3),
-        Constraint::Length(3),
+    let area = frame.area();
+    let workflow = model
+        .workflows
+        .open
+        .then(|| dock::workflows(model, area.width));
+    let question = dock::question(model);
+    let working = model.working();
+    let heading_height = 2;
+    let composer_height = 3;
+    let dock_limit = (area.height / 2).min(
+        area.height
+            .saturating_sub(heading_height + composer_height + 3),
+    );
+    let (workflow_height, question_height) = match (&workflow, &question) {
+        (Some(workflow), Some(question)) => {
+            let question_height = question.height(area.width).min(dock_limit / 2);
+            let workflow_height = workflow
+                .height(area.width)
+                .min(dock_limit - question_height);
+            (
+                workflow_height,
+                question
+                    .height(area.width)
+                    .min(dock_limit - workflow_height),
+            )
+        }
+        (Some(workflow), None) => (workflow.height(area.width).min(dock_limit), 0),
+        (None, Some(question)) => (0, question.height(area.width).min(dock_limit)),
+        (None, None) => (0, 0),
+    };
+    let [heading, body, work, wf, ask, input, footer] = Layout::vertical([
+        Constraint::Length(heading_height),
+        Constraint::Min(1),
+        Constraint::Length(u16::from(working.is_some())),
+        Constraint::Length(workflow_height),
+        Constraint::Length(question_height),
+        Constraint::Length(composer_height),
         Constraint::Length(1),
     ])
-    .areas(frame.area());
+    .areas(area);
+    draw_heading(frame, model, heading);
     draw_transcript(frame, model, body);
+    if let Some((elapsed, step)) = working {
+        const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+        let tick = usize::try_from((elapsed.as_millis() / 100) % SPINNER.len() as u128)
+            .unwrap_or_default();
+        let progress = step.map_or_else(String::new, |step| format!(" · SKILL.state step {step}"));
+        frame.render_widget(
+            Paragraph::new(format!(
+                "{} Working ({}s · Ctrl-C to interrupt){progress}",
+                SPINNER[tick],
+                elapsed.as_secs()
+            )),
+            work,
+        );
+    }
+    if let Some(workflow) = workflow {
+        workflow.draw(frame, wf);
+    }
+    if let Some(question) = question {
+        model.question_viewport.set(question.draw(frame, ask));
+    }
     draw_input(frame, model, input);
-    draw_status(frame, model, status);
-    if model.workflows.open {
-        draw_workflows(frame, model, body);
-    }
-    if !model.questions.is_empty() {
-        draw_question(frame, model, body);
-    }
+    draw_status(frame, model, footer);
 }
 
-/// One-line agent counts by status, for phase rows and the footer.
-fn wf_counts(agents: &[&crate::workflow::WorkflowAgentView]) -> String {
-    let mut parts = Vec::new();
-    for status in ["running", "queued", "done", "failed", "stopped"] {
-        let count = agents.iter().filter(|agent| agent.status == status).count();
-        if count > 0 {
-            parts.push(format!("{count} {status}"));
-        }
-    }
-    if parts.is_empty() {
-        "idle".to_string()
-    } else {
-        parts.join(" · ")
-    }
-}
-
-fn wf_status_color(status: &str) -> Color {
-    match status {
-        "running" => Color::Green,
-        "queued" | "paused" => Color::Yellow,
-        "done" => Color::Gray,
-        "failed" | "stopped" => Color::Red,
-        _ => Color::White,
-    }
-}
-
-#[allow(clippy::too_many_lines)]
-fn draw_workflows(frame: &mut Frame<'_>, model: &Model, area: Rect) {
-    use super::model::WfLevel;
-    let panel = &model.workflows;
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(" Workflows · ↑↓ select · Enter drill · Esc back/close · p pause/resume · x stop · r restart · s save · f filter ");
-    let inner = block.inner(area);
-    frame.render_widget(Clear, area);
-    frame.render_widget(block, area);
-    let mut lines: Vec<Line<'_>> = Vec::new();
-    match panel.level {
-        WfLevel::Runs => {
-            if panel.runs.is_empty() {
-                lines.push(Line::from(
-                    "No workflow runs yet. ultracode or eht_workflow starts one.",
-                ));
-            }
-            for (i, run) in panel.runs.iter().enumerate() {
-                let selected = i == panel.run;
-                let agents: Vec<_> = run.agents.iter().collect();
-                let line = Line::from(vec![
-                    if selected { "> ".into() } else { "  ".into() },
-                    Span::styled(run.name.clone(), wf_status_color(&run.status)),
-                    Span::raw(format!(
-                        " · {} · {} agents · {}",
-                        run.status,
-                        run.agents.len(),
-                        wf_counts(&agents)
-                    )),
-                ]);
-                lines.push(if selected { line.reversed() } else { line });
-            }
-        }
-        WfLevel::Phases => {
-            let phases = panel.phases();
-            let Some(run) = panel.current_run() else {
-                lines.push(Line::from("Run gone."));
-                frame.render_widget(Paragraph::new(lines), inner);
-                return;
-            };
-            lines.push(Line::from(format!(
-                "{} · {} · {} agents",
-                run.name,
-                run.status,
-                run.agents.len()
-            )));
-            lines.push(Line::default());
-            for (i, phase) in phases.iter().enumerate() {
-                let selected = i == panel.phase;
-                let agents: Vec<_> = run
-                    .agents
-                    .iter()
-                    .filter(|agent| {
-                        agent.phase.as_deref().unwrap_or(super::model::WF_NO_PHASE) == phase
-                    })
-                    .collect();
-                let line = Line::from(format!(
-                    "{} {} — {}",
-                    if selected { '>' } else { ' ' },
-                    phase,
-                    wf_counts(&agents)
-                ));
-                lines.push(if selected { line.reversed() } else { line });
-            }
-        }
-        WfLevel::Agents => {
-            const FILTERS: [&str; 6] = ["all", "running", "queued", "done", "failed", "stopped"];
-            let agents = panel.agents();
-            lines.push(Line::from(format!(
-                "agents · filter: {} (f cycles)",
-                FILTERS[panel.filter]
-            )));
-            lines.push(Line::default());
-            for (i, agent) in agents.iter().enumerate() {
-                let selected = i == panel.agent;
-                let label = agent
-                    .label
-                    .clone()
-                    .unwrap_or_else(|| format!("agent {}", agent.seq));
-                let line = Line::from(vec![
-                    if selected { "> ".into() } else { "  ".into() },
-                    Span::styled(format!("#{:<3}", agent.seq), Color::DarkGray),
-                    Span::styled(label, wf_status_color(&agent.status)),
-                    Span::raw(format!(" · {}", agent.status)),
-                ]);
-                lines.push(if selected { line.reversed() } else { line });
-            }
-            if agents.is_empty() {
-                lines.push(Line::from("No agents in this view."));
-            }
-        }
-        WfLevel::Detail => {
-            let agents = panel.agents();
-            if let Some(agent) = agents.get(panel.agent) {
-                let cap = if panel.detail_expanded {
-                    usize::MAX
-                } else {
-                    400
-                };
-                lines.push(Line::from(format!(
-                    "agent #{} · {} · attempts {}{}",
-                    agent.seq,
-                    agent.status,
-                    agent.attempts,
-                    agent
-                        .label
-                        .as_ref()
-                        .map(|label| format!(" · {label}"))
-                        .unwrap_or_default()
-                )));
-                lines.push(Line::default());
-                lines.push(Line::from("prompt:".dark_gray()));
-                for line in agent.prompt.chars().take(cap).collect::<String>().lines() {
-                    lines.push(Line::from(format!("  {line}")));
-                }
-                if !agent.tool_calls.is_empty() {
-                    lines.push(Line::default());
-                    lines.push(Line::from("tool calls:".dark_gray()));
-                    for call in &agent.tool_calls {
-                        let color = match call.state.as_str() {
-                            "running" => Color::Yellow,
-                            "failed" => Color::Red,
-                            _ => Color::Green,
-                        };
-                        lines.push(Line::from(vec![
-                            Span::raw(format!("  {}", call.name)),
-                            Span::styled(format!(" · {}", call.state), color),
-                        ]));
-                    }
-                }
-                if let Some(error) = &agent.error {
-                    lines.push(Line::default());
-                    lines.push(Line::styled("error:".to_string(), Color::Red));
-                    for line in error.lines() {
-                        lines.push(Line::from(format!("  {line}")));
-                    }
-                }
-                if let Some(result) = &agent.result {
-                    lines.push(Line::default());
-                    lines.push(Line::from("result:".dark_gray()));
-                    for line in result.chars().take(cap).collect::<String>().lines() {
-                        lines.push(Line::from(format!("  {line}")));
-                    }
-                }
-                lines.push(Line::default());
-                lines.push(Line::from(
-                    "Enter expands/collapses · j/k scroll · Esc back".dark_gray(),
-                ));
-            } else {
-                lines.push(Line::from("Agent gone."));
-            }
-        }
-    }
-    let scroll = if panel.level == WfLevel::Detail {
-        panel.detail_scroll
-    } else {
-        0
-    };
-    frame.render_widget(
-        Paragraph::new(lines)
-            .scroll((scroll, 0))
-            .wrap(Wrap { trim: false }),
-        inner,
-    );
+fn draw_heading(frame: &mut Frame<'_>, model: &Model, area: Rect) {
+    let lines = vec![
+        Line::from(vec![
+            "eht".bold(),
+            format!(" {} · {}", env!("CARGO_PKG_VERSION"), model.workspace).into(),
+        ]),
+        Line::from("/help commands · eht --continue resumes").dark_gray(),
+    ];
+    frame.render_widget(Paragraph::new(lines), area);
 }
 
 fn category_style(category: VisibilityCategory) -> Style {
@@ -234,77 +106,180 @@ fn category_style(category: VisibilityCategory) -> Style {
     }
 }
 
-fn transcript_text(model: &Model) -> Text<'_> {
-    let Some(session) = model.current() else {
-        return Text::from(format!(
-            "Workspace {}\nStarting a session… /help lists commands.",
-            model.workspace
+fn project(model: &Model, category: VisibilityCategory, text: &str) -> VisibilityProjection {
+    if model.expanded && model.visibility.mode(category) != VisibilityMode::Hidden {
+        return VisibilityProjection {
+            visible: true,
+            text: text.to_string(),
+            folded: false,
+            fold_count: 0,
+        };
+    }
+    apply_visibility(category, text, &model.visibility)
+}
+
+fn fold_line(lines: &mut Vec<Line<'_>>, projection: &VisibilityProjection) {
+    if projection.folded {
+        lines.push(Line::styled(
+            format!("  … {} more lines (Ctrl-E)", projection.fold_count),
+            Color::DarkGray,
         ));
-    };
+    }
+}
+
+fn transcript_text(model: &Model, width: u16) -> Text<'_> {
     let mut lines: Vec<Line<'_>> = Vec::new();
-    for entry in model.transcript(&session.native_ref) {
+    let native_ref = model
+        .current()
+        .map_or("", |session| session.native_ref.as_str());
+    for entry in model.transcript(native_ref) {
         match entry.kind {
             EntryKind::Prompt => {
                 for line in entry.text.lines() {
-                    lines.push(Line::from(vec!["› ".bold(), line.to_string().bold()]));
+                    lines.push(Line::from(vec!["› ".cyan().bold(), line.bold()]));
                 }
             }
-            EntryKind::Card => {
-                for line in entry.text.lines() {
-                    lines.push(Line::styled(line.to_string(), Color::Magenta));
+            EntryKind::Card => lines.extend(
+                entry
+                    .text
+                    .lines()
+                    .map(|line| Line::styled(line, Color::Magenta)),
+            ),
+            EntryKind::Failure => {
+                for (index, line) in entry.text.lines().enumerate() {
+                    lines.push(Line::styled(
+                        format!("{}{line}", if index == 0 { "✗ " } else { "  " }),
+                        Color::Red,
+                    ));
+                }
+            }
+            EntryKind::Tool => {
+                if let Some(tool) = &entry.tool {
+                    tool_lines(&mut lines, tool, model, width);
                 }
             }
             EntryKind::Output(category) => {
-                let projection = if model.expanded {
-                    crate::domain::visibility::VisibilityProjection {
-                        visible: model.visibility.mode(category)
-                            != crate::types::VisibilityMode::Hidden,
-                        text: entry.text.clone(),
-                        folded: false,
-                        fold_count: 0,
-                    }
-                } else {
-                    apply_visibility(category, &entry.text, &model.visibility)
-                };
+                let projection = project(model, category, &entry.text);
                 if !projection.visible {
                     continue;
                 }
-                for line in projection.text.lines() {
-                    lines.push(Line::styled(line.to_string(), category_style(category)));
-                }
-                if projection.folded {
+                for (index, line) in projection.text.lines().enumerate() {
+                    let prefix = if index == 0 && category == VisibilityCategory::UserOutput {
+                        "• "
+                    } else {
+                        "  "
+                    };
                     lines.push(Line::styled(
-                        format!("… {} more lines (Ctrl-E)", projection.fold_count),
-                        Color::DarkGray,
+                        format!("{prefix}{line}"),
+                        category_style(category),
                     ));
                 }
+                fold_line(&mut lines, &projection);
             }
         }
     }
     Text::from(lines)
 }
 
+fn tool_lines(lines: &mut Vec<Line<'_>>, tool: &ToolBlock, model: &Model, width: u16) {
+    let detail = tool
+        .error
+        .as_deref()
+        .filter(|error| !error.is_empty())
+        .unwrap_or(&tool.output);
+    let projection = project(model, VisibilityCategory::ToolCall, detail);
+    if !projection.visible {
+        return;
+    }
+    let (state, color) = match tool.state {
+        ToolState::Running => ("running", Color::Yellow),
+        ToolState::Done => ("done", Color::Green),
+        ToolState::Failed => ("failed", Color::Red),
+    };
+    let argument = &tool.display_argument;
+    let name = if tool.name == "eht_subagent" {
+        "agent"
+    } else {
+        &tool.name
+    };
+    let elapsed = tool.millis();
+    let suffix = format!(" · {state} {}.{:01}s", elapsed / 1000, elapsed % 1000 / 100);
+    let label = format!("{name} {}", argument.lines().next().unwrap_or_default());
+    let available = usize::from(width).saturating_sub(2 + unicode_width(&suffix));
+    lines.push(Line::from(vec![
+        "● ".fg(color),
+        clipped(label.trim_end(), available).to_owned().bold(),
+        suffix.dark_gray(),
+    ]));
+    let mut fenced = false;
+    let mut unified = false;
+    let mut hunk = (0u64, 0u64);
+    let mut result = projection.text.lines().peekable();
+    while let Some(line) = result.next() {
+        let mut style = Style::default();
+        if hunk != (0, 0) {
+            match line.as_bytes().first() {
+                Some(b'-') if hunk.0 > 0 => {
+                    hunk.0 -= 1;
+                    style = style.fg(Color::Red);
+                }
+                Some(b'+') if hunk.1 > 0 => {
+                    hunk.1 -= 1;
+                    style = style.fg(Color::Green);
+                }
+                Some(b' ') if hunk.0 > 0 && hunk.1 > 0 => {
+                    hunk.0 -= 1;
+                    hunk.1 -= 1;
+                }
+                Some(b'\\') => {}
+                _ => hunk = (0, 0),
+            }
+        } else if line == "```diff" {
+            fenced = true;
+        } else if line == "```" {
+            fenced = false;
+            unified = false;
+        } else if line.starts_with("--- ")
+            && result.peek().is_some_and(|line| line.starts_with("+++ "))
+        {
+            unified = true;
+        } else if line.starts_with("@@ ") && (fenced || unified) {
+            hunk = hunk_counts(line).unwrap_or_default();
+        } else if !line.starts_with("+++ ") && !line.starts_with("\\ ") {
+            unified = false;
+        }
+        lines.push(Line::styled(format!("  {line}"), style));
+    }
+    fold_line(lines, &projection);
+}
+
+fn hunk_counts(header: &str) -> Option<(u64, u64)> {
+    fn count(range: &str, sign: char) -> Option<u64> {
+        let range = range.strip_prefix(sign)?;
+        let (start, count) = range.split_once(',').unwrap_or((range, "1"));
+        start.parse::<u64>().ok()?;
+        count.parse().ok()
+    }
+
+    let mut fields = header.strip_prefix("@@ ")?.split_whitespace();
+    let old = count(fields.next()?, '-')?;
+    let new = count(fields.next()?, '+')?;
+    (fields.next()? == "@@").then_some((old, new))
+}
+
 fn draw_transcript(frame: &mut Frame<'_>, model: &Model, area: Rect) {
-    let title = model.current().map_or_else(
-        || " EHT ".to_string(),
-        |s| {
-            format!(
-                " {} · {} · {} ",
-                s.native_ref,
-                s.model.as_deref().unwrap_or("default model"),
-                s.reasoning_effort.map_or("default effort", |e| e.as_str())
-            )
-        },
+    if area.is_empty() {
+        return;
+    }
+    let paragraph = Paragraph::new(transcript_text(model, area.width)).wrap(Wrap { trim: false });
+    let total = model.line_count(area.width, || {
+        u16::try_from(paragraph.line_count(area.width)).unwrap_or(u16::MAX)
+    });
+    let bottom = total.saturating_sub(area.height);
+    frame.render_widget(
+        paragraph.scroll((bottom.saturating_sub(model.scroll), 0)),
+        area,
     );
-    let paragraph = Paragraph::new(transcript_text(model))
-        .wrap(Wrap { trim: false })
-        .block(Block::default().borders(Borders::ALL).title(title));
-    let inner_height = area.height.saturating_sub(2);
-    let total =
-        u16::try_from(paragraph.line_count(area.width.saturating_sub(2))).unwrap_or(u16::MAX);
-    let bottom = total.saturating_sub(inner_height);
-    let offset = bottom.saturating_sub(model.scroll);
-    frame.render_widget(paragraph.scroll((offset, 0)), area);
 }
 
 fn input_line(input: &str) -> Line<'_> {
@@ -326,88 +301,173 @@ fn input_line(input: &str) -> Line<'_> {
 }
 
 fn draw_input(frame: &mut Frame<'_>, model: &Model, area: Rect) {
-    use super::model::Focus;
     let editing = model.focus == Focus::Input;
-    let text = if editing { model.input.as_str() } else { "" };
-    let title = if editing {
-        ""
-    } else {
-        " input · Tab to focus "
-    };
+    let text = model.input.as_str();
+    let mut line = input_line(text);
+    if text.is_empty() {
+        line.spans.push(if editing {
+            "Message eht · /help for commands".dark_gray()
+        } else {
+            "Tab to message eht".dark_gray()
+        });
+    }
+    line.spans.insert(0, "› ".cyan());
+    let cursor_offset = u16::try_from(unicode_width(text))
+        .unwrap_or(u16::MAX)
+        .saturating_add(2);
+    let scroll = cursor_offset.saturating_sub(area.width.saturating_sub(1));
     frame.render_widget(
-        Paragraph::new(input_line(text)).block(Block::default().borders(Borders::ALL).title(title)),
+        Paragraph::new(line)
+            .block(
+                Block::default()
+                    .borders(Borders::TOP | Borders::BOTTOM)
+                    .border_style(Color::DarkGray),
+            )
+            .scroll((0, scroll)),
         area,
     );
-    if editing {
-        let width = u16::try_from(unicode_width(text)).unwrap_or(u16::MAX);
-        frame.set_cursor_position((
-            area.x.saturating_add(1).saturating_add(width),
-            area.y.saturating_add(1),
-        ));
+    if editing && area.width > 0 && area.height > 1 {
+        frame.set_cursor_position((area.x + cursor_offset.saturating_sub(scroll), area.y + 1));
     }
+}
+
+fn status_model_name(model: &Model) -> &str {
+    let current = model.current();
+    let runtime = model.runtime();
+    model
+        .current_turn_runtime()
+        .and_then(|r| r.model.as_deref())
+        .or_else(|| current.and_then(|s| s.model.as_deref()))
+        .or_else(|| {
+            (!current.is_some_and(|s| {
+                matches!(
+                    s.status,
+                    SessionStatus::Running | SessionStatus::WaitingForInput
+                )
+            }))
+            .then(|| runtime.and_then(|r| r.model.as_deref()))
+            .flatten()
+        })
+        .unwrap_or("default model")
 }
 
 fn draw_status(frame: &mut Frame<'_>, model: &Model, area: Rect) {
-    let text = model.notice.clone().unwrap_or_else(|| {
-        let base = format!("{} · /help · Ctrl-D quit", model.workspace);
-        match model.workflow_progress_line() {
-            Some(line) => format!("{line} — {base}"),
-            None => base,
+    let current = model.current();
+    let runtime = model.runtime();
+    let turn_runtime = model.current_turn_runtime();
+    let name = status_model_name(model);
+    let effort = current
+        .and_then(|s| s.reasoning_effort.map(ReasoningEffort::as_str))
+        .or_else(|| runtime.and_then(|r| r.effort.as_deref()))
+        .unwrap_or("default effort");
+    let mut fields = vec![Span::raw(format!(" · {effort}"))];
+    if let Some(percent) = model.remaining_context() {
+        fields.push(Span::raw(format!(" · {percent}% context")));
+    }
+    if turn_runtime
+        .and_then(|runtime| runtime.plan_mode)
+        .unwrap_or_else(|| current.is_some_and(|s| model.plan_mode(&s.id)))
+    {
+        fields.extend([" · ".into(), "plan".yellow()]);
+    }
+    let width = usize::from(area.width);
+    let required = fields.iter().map(Span::width).sum::<usize>() + 4;
+    let available = width.saturating_sub(required);
+    let workspace_width = unicode_width(&model.workspace);
+    let workspace_min = workspace_width.min(12).min(available / 3);
+    let workspace_floor = workspace_width.min(6);
+    let name_min = unicode_width(name).min(18).min(available - workspace_min);
+    let mut right_budget = available.saturating_sub(workspace_min + name_min + 1);
+    let mut workflow_reserved = false;
+    let (mut right, workflow_name) = if let Some(notice) = &model.notice {
+        (clipped(notice, right_budget).trim_end().to_owned(), "")
+    } else if let Some((progress, run_name)) = model.workflow_progress() {
+        let left_floor = name_min.min(3) + workspace_floor;
+        let progress_budget = right_budget.max(available.saturating_sub(left_floor + 1));
+        let compact = progress.strip_suffix(" agents").unwrap_or(&progress);
+        let abbreviated =
+            compact
+                .replacen("running · ", "run ", 1)
+                .replacen("paused · ", "pause ", 1);
+        let fitted = [progress.as_str(), compact, abbreviated.as_str()]
+            .into_iter()
+            .find(|text| unicode_width(text) <= progress_budget)
+            .unwrap_or_else(|| clipped(&abbreviated, progress_budget));
+        right_budget = right_budget.max(unicode_width(fitted));
+        workflow_reserved = true;
+        (fitted.to_owned(), run_name)
+    } else {
+        let status = match current.map(|s| s.status) {
+            Some(SessionStatus::Running) => "running",
+            Some(SessionStatus::WaitingForInput) => "waiting",
+            Some(SessionStatus::Error) => "error",
+            _ if model.input.is_empty() && model.question_answer.is_empty() => "Ctrl-D quit",
+            _ => "ready",
+        };
+        (clipped(status, available).to_owned(), "")
+    };
+    let workflow_name_budget = right_budget.saturating_sub(unicode_width(&right) + 3);
+    if !workflow_name.is_empty() && workflow_name_budget > 0 {
+        let fitted = short_name(workflow_name, workflow_name_budget);
+        if fitted != "…" || workflow_name == "…" {
+            right.push_str(" · ");
+            right.push_str(&fitted);
         }
-    });
+    }
+    let right_width = u16::try_from(unicode_width(&right)).unwrap_or(u16::MAX);
+    let left_budget = available.saturating_sub(usize::from(right_width) + 1);
+    let workspace_min = if workflow_reserved && left_budget < workspace_min + name_min {
+        workspace_floor.min(left_budget.saturating_sub(name_min.min(3)))
+    } else {
+        workspace_min.min(left_budget / 3)
+    };
+    let name_budget = left_budget.saturating_sub(workspace_min);
+    let mut spans = vec![Span::raw(short_name(name, name_budget))];
+    let workspace_width = left_budget.saturating_sub(spans[0].width());
+    spans.extend(fields);
+    if unicode_width(&model.workspace) <= workspace_width {
+        spans.push(Span::raw(format!(" · {}", model.workspace)));
+    } else if workspace_width > 1 {
+        let tail = model
+            .workspace
+            .char_indices()
+            .map(|(index, _)| &model.workspace[index..])
+            .find(|tail| unicode_width(tail) < workspace_width)
+            .unwrap_or("");
+        spans.push(Span::raw(format!(" · …{tail}")));
+    }
+    let [left, right_area] =
+        Layout::horizontal([Constraint::Min(0), Constraint::Length(right_width)]).areas(area);
+    frame.render_widget(Paragraph::new(Line::from(spans)), left);
     frame.render_widget(
-        Paragraph::new(text).style(Style::default().fg(Color::DarkGray)),
-        area,
+        Paragraph::new(right).alignment(Alignment::Right),
+        right_area,
     );
 }
 
-fn draw_question(frame: &mut Frame<'_>, model: &Model, area: Rect) {
-    let question = &model.questions[0];
-    let options = question.options.as_deref().unwrap_or(&[]);
-    let mut lines: Vec<Line<'_>> = question
-        .question
-        .lines()
-        .map(|line| Line::from(line.to_string()))
-        .collect();
-    lines.push(Line::default());
-    for (i, option) in options.iter().enumerate() {
-        let selected = i == model.option_cursor && model.input.is_empty();
-        let line = Line::from(format!("{} {option}", if selected { '>' } else { ' ' }));
-        lines.push(if selected { line.reversed() } else { line });
-    }
-    lines.push(Line::default());
-    lines.push(Line::from(vec![
-        "answer: ".dark_gray(),
-        model.input.as_str().into(),
-    ]));
-    let waiting = model.questions.len() - 1;
-    let title = if waiting > 0 {
-        format!(" Question · {waiting} more waiting ")
+fn short_name(name: &str, width: usize) -> String {
+    if unicode_width(name) <= width {
+        name.to_string()
+    } else if width == 0 {
+        String::new()
     } else {
-        " Question ".to_string()
-    };
+        format!("{}…", clipped(name, width - 1))
+    }
+}
 
-    let width = area.width.saturating_sub(8).min(90);
-    let height = u16::try_from(lines.len())
-        .unwrap_or(u16::MAX)
-        .saturating_add(2)
-        .min(area.height.saturating_sub(2));
-    let popup = Rect {
-        x: area.x + (area.width.saturating_sub(width)) / 2,
-        y: area.y + (area.height.saturating_sub(height)) / 2,
-        width,
-        height,
-    };
-    frame.render_widget(Clear, popup);
-    frame.render_widget(
-        Paragraph::new(lines).wrap(Wrap { trim: false }).block(
-            Block::default()
-                .borders(Borders::ALL)
-                .title(title)
-                .title_bottom(" ↑↓ choose · type to answer freely · Enter send "),
-        ),
-        popup,
-    );
+fn clipped(text: &str, limit: usize) -> &str {
+    if unicode_width(text) <= limit {
+        return text;
+    }
+    let mut end = 0;
+    for (index, ch) in text.char_indices() {
+        let next = index + ch.len_utf8();
+        if unicode_width(&text[..next]) > limit {
+            break;
+        }
+        end = next;
+    }
+    &text[..end]
 }
 
 /// Display width of `text`; wide (CJK) characters take two cells.
@@ -416,28 +476,56 @@ fn unicode_width(text: &str) -> usize {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod test_support {
     #![allow(clippy::unwrap_used)]
 
-    use ratatui::Terminal;
-    use ratatui::backend::TestBackend;
-    use serde_json::json;
+    use super::{Model, draw};
+    use ratatui::{Terminal, backend::TestBackend};
 
-    use super::*;
-    use crate::types::VisibilitySettings;
-
-    fn rendered(model: &Model) -> String {
-        let mut terminal = Terminal::new(TestBackend::new(100, 24)).unwrap();
+    pub(crate) fn snapshot(model: &Model, width: u16, height: u16) -> ratatui::buffer::Buffer {
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|frame| draw(frame, model)).unwrap();
-        let buffer = terminal.backend().buffer();
+        terminal.backend().buffer().clone()
+    }
+
+    pub(crate) fn rows(buffer: &ratatui::buffer::Buffer) -> Vec<String> {
         (0..buffer.area.height)
             .map(|y| {
                 (0..buffer.area.width)
-                    .map(|x| buffer[(x, y)].symbol().to_string())
-                    .collect::<String>()
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect()
             })
-            .collect::<Vec<_>>()
-            .join("\n")
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use serde_json::json;
+
+    use super::test_support::{rows, snapshot};
+    use super::*;
+    use crate::types::VisibilitySettings;
+
+    const SIZES: [(u16, u16); 2] = [(100, 30), (76, 24)];
+
+    fn rendered(model: &Model) -> String {
+        rows(&snapshot(model, 100, 24)).join("\n")
+    }
+
+    fn press(model: &mut Model, code: ratatui::crossterm::event::KeyCode) {
+        use ratatui::crossterm::event::{KeyEvent, KeyModifiers};
+        model.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+
+    fn submit(model: &mut Model, text: &str) {
+        use ratatui::crossterm::event::KeyCode;
+        for c in text.chars() {
+            press(model, KeyCode::Char(c));
+        }
+        press(model, KeyCode::Enter);
     }
 
     fn model_with_session() -> Model {
@@ -491,16 +579,635 @@ mod tests {
     }
 
     #[test]
-    fn question_popup_lists_options() {
+    fn startup_snapshot_shows_heading_and_borderless_layout() {
+        let model = model_with_session();
+        for (width, height) in SIZES {
+            let rows = rows(&snapshot(&model, width, height));
+            let heading = rows[..3].join("\n");
+            let screen = rows.join("\n");
+            for part in ["eht", env!("CARGO_PKG_VERSION"), "/w", "/help"] {
+                assert!(
+                    heading.to_lowercase().contains(part),
+                    "heading lacks {part}:\n{screen}"
+                );
+            }
+            assert!(!screen.contains(['│', '┌', '┐', '└', '┘', '║']), "{screen}");
+            assert!(
+                rows.iter().any(
+                    |row| row.chars().filter(|c| matches!(c, '─' | '━' | '╌')).count()
+                        >= usize::from(width / 2)
+                ),
+                "no horizontal rule:\n{screen}"
+            );
+        }
+    }
+
+    #[test]
+    fn footer_keeps_session_details_when_right_status_is_set() {
         let mut model = model_with_session();
+        model.notice = Some("Ready".into());
+        model.apply_event(
+            "plan.mode",
+            &json!({"sessionId": "abcdef1234", "active": true}),
+        );
+        for (width, height) in SIZES {
+            let buffer = snapshot(&model, width, height);
+            let lines = rows(&buffer);
+            let footer = lines.last().unwrap();
+            for part in ["m-1", "high", "/w"] {
+                assert!(footer.contains(part), "footer lacks {part}: {footer}");
+            }
+            let plan = footer
+                .to_lowercase()
+                .find("plan")
+                .unwrap_or_else(|| panic!("{footer}"));
+            let col = u16::try_from(footer[..plan].chars().count()).unwrap();
+            assert!(
+                matches!(
+                    buffer[(col, height - 1)].fg,
+                    Color::Yellow | Color::LightYellow
+                ),
+                "{footer}"
+            );
+            let status = footer.find("Ready").unwrap_or_else(|| panic!("{footer}"));
+            assert!(
+                footer[..status].chars().count() >= usize::from(width / 2),
+                "{footer}"
+            );
+        }
+    }
+
+    fn dock_offsets(model: &Model, contents: &str) -> [usize; 2] {
+        SIZES.map(|(width, height)| {
+            let rows = rows(&snapshot(model, width, height));
+            let locate = |text: &str| {
+                rows.iter()
+                    .position(|line| line.contains(text))
+                    .unwrap_or_else(|| panic!("missing {text:?}:\n{}", rows.join("\n")))
+            };
+            let transcript = locate("visible-transcript");
+            let panel = locate(contents);
+            let composer = rows
+                .iter()
+                .rposition(|line| line.contains("composer-draft"))
+                .unwrap_or_else(|| panic!("missing composer draft:\n{}", rows.join("\n")));
+            assert!(
+                transcript < panel && panel < composer,
+                "{}",
+                rows.join("\n")
+            );
+            assert!(
+                composer - panel <= usize::from(height / 2) + 1,
+                "dock starts too high:\n{}",
+                rows.join("\n")
+            );
+            composer - panel
+        })
+    }
+
+    fn assert_compact_dock(model: &Model, contents: &str) {
+        let [wide, narrow] = dock_offsets(model, contents);
+        assert!(
+            wide.abs_diff(narrow) <= 1,
+            "dock moved relative to the composer: {wide} vs {narrow} rows"
+        );
+    }
+
+    fn add_visible_transcript(model: &mut Model) {
+        model.apply_event(
+            "stream",
+            &json!({
+                "sessionRef": "n-1", "category": "userOutput", "text": "visible-transcript"
+            }),
+        );
+    }
+
+    #[test]
+    fn question_dock_snapshot_preserves_transcript_and_composer() {
+        use ratatui::crossterm::event::KeyCode;
+
+        let mut model = model_with_session();
+        add_visible_transcript(&mut model);
         model.apply_event(
             "tool.question",
             &json!({"requestId": "q", "sessionRef": "n-1", "question": "Ship it?",
                     "options": ["yes-option", "no-option"]}),
         );
+        press(&mut model, KeyCode::Tab);
+        model.input = "composer-draft".into();
+        assert_compact_dock(&model, "Ship it?");
+        for (width, height) in SIZES {
+            let screen = rows(&snapshot(&model, width, height)).join("\n");
+            assert!(
+                screen.contains("yes-option") && screen.contains("no-option"),
+                "{screen}"
+            );
+        }
+    }
+
+    #[test]
+    fn long_question_dock_scrolls_to_the_selected_option() {
+        use ratatui::crossterm::event::KeyCode;
+
+        let mut model = model_with_session();
+        add_visible_transcript(&mut model);
+        let options: Vec<_> = (1..=26).map(|n| format!("answer-choice-{n:02}")).collect();
+        model.apply_event("tool.question", &json!({
+            "requestId": "q", "sessionRef": "n-1", "question": "What should we do?", "options": options
+        }));
+        for _ in 1..options.len() {
+            press(&mut model, KeyCode::Down);
+        }
+        press(&mut model, KeyCode::Tab);
+        model.input = "composer-draft".into();
+        dock_offsets(&model, "answer-choice-26");
+        for (width, height) in SIZES {
+            let lines = rows(&snapshot(&model, width, height));
+            assert!(
+                lines
+                    .iter()
+                    .filter(|line| line.contains("answer-choice-"))
+                    .count()
+                    <= usize::from(height / 2)
+            );
+        }
+    }
+
+    #[test]
+    fn workflows_dock_snapshot_preserves_transcript_and_composer() {
+        use ratatui::crossterm::event::KeyCode;
+
+        let mut model = model_with_session();
+        add_visible_transcript(&mut model);
+        submit(&mut model, "/workflows");
+        model.set_workflow_runs(vec![crate::workflow::WorkflowRunView {
+            id: "run-1".into(),
+            name: "Render workflow".into(),
+            status: "running".into(),
+            agents: vec![],
+            phases: vec![],
+            outcome: None,
+        }]);
+        press(&mut model, KeyCode::Tab);
+        model.input = "composer-draft".into();
+        assert_compact_dock(&model, "Render workflow");
+    }
+
+    #[test]
+    fn workflow_confirmation_uses_the_bottom_dock() {
+        assert_approval_dock("Run workflow 'render' (preview)?", &["Yes", "No"]);
+    }
+
+    #[test]
+    fn spec_approval_uses_the_bottom_dock() {
+        assert_approval_dock(
+            "Approve this Quint specification of the plan?",
+            &["Approve"],
+        );
+    }
+
+    fn assert_approval_dock(question: &str, options: &[&str]) {
+        use ratatui::crossterm::event::KeyCode;
+
+        let mut model = model_with_session();
+        add_visible_transcript(&mut model);
+        model.apply_event("tool.question", &json!({
+            "requestId": "approval", "sessionRef": "n-1", "question": question, "options": options
+        }));
+        press(&mut model, KeyCode::Tab);
+        model.input = "composer-draft".into();
+        assert_compact_dock(&model, question);
+        for (width, height) in SIZES {
+            let screen = rows(&snapshot(&model, width, height)).join("\n");
+            assert!(
+                options.iter().all(|option| screen.contains(option)),
+                "{screen}"
+            );
+        }
+    }
+
+    #[test]
+    fn plan_and_purple_html_cards_remain_inline() {
+        let mut model = model_with_session();
+        add_visible_transcript(&mut model);
+        model.apply_event(
+            "tool.plan",
+            &json!({
+                "sessionRef": "n-1", "title": "Review the render", "html": "<p>Plan detail</p>"
+            }),
+        );
+        model.apply_event("tool.html", &json!({
+            "sessionRef": "n-1", "blocks": [{"contentType": "html", "content": "<p>Browser card detail</p>"}]
+        }));
+        let buffer = snapshot(&model, 76, 24);
+        let lines = rows(&buffer);
+        let locate = |text: &str| lines.iter().position(|row| row.contains(text)).unwrap();
+        let html = locate("Browser card detail");
+        assert!(locate("visible-transcript") < locate("Review the render"));
+        assert!(locate("Review the render") < html);
+        let line = &lines[html];
+        let prefix = &line[..line.find("Browser card detail").unwrap()];
+        let cell = &buffer[(
+            u16::try_from(prefix.chars().count()).unwrap(),
+            u16::try_from(html).unwrap(),
+        )];
+        assert!(
+            matches!(cell.fg, Color::Magenta | Color::LightMagenta),
+            "{cell:?}"
+        );
+    }
+
+    #[test]
+    fn skill_progress_joins_the_working_line() {
+        let mut model = model_with_session();
+        for (count, display) in [(0, 1), (1, 2), (1, 2)] {
+            model.apply_event(
+                "skill.state",
+                &json!({"sessionRef": "n-1", "phase": "active", "steps": count}),
+            );
+            let screen = rendered(&model);
+            assert!(
+                screen.lines().any(|line| {
+                    line.contains("Working") && line.contains(&format!("step {display}"))
+                }),
+                "{screen}"
+            );
+        }
+        for phase in ["done", "blocked"] {
+            model.apply_event(
+                "skill.state",
+                &json!({"sessionRef": "n-1", "phase": phase, "steps": 1}),
+            );
+            assert!(rendered(&model).contains(&format!("{phase} after 1 steps")));
+        }
+    }
+
+    #[test]
+    fn long_single_line_questions_page_without_answering() {
+        use crate::tui::model::{Action, Focus};
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        for (width, height) in SIZES {
+            for (start, end, options, key, expected) in [
+                (
+                    "Question-start",
+                    "question-end?",
+                    ["Text", "JSON"],
+                    KeyCode::Enter,
+                    "note",
+                ),
+                (
+                    "Run workflow 'render'",
+                    "confirmation-end)?",
+                    ["Yes", "No"],
+                    KeyCode::Char('2'),
+                    "No",
+                ),
+            ] {
+                let mut model = model_with_session();
+                add_visible_transcript(&mut model);
+                model.input = "composer-draft".into();
+                model.apply_event("tool.question", &json!({
+                    "requestId": "q", "sessionRef": "n-1", "options": options,
+                    "question": format!("{start} {}{end}", "description continues here ".repeat(90))
+                }));
+                let screen = |m: &Model| rows(&snapshot(m, width, height)).join("\n");
+                assert!(screen(&model).contains(options[0]));
+                for (code, endpoint) in [(KeyCode::PageUp, start), (KeyCode::PageDown, end)] {
+                    for _ in 0..6 {
+                        assert!(
+                            model
+                                .on_key(KeyEvent::new(code, KeyModifiers::SHIFT))
+                                .is_none()
+                        );
+                        let rendered = screen(&model);
+                        for text in ["? Question", "visible-transcript", "composer-draft"] {
+                            assert!(rendered.contains(text), "{rendered}");
+                        }
+                        assert_eq!(model.questions.len(), 1);
+                        assert_eq!(model.scroll, 0);
+                    }
+                    assert!(screen(&model).contains(endpoint));
+                }
+                press(&mut model, KeyCode::Down);
+                assert!(screen(&model).contains(&format!("› 2. {}", options[1])));
+                press(&mut model, KeyCode::Up);
+                assert!(screen(&model).contains(&format!("› 1. {}", options[0])));
+                press(&mut model, KeyCode::Tab);
+                assert_eq!(model.focus, Focus::Input);
+                press(&mut model, KeyCode::Tab);
+                assert_eq!(model.focus, Focus::Question);
+                if key == KeyCode::Enter {
+                    for c in expected.chars() {
+                        press(&mut model, KeyCode::Char(c));
+                    }
+                    assert!(screen(&model).contains("Answer: note"));
+                }
+                assert_eq!(
+                    model.on_key(KeyEvent::new(key, KeyModifiers::NONE)),
+                    Some(Action::Answer {
+                        request_id: "q".into(),
+                        answer: expected.into()
+                    })
+                );
+                assert_eq!(model.input, "composer-draft");
+            }
+        }
+    }
+
+    #[test]
+    fn long_alloy_approval_pages_independently_of_the_transcript() {
+        use crate::tui::model::Action;
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let source = (1..=40)
+            .map(|n| format!("// source-line-{n:02}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        for (width, height) in SIZES {
+            let mut model = model_with_session();
+            model.input = "composer-draft".into();
+            let question = json!({
+                "requestId": "approval", "sessionRef": "n-1", "options": ["Approve"],
+                "question": format!("Approve this Alloy specification of the plan?\n\n```\n{source}\n```")
+            });
+            let screen = |m: &Model| rows(&snapshot(m, width, height)).join("\n");
+            for answer_key in [KeyCode::Enter, KeyCode::Char('1')] {
+                model.apply_event("tool.question", &question);
+                assert!(screen(&model).contains("1. Approve"));
+                for (code, expected) in [
+                    (KeyCode::PageUp, "source-line-01"),
+                    (KeyCode::PageDown, "source-line-40"),
+                ] {
+                    for _ in 0..6 {
+                        let key = KeyEvent::new(code, KeyModifiers::SHIFT);
+                        assert!(model.on_key(key).is_none());
+                        assert!(screen(&model).contains("composer-draft"));
+                    }
+                    assert!(screen(&model).contains(expected));
+                }
+                assert!(screen(&model).contains("1. Approve"));
+                assert_eq!(model.scroll, 0);
+                press(&mut model, KeyCode::PageUp);
+                assert_eq!(model.scroll, 10);
+                press(&mut model, KeyCode::PageDown);
+                assert_eq!(
+                    model.on_key(KeyEvent::new(answer_key, KeyModifiers::NONE)),
+                    Some(Action::Answer {
+                        request_id: "approval".into(),
+                        answer: "Approve".into()
+                    })
+                );
+                assert_eq!(model.input, "composer-draft");
+            }
+        }
+    }
+
+    fn set_status(model: &mut Model, status: SessionStatus) {
+        let mut session = model.current().unwrap().clone();
+        session.status = status;
+        model.apply_event("sessions", &json!({"sessions": [session]}));
+    }
+
+    #[test]
+    fn turn_model_and_plan_override_only_the_active_turn() {
+        let mut model = model_with_session();
+        let footer = |m: &Model| rows(&snapshot(m, 76, 24)).pop().unwrap();
+        assert!(footer(&model).contains("m-1"));
+        model.apply_event(
+            "runtime.info",
+            &json!({"sessionRef": "n-1", "model": "planner", "planMode": true}),
+        );
+        for status in [SessionStatus::Running, SessionStatus::WaitingForInput] {
+            set_status(&mut model, status);
+            let buffer = snapshot(&model, 76, 24);
+            let line = rows(&buffer).pop().unwrap();
+            assert!(line.starts_with("planner"), "{line}");
+            let prefix = &line[..line.find(" · plan").unwrap() + " · ".len()];
+            let column = u16::try_from(unicode_width(prefix)).unwrap();
+            assert_eq!(buffer[(column, 23)].fg, Color::Yellow);
+        }
+        set_status(&mut model, SessionStatus::Idle);
+        assert!(footer(&model).starts_with("m-1"));
+        assert!(!footer(&model).contains("plan"));
+        for active in [true, false] {
+            model.apply_event(
+                "plan.mode",
+                &json!({"sessionId": "abcdef1234", "active": active}),
+            );
+            assert_eq!(footer(&model).contains("plan"), active);
+        }
+        set_status(&mut model, SessionStatus::Running);
+        assert!(footer(&model).starts_with("m-1"));
+        assert!(!footer(&model).contains("plan"));
+    }
+
+    #[test]
+    fn quit_hint_and_ctrl_d_both_require_empty_buffers() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut model = model_with_session();
+        set_status(&mut model, SessionStatus::Idle);
+        let ctrl_d = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
+        model.input = "composer draft".into();
+        assert!(!rendered(&model).contains("Ctrl-D quit"));
+        assert!(model.on_key(ctrl_d).is_none());
+        assert!(!model.quit);
+        model.input.clear();
+        model.apply_event(
+            "tool.question",
+            &json!({"requestId": "q", "sessionRef": "n-1", "question": "Why?"}),
+        );
+        press(&mut model, KeyCode::Char('x'));
+        assert!(!rendered(&model).contains("Ctrl-D quit"));
+        assert!(model.on_key(ctrl_d).is_none());
+        assert!(!model.quit);
+        press(&mut model, KeyCode::Backspace);
+        assert!(rendered(&model).contains("Ctrl-D quit"));
+        assert!(model.on_key(ctrl_d).is_none());
+        assert!(model.quit);
+    }
+
+    #[test]
+    fn remaining_context_is_hidden_for_a_zero_budget() {
+        let mut model = model_with_session();
+        model.apply_event(
+            "runtime.info",
+            &json!({"sessionRef": "n-1", "provider": "Anthropic"}),
+        );
+        model.apply_event(
+            "stream",
+            &json!({"sessionRef": "n-1", "usage": {"input": 30, "output": 0, "effectiveBudget": 0}}),
+        );
+        assert!(!rendered(&model).contains("context"));
+    }
+
+    #[test]
+    fn command_diagnostic_is_readable_and_recorded_once() {
+        let mut model = model_with_session();
+        submit(&mut model, "/effort bogus");
+        for (width, height) in SIZES {
+            let screen = rows(&snapshot(&model, width, height));
+            let transcript = screen[..screen.len() - 4].join("\n");
+            assert_eq!(transcript.matches("Unknown effort bogus").count(), 1);
+            for value in ["none", "minimal", "low", "medium", "high", "xhigh", "max"] {
+                assert!(transcript.contains(value), "{transcript}");
+            }
+        }
+        assert_eq!(model.transcript("n-1").len(), 1);
+    }
+
+    #[test]
+    fn tool_label_survives_a_truncated_later_input_field() {
+        use crate::event::{MAX_TEXT_BYTES, StreamChunk, TurnAccumulator};
+        use jcode_sdk::ApiEvent;
+
+        let mut model = model_with_session();
+        let mut turn = TurnAccumulator::default();
+        let events = [
+            ApiEvent::ToolStart {
+                session_id: "n-1".into(),
+                call_id: "edit".into(),
+                name: "edit".into(),
+            },
+            ApiEvent::ToolInputDelta {
+                session_id: "n-1".into(),
+                call_id: "edit".into(),
+                delta: r#"{"path":"src/important.rs","replacement":""#.into(),
+            },
+            ApiEvent::ToolInputDelta {
+                session_id: "n-1".into(),
+                call_id: "edit".into(),
+                delta: "x".repeat(MAX_TEXT_BYTES),
+            },
+            ApiEvent::ToolDone {
+                session_id: "n-1".into(),
+                call_id: "edit".into(),
+                name: "edit".into(),
+                output: "updated".into(),
+                error: None,
+            },
+        ];
+        for (index, event) in events.into_iter().enumerate() {
+            let Some(StreamChunk::Tool(tool)) = turn.push(event) else {
+                panic!("missing tool projection");
+            };
+            assert!(tool.input.len() <= MAX_TEXT_BYTES + '…'.len_utf8());
+            assert!(tool.display_argument.len() <= 2048 + '…'.len_utf8());
+            model.apply_event("stream", &json!({"sessionRef": "n-1", "tool": tool}));
+            if index >= 2 {
+                let state = if index == 2 { "running" } else { "done" };
+                assert!(rendered(&model).contains(&format!("edit src/important.rs · {state}")));
+            }
+        }
+    }
+
+    #[test]
+    fn dense_footer_reserves_the_full_status() {
+        let mut model = model_with_session();
+        model.workspace = "/very-long-directory".repeat(4) + "/project";
+        let mut session = model.current().unwrap().clone();
+        session.reasoning_effort = None;
+        model.apply_event("sessions", &json!({"sessions": [session]}));
+        model.apply_event("runtime.info", &json!({
+            "sessionRef": "n-1", "provider": "Anthropic", "model": "recognizable-model-with-a-long-suffix", "planMode": true
+        }));
+        model.apply_event(
+            "stream",
+            &json!({
+                "sessionRef": "n-1", "usage": {"input": 0, "output": 0, "effectiveBudget": 100}
+            }),
+        );
+        let footer = |m: &Model, width| rows(&snapshot(m, width, 24)).pop().unwrap();
+        let status = footer(&model, 76);
+        assert!(status.ends_with("running"), "{status}");
+        for field in [
+            "recognizable",
+            "default effort",
+            "100% context",
+            "plan",
+            "project",
+        ] {
+            assert!(status.contains(field), "{status}");
+        }
+        model.set_workflow_runs(vec![crate::workflow::WorkflowRunView {
+            id: "run".into(),
+            name: "a very long workflow name".repeat(4),
+            status: "running".into(),
+            agents: vec![],
+            phases: vec![],
+            outcome: None,
+        }]);
+        let status = footer(&model, 76);
+        assert!(status.ends_with("running · 0/0 agents"), "{status}");
+        let status = footer(&model, 60);
+        assert!(status.starts_with("re"), "{status}");
+        for field in ["oject", "default effort", "100% context", "plan"] {
+            assert!(status.contains(field), "{status}");
+        }
+        assert!(status.ends_with("0/0"), "{status}");
+    }
+
+    #[test]
+    fn footer_prioritizes_left_fields_and_workflow_counts() {
+        let mut model = model_with_session();
+        model.apply_event(
+            "runtime.info",
+            &json!({"sessionRef": "n-1", "provider": "Anthropic", "model": "recognizable-model-with-a-long-suffix", "planMode": true}),
+        );
+        model.apply_event(
+            "stream",
+            &json!({"sessionRef": "n-1", "usage": {"input": 30, "output": 0, "effectiveBudget": 100}}),
+        );
+        model.notice =
+            Some("A long notice that should not take space from the required fields".into());
+        for (width, height) in SIZES {
+            let buffer = snapshot(&model, width, height);
+            let footer = rows(&buffer).pop().unwrap();
+            for field in [
+                "recognizable-",
+                "high",
+                "70% context",
+                "plan",
+                "/w",
+                "A long notice",
+            ] {
+                assert!(footer.contains(field), "{footer}");
+            }
+            let plan = footer.find(" · plan").unwrap() + " · ".len();
+            let column = u16::try_from(unicode_width(&footer[..plan])).unwrap();
+            assert_eq!(buffer[(column, height - 1)].fg, Color::Yellow);
+        }
+        model.notice = None;
+        model.set_workflow_runs(vec![crate::workflow::WorkflowRunView {
+            id: "run".into(),
+            name: "name that is too long to show in its entirety".repeat(4),
+            status: "paused".into(),
+            agents: vec![],
+            phases: vec![],
+            outcome: None,
+        }]);
+        for (width, height) in SIZES {
+            let footer = rows(&snapshot(&model, width, height)).pop().unwrap();
+            assert!(footer.contains("paused · 0/0 agents"), "{footer}");
+        }
+    }
+
+    #[test]
+    fn advisor_has_a_tool_marker_and_advisor_label() {
+        let mut model = model_with_session();
+        model.apply_event(
+            "tool.advisor",
+            &json!({
+                "subject": "the proposed plan", "opinion": "check rollback before shipping"
+            }),
+        );
         let screen = rendered(&model);
-        assert!(screen.contains("Ship it?"));
-        assert!(screen.contains("> yes-option"));
-        assert!(screen.contains("  no-option"));
+        assert!(
+            screen
+                .lines()
+                .any(|row| row.trim_start().starts_with("● advisor")),
+            "{screen}"
+        );
     }
 }

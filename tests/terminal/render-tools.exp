@@ -1,0 +1,191 @@
+# GNU Screen supplies a VT cell grid. Its UTF-8 copy buffer preserves the
+# current viewport (unlike hardcopy on older Screen versions).
+lassign $argv binary workspace sandbox width height scenario approval_key
+if {$scenario eq ""} { set scenario render-tools }
+set size ${width}x${height}
+set session eht-$size
+set dump [file join $sandbox $size.txt]
+set env(TERM) xterm-256color
+unset -nocomplain env(COLUMNS) env(LINES)
+log_user 0
+set timeout 8
+set command [list $binary $workspace]
+if {$scenario eq "render-alloy-approval"} {
+    # Restrict only EHT's PATH. Screen and Expect keep their normal tools.
+    set command [linsert $command 0 /usr/bin/env "PATH=[file join $sandbox terminal-path]"]
+}
+spawn -noecho sh -c {stty cols "$1" rows "$2" || exit; name=$3; shift 3; exec screen -U -c /dev/null -S "$name" "$@"} pty $width $height $session {*}$command
+
+proc snapshot {} {
+    global session dump
+    file delete -force $dump
+    # Screen can repaint while entering/leaving copy mode. Drain its attached
+    # PTY while the command runs so that repaint cannot block the export.
+    if {[catch {exec screen -S $session -X eval copy {stuff "H L$ "} "writebuf -e UTF-8 $dump" &}]} { return "" }
+    expect {
+        -timeout 1
+        -re {.+} { exp_continue -continue_timer }
+        eof { fail "eht exited while capturing the viewport" "" }
+        timeout {}
+    }
+    if {![file exists $dump]} { return "" }
+    set file [open $dump r]
+    fconfigure $file -encoding utf-8
+    set text [read $file]
+    close $file
+    return $text
+}
+
+proc fail {message screen} {
+    set label $::size
+    if {$::approval_key ne ""} { append label " ($::approval_key)" }
+    puts stderr "$label: $message"
+    if {$screen ne ""} { puts stderr "--- terminal viewport ---\n$screen" }
+    exit 1
+}
+
+# Wait for a screen frame, then use a real round trip as the readiness probe.
+# Neither the startup wording nor an implementation-specific session ID is required.
+expect {
+    -exact {画面} {}
+    eof { fail "eht exited before displaying fake session" "" }
+    timeout { fail "fake session did not become visible" [snapshot] }
+}
+set ready 0
+for {set attempt 0} {$attempt < 3 && !$ready} {incr attempt} {
+    send -- "日本語\r"
+    expect {
+        -timeout 2
+        -exact {planned} { set ready 1 }
+        eof { fail "eht exited before answering the CJK probe" "" }
+        timeout {}
+    }
+}
+if {!$ready} { fail "CJK probe never completed a turn" [snapshot] }
+
+# Retry the actual assertion to allow asynchronous SDK events and redraws.
+# A broken render still supplies its final viewport in the failure diagnostic.
+proc layout_error {screen height} {
+    set rows [split [string trimright $screen \n] \n]
+    if {[llength $rows] != $height} {
+        return "expected $height visible rows, found [llength $rows]"
+    }
+    if {[string first "画面" [lindex $rows end]] < 0} {
+        return "CJK workspace name not intact in status row"
+    }
+    if {[string first "› 日本語" $screen] < 0} {
+        return "CJK prompt not intact in transcript"
+    }
+    if {[string first "› render-tools" $screen] < 0} {
+        return "submitted prompt not visible in transcript"
+    }
+    set headers {}
+    for {set row 0} {$row < $height} {incr row} {
+        if {[regexp {●[[:space:]]+edit\y} [lindex $rows $row]]} { lappend headers $row }
+    }
+    if {[llength $headers] != 2} {
+        return "expected 2 separate edit headers, found [llength $headers]"
+    }
+    lassign $headers first second
+    foreach {start end} [list $first $second $second $height] {
+        set header [lindex $rows $start]
+        if {![regexp {(alpha|beta)\.txt} $header -> file]} {
+            return "missing assembled path in edit header: $header"
+        }
+        set body [lrange $rows [expr {$start + 1}] [expr {$end - 1}]]
+        set result [lsearch -glob $body "*$file-result*"]
+        set detail [lsearch -glob $body "*$file-detail*"]
+        if {$result < 0 || $detail <= $result} {
+            return "expected $file-result and $file-detail on ordered separate rows under $file.txt"
+        }
+    }
+    foreach file {alpha beta} {
+        if {[regexp -all -- "$file\\.txt" $screen] != 1} {
+            return "expected exactly one $file.txt on screen"
+        }
+    }
+    return ""
+}
+
+proc alloy_layout_error {screen height endpoint require_option require_draft} {
+    if {[string first "Alloy approval failed:" $screen] >= 0} {
+        fail "Alloy verification returned an error before approval" $screen
+    }
+    set rows [split [string trimright $screen \n] \n]
+    if {[llength $rows] != $height} {
+        return "expected $height visible rows, found [llength $rows]"
+    }
+    set source_row [lsearch -glob $rows "*Alloy source row $endpoint*"]
+    if {$source_row < 0} {
+        return "expected Alloy source endpoint row $endpoint"
+    }
+    if {$require_option && [lsearch -regexp $rows {1\. Approve}] < 0} {
+        return "expected the numbered Approve option in the bottom dock"
+    }
+    if {$require_draft && [lsearch -glob $rows {*composer-draft*}] < 0} {
+        return "expected the composer draft to remain visible"
+    }
+    return ""
+}
+
+proc assert_no_alloy_submission {screen} {
+    set log [open [file join $::sandbox harness.log] r]
+    set text [read $log]
+    close $log
+    if {[string first "Alloy approval fixture received ToolResult" $text] >= 0} {
+        fail "Alloy tool was submitted before an explicit approval key" $screen
+    }
+}
+
+proc alloy_receipt_error {screen} {
+    if {[string first "Alloy approval failed:" $screen] >= 0} {
+        fail "SDK did not receive a successful Alloy approval" $screen
+    }
+    if {[string first "Alloy approval received" $screen] < 0} {
+        return "Approval key did not produce an SDK approval receipt"
+    }
+    return ""
+}
+
+proc await_layout {timeout_ms assertion args} {
+    set deadline [expr {[clock milliseconds] + $timeout_ms}]
+    while {1} {
+        set screen [snapshot]
+        set error [$assertion $screen {*}$args]
+        if {$error eq ""} { return $screen }
+        if {[clock milliseconds] >= $deadline} { fail $error $screen }
+        after 100
+    }
+}
+
+send -- "$scenario\r"
+if {$scenario eq "render-alloy-approval"} {
+    await_layout 20000 alloy_layout_error $height 48 1 0
+    send -- "\tcomposer-draft\t"
+    set screen [await_layout 8000 alloy_layout_error $height 48 1 1]
+    assert_no_alloy_submission $screen
+
+    # xterm's Shift-Page Up/Down sequences reach the focused question pane.
+    for {set n 0} {$n < 8} {incr n} { send -- "\033\[5;2~"; after 40 }
+    set screen [await_layout 8000 alloy_layout_error $height 01 0 1]
+    assert_no_alloy_submission $screen
+    for {set n 0} {$n < 8} {incr n} { send -- "\033\[6;2~"; after 40 }
+    set screen [await_layout 8000 alloy_layout_error $height 48 1 1]
+    assert_no_alloy_submission $screen
+
+    switch -- $approval_key {
+        enter { send -- "\r" }
+        digit { send -- "1" }
+        default { fail "unknown approval key: $approval_key" $screen }
+    }
+    set screen [await_layout 8000 alloy_receipt_error]
+    send -- [string repeat "\177" [string length "composer-draft"]]
+} else {
+    set screen [await_layout 5000 layout_error $height]
+}
+send -- "\004"
+set timeout 5
+expect {
+    eof {}
+    timeout { fail "eht did not exit on Ctrl-D" $screen }
+}

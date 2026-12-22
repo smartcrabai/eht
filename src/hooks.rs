@@ -7,7 +7,7 @@
 
 use std::io::Write as _;
 use std::path::Path;
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -118,13 +118,13 @@ fn hook_env(
 }
 
 /// One synchronous hook run with stdin, bounded by `timeout`. Returns the
-/// exit code and captured streams; a timeout or spawn failure is `Err`.
+/// exit status and captured streams; a timeout or spawn failure is `Err`.
 fn run_sync(
     words: &[String],
     stdin_data: &str,
     timeout: Duration,
     env: impl FnOnce(&mut Command),
-) -> Result<(Option<i32>, String, String), String> {
+) -> Result<(ExitStatus, String, String), String> {
     let mut command = Command::new(&words[0]);
     command
         .args(&words[1..])
@@ -139,9 +139,7 @@ fn run_sync(
         command.process_group(0);
     }
     env(&mut command);
-    let mut child = command
-        .spawn()
-        .map_err(|e| format!("hook {}: spawn failed: {e}", words[0]))?;
+    let mut child = command.spawn().map_err(|e| format!("spawn failed: {e}"))?;
     // Pipe reads must not deadlock a chatty hook: drain on threads while the
     // clock runs.
     let mut stdout_pipe = child.stdout.take();
@@ -175,7 +173,7 @@ fn run_sync(
                 break;
             }
             Ok(None) => std::thread::sleep(Duration::from_millis(5)),
-            Err(e) => return Err(format!("hook wait failed: {e}")),
+            Err(e) => return Err(format!("wait failed: {e}")),
         }
     }
     if timed_out {
@@ -197,13 +195,54 @@ fn run_sync(
         }
         let _ = child.kill();
     }
-    let status = child.wait().map_err(|e| format!("hook wait failed: {e}"))?;
+    let status = child.wait().map_err(|e| format!("wait failed: {e}"))?;
     let stdout = String::from_utf8_lossy(&stdout_thread.join().unwrap_or_default()).into_owned();
     let stderr = String::from_utf8_lossy(&stderr_thread.join().unwrap_or_default()).into_owned();
     if timed_out {
-        return Err(format!("hook {}: timed out", words[0]));
+        return Err("timed out".to_string());
     }
-    Ok((status.code(), stdout, stderr))
+    Ok((status, stdout, stderr))
+}
+
+fn hook_name(program: &str) -> &str {
+    Path::new(program)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("<unknown>")
+}
+
+fn process_failure(status: ExitStatus, stderr: &str) -> String {
+    let stderr: String = stderr.trim().chars().take(2000).collect();
+    if stderr.is_empty() {
+        status.to_string()
+    } else {
+        format!("{status}: {stderr}")
+    }
+}
+
+fn record_denial(
+    report: &impl Fn(&str, &str),
+    block: &mut Option<String>,
+    name: &str,
+    reason: String,
+    fallback: impl FnOnce() -> String,
+) {
+    let display_reason = reason.trim();
+    report(
+        name,
+        if display_reason.is_empty() {
+            "blocked by hook"
+        } else {
+            display_reason
+        },
+    );
+    block.get_or_insert_with(|| {
+        if reason.is_empty() {
+            fallback()
+        } else {
+            reason
+        }
+    });
 }
 
 /// The `pre_tool` gate chain for one custom tool call. Gates run in declared
@@ -220,6 +259,26 @@ pub fn run_gates(
     cwd: &Path,
     timeout: Duration,
 ) -> GateOutcome {
+    run_gates_reporting(
+        commands,
+        tool_name,
+        input,
+        session_id,
+        cwd,
+        timeout,
+        |_, _| {},
+    )
+}
+
+pub(crate) fn run_gates_reporting(
+    commands: &[String],
+    tool_name: &str,
+    input: &Value,
+    session_id: &str,
+    cwd: &Path,
+    timeout: Duration,
+    report: impl Fn(&str, &str),
+) -> GateOutcome {
     let mut input = input.clone();
     let mut context = Vec::new();
     let mut block: Option<String> = None;
@@ -231,9 +290,11 @@ pub fn run_gates(
             Ok(words) => words,
             Err(error) => {
                 tracing::warn!("pre_tool hook skipped: {error}");
+                report("<unknown>", &error);
                 continue;
             }
         };
+        let name = hook_name(&words[0]);
         let stdin_data = input.to_string();
         let payload = json!({
             "tool_name": tool_name,
@@ -242,48 +303,48 @@ pub fn run_gates(
         let result = run_sync(&words, &stdin_data, timeout, |command| {
             hook_env(command, "pre_tool", tool_name, session_id, cwd, &payload);
         });
-        let Ok((code, stdout, stderr)) = result else {
-            tracing::warn!(
-                "pre_tool hook failed open: {}",
-                result.err().unwrap_or_default()
-            );
-            continue;
-        };
-        if code == Some(2) {
-            if block.is_none() {
-                let reason: String = stderr.trim().chars().take(2000).collect();
-                block = Some(if reason.is_empty() {
-                    format!("blocked by hook {}", words[0])
-                } else {
-                    reason
-                });
+        let (status, stdout, stderr) = match result {
+            Ok(output) => output,
+            Err(error) => {
+                tracing::warn!("pre_tool hook {name} failed open: {error}");
+                report(name, &error);
+                continue;
             }
+        };
+        if status.code() == Some(2) {
+            let reason: String = stderr.trim().chars().take(2000).collect();
+            record_denial(&report, &mut block, name, reason, || {
+                format!("blocked by hook {}", words[0])
+            });
             continue;
         }
-        if code != Some(0) {
-            tracing::warn!("pre_tool hook {} exited {code:?}; failing open", words[0]);
+        if !status.success() {
+            tracing::warn!("pre_tool hook {name}: {status}; failing open");
+            report(name, &process_failure(status, &stderr));
             continue;
         }
         let trimmed = stdout.trim();
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(json_out) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
+        let json_out = match serde_json::from_str::<Value>(trimmed) {
+            Ok(value) => value,
+            Err(error) => {
+                report(name, &format!("invalid JSON output: {error}"));
+                continue;
+            }
         };
         if let Some(specific) = json_out.get("hookSpecificOutput") {
             if let Some("deny" | "ask") = specific.get("permissionDecision").and_then(Value::as_str)
             {
-                if block.is_none() {
-                    let reason = specific
-                        .get("permissionDecisionReason")
-                        .and_then(Value::as_str)
-                        .unwrap_or("blocked by hook")
-                        .chars()
-                        .take(2000)
-                        .collect();
-                    block = Some(reason);
-                }
+                let reason: String = specific
+                    .get("permissionDecisionReason")
+                    .and_then(Value::as_str)
+                    .unwrap_or("blocked by hook")
+                    .chars()
+                    .take(2000)
+                    .collect();
+                record_denial(&report, &mut block, name, reason, String::new);
                 continue;
             }
             if block.is_none()
@@ -297,16 +358,15 @@ pub fn run_gates(
         }
         if let Some(decision) = json_out.get("decision").and_then(Value::as_str)
             && decision == "block"
-            && block.is_none()
         {
-            let reason = json_out
+            let reason: String = json_out
                 .get("reason")
                 .and_then(Value::as_str)
                 .unwrap_or("blocked by hook")
                 .chars()
                 .take(2000)
                 .collect();
-            block = Some(reason);
+            record_denial(&report, &mut block, name, reason, String::new);
         }
         if let Some(message) = json_out.get("systemMessage").and_then(Value::as_str) {
             context.push(message.chars().take(4096).collect());
@@ -328,12 +388,36 @@ pub fn spawn_observers(
     cwd: &Path,
     status: &str,
 ) {
+    spawn_observers_reporting(
+        commands,
+        tool_name,
+        input,
+        session_id,
+        cwd,
+        status,
+        |_, _| {},
+    );
+}
+
+pub(crate) fn spawn_observers_reporting(
+    commands: &[String],
+    tool_name: &str,
+    input: &Value,
+    session_id: &str,
+    cwd: &Path,
+    status: &str,
+    report: impl Fn(&str, &str) + Clone + Send + 'static,
+) {
     for line in commands {
         if line.trim().is_empty() {
             continue;
         }
-        let Ok(words) = parse_command(line) else {
-            continue;
+        let words = match parse_command(line) {
+            Ok(words) => words,
+            Err(error) => {
+                report("<unknown>", &error);
+                continue;
+            }
         };
         let payload = json!({
             "tool_name": tool_name,
@@ -341,7 +425,11 @@ pub fn spawn_observers(
             "status": status,
         });
         let mut command = Command::new(&words[0]);
-        command.args(&words[1..]).stdin(Stdio::null());
+        command
+            .args(&words[1..])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
         hook_env(
             &mut command,
             "post_tool",
@@ -351,8 +439,25 @@ pub fn spawn_observers(
             &payload,
         );
         command.env("JCODE_HOOK_STATUS", status);
-        if let Err(error) = command.spawn() {
-            tracing::warn!("post_tool hook {}: spawn failed: {error}", words[0]);
+        let name = hook_name(&words[0]);
+        match command.spawn() {
+            Ok(mut child) => {
+                let name = name.to_owned();
+                let report = report.clone();
+                std::thread::spawn(move || {
+                    let reason = match child.wait() {
+                        Ok(status) if status.success() => return,
+                        Ok(status) => status.to_string(),
+                        Err(error) => format!("wait failed: {error}"),
+                    };
+                    tracing::warn!("post_tool hook {name}: {reason}");
+                    report(&name, &reason);
+                });
+            }
+            Err(error) => {
+                tracing::warn!("post_tool hook {name}: spawn failed: {error}");
+                report(name, &format!("spawn failed: {error}"));
+            }
         }
     }
 }

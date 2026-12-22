@@ -1,6 +1,10 @@
 //! Projection of SDK API events into EHT's stable UI stream contract.
 
 use std::collections::HashMap;
+use std::time::Instant;
+
+use serde::de::{IgnoredAny, MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use jcode_sdk::ApiEvent;
 use serde_json::Value;
@@ -12,6 +16,123 @@ pub const MAX_TEXT_BYTES: usize = 512 * 1024;
 const MAX_TOOL_DETAIL_BYTES: usize = 2 * 1024;
 const ANONYMOUS_MESSAGE: &str = "";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ToolState {
+    Running,
+    Done,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolBlock {
+    pub call_id: String,
+    pub name: String,
+    pub input: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub display_argument: String,
+    pub output: String,
+    pub error: Option<String>,
+    pub state: ToolState,
+    #[serde(skip, default = "Instant::now")]
+    pub(crate) started: Instant,
+    pub elapsed_ms: Option<u64>,
+}
+
+impl ToolBlock {
+    pub(crate) fn new(call_id: String, name: String) -> Self {
+        Self {
+            call_id,
+            name,
+            input: String::new(),
+            display_argument: String::new(),
+            output: String::new(),
+            error: None,
+            state: ToolState::Running,
+            started: Instant::now(),
+            elapsed_ms: None,
+        }
+    }
+
+    pub(crate) fn finish(&mut self, error: Option<&str>) {
+        self.error = error.map(bounded_detail);
+        self.state = if self.error.is_some() {
+            ToolState::Failed
+        } else {
+            ToolState::Done
+        };
+        self.elapsed_ms = Some(self.millis());
+    }
+
+    pub(crate) fn millis(&self) -> u64 {
+        self.elapsed_ms.unwrap_or_else(|| {
+            u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+        })
+    }
+
+    pub(crate) fn set_custom_input(&mut self, input: &Value) {
+        self.input = input.to_string();
+        self.display_argument = TOOL_ARGUMENT_KEYS
+            .iter()
+            .find_map(|key| input[*key].as_str())
+            .map_or_else(String::new, bounded_detail);
+    }
+
+    fn append_input(&mut self, delta: &str) {
+        let before = self.input.len();
+        append_bounded(&mut self.input, delta, MAX_TEXT_BYTES);
+        if self.input.len() != before {
+            self.display_argument = argument_from_prefix(&self.input);
+        }
+    }
+
+    pub(crate) fn append_output(&mut self, text: &str) {
+        append_bounded(&mut self.output, text, MAX_TOOL_DETAIL_BYTES);
+    }
+}
+
+const TOOL_ARGUMENT_KEYS: [&str; 4] = ["command", "path", "file_path", "task"];
+
+fn argument_from_prefix(input: &str) -> String {
+    struct Arguments<'a>(&'a mut [Option<String>; TOOL_ARGUMENT_KEYS.len()]);
+
+    impl<'de> Visitor<'de> for Arguments<'_> {
+        type Value = ();
+
+        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            formatter.write_str("a tool input object")
+        }
+
+        fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<(), M::Error> {
+            while let Some(key) = map.next_key::<String>()? {
+                if let Some(index) = TOOL_ARGUMENT_KEYS.iter().position(|name| *name == key) {
+                    let value: Value = map.next_value()?;
+                    self.0[index] = value.as_str().map(bounded_detail);
+                } else {
+                    map.next_value::<IgnoredAny>()?;
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let mut arguments = [None, None, None, None];
+    // Keep complete fields even when a later token or the closing brace is missing.
+    let _ = serde_json::Deserializer::from_str(input).deserialize_map(Arguments(&mut arguments));
+    arguments.into_iter().flatten().next().unwrap_or_default()
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenUsage {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read_input: Option<u64>,
+    pub cache_creation_input: Option<u64>,
+    pub effective_budget: Option<usize>,
+}
+
 /// One unit of progress for the UI, in emission order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StreamChunk {
@@ -20,6 +141,8 @@ pub enum StreamChunk {
         category: VisibilityCategory,
         text: String,
     },
+    Tool(ToolBlock),
+    Usage(TokenUsage),
     /// A session-scoped custom tool invocation that EHT must execute.
     ToolCall {
         session_id: String,
@@ -43,10 +166,16 @@ pub struct TurnAccumulator {
     message_indices: HashMap<String, usize>,
     text_bytes: usize,
     terminal: bool,
+    tools: HashMap<String, ToolBlock>,
+    last_started: Option<String>,
 }
 
 impl TurnAccumulator {
     /// Apply an SDK event and return its UI-facing contribution, if any.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keeps the SDK event projection in one match"
+    )]
     pub fn push(&mut self, event: ApiEvent) -> Option<StreamChunk> {
         if self.terminal {
             return None;
@@ -78,21 +207,58 @@ impl TurnAccumulator {
             ApiEvent::ReasoningDelta { text, .. } => {
                 non_empty(text).map(|text| delta(VisibilityCategory::Thought, text))
             }
-            ApiEvent::ToolStart { name, .. } | ApiEvent::ToolExec { name, .. } => {
-                non_empty(name).map(|text| delta(VisibilityCategory::ToolCall, text))
+            ApiEvent::ToolStart { call_id, name, .. } => {
+                self.last_started = Some(call_id.clone());
+                Some(StreamChunk::Tool(self.tool(call_id, name).clone()))
             }
-            ApiEvent::ToolInputDelta { delta: text, .. } => {
-                non_empty(text).map(|text| delta(VisibilityCategory::ToolCall, text))
+            ApiEvent::ToolExec { call_id, name, .. } => {
+                Some(StreamChunk::Tool(self.tool(call_id, name).clone()))
+            }
+            ApiEvent::ToolInputDelta { call_id, delta, .. } => {
+                let call_id = if call_id.is_empty() {
+                    self.last_started.clone()?
+                } else {
+                    call_id
+                };
+                let tool = self.tool(call_id, String::new());
+                tool.append_input(&delta);
+                (!tool.name.is_empty()).then(|| StreamChunk::Tool(tool.clone()))
+            }
+            ApiEvent::ToolOutputDelta { call_id, delta, .. } => {
+                let tool = self.tool(call_id, String::new());
+                tool.append_output(&delta);
+                (!tool.name.is_empty()).then(|| StreamChunk::Tool(tool.clone()))
             }
             ApiEvent::ToolDone {
+                call_id,
                 name,
                 output,
                 error,
                 ..
-            } => Some(delta(
-                VisibilityCategory::ToolCall,
-                render_tool_done(&name, &output, error.as_deref()),
-            )),
+            } => {
+                let mut tool = self
+                    .tools
+                    .remove(&call_id)
+                    .unwrap_or_else(|| ToolBlock::new(call_id, name.clone()));
+                tool.name = name;
+                tool.append_output(&output);
+                tool.finish(error.as_deref());
+                Some(StreamChunk::Tool(tool))
+            }
+            ApiEvent::TokenUsage {
+                input,
+                output,
+                cache_read_input,
+                cache_creation_input,
+                effective_budget,
+                ..
+            } => Some(StreamChunk::Usage(TokenUsage {
+                input,
+                output,
+                cache_read_input,
+                cache_creation_input,
+                effective_budget,
+            })),
             ApiEvent::ToolCall {
                 session_id,
                 call_id,
@@ -121,6 +287,17 @@ impl TurnAccumulator {
             }
             _ => None,
         }
+    }
+
+    fn tool(&mut self, call_id: String, name: String) -> &mut ToolBlock {
+        let tool = self
+            .tools
+            .entry(call_id.clone())
+            .or_insert_with(|| ToolBlock::new(call_id, String::new()));
+        if !name.is_empty() {
+            tool.name = name;
+        }
+        tool
     }
 
     fn message_index(&mut self, message_id: Option<&str>) -> usize {
@@ -166,30 +343,23 @@ fn non_empty(text: String) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-fn render_tool_done(name: &str, output: &str, error: Option<&str>) -> String {
-    let detail = error
-        .filter(|value| !value.is_empty())
-        .or(if output.is_empty() {
-            None
-        } else {
-            Some(output)
-        });
-    match detail {
-        Some(detail) => format!("{name}: {}", one_line(detail)),
-        None => name.to_string(),
-    }
+fn bounded_detail(text: &str) -> String {
+    let mut output = String::new();
+    append_bounded(&mut output, text, MAX_TOOL_DETAIL_BYTES);
+    output
 }
 
-fn one_line(text: &str) -> String {
-    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if flat.len() <= MAX_TOOL_DETAIL_BYTES {
-        return flat;
+fn append_bounded(output: &mut String, text: &str, limit: usize) {
+    if output.len() > limit {
+        return;
     }
-    let mut end = MAX_TOOL_DETAIL_BYTES;
-    while !flat.is_char_boundary(end) {
-        end -= 1;
+    let available = limit - output.len();
+    if text.len() <= available {
+        output.push_str(text);
+    } else {
+        output.push_str(&text[..text.floor_char_boundary(available)]);
+        output.push('…');
     }
-    format!("{}…", &flat[..end])
 }
 
 #[cfg(test)]
@@ -197,6 +367,24 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn tool_arguments_respect_json_boundaries_and_key_precedence() {
+        assert_eq!(
+            argument_from_prefix(
+                r#"{"metadata":{"command":"ignored"},"path":"a\u0020b","task":"unfinished"#
+            ),
+            "a b"
+        );
+        assert_eq!(
+            argument_from_prefix(r#"{"file_path":"other","path":"local","command":"pwd""#),
+            "pwd"
+        );
+        let mut custom = ToolBlock::new("custom".into(), "eht_subagent".into());
+        custom.set_custom_input(&serde_json::json!({"task": "review the plan"}));
+        custom.finish(None);
+        assert_eq!(custom.display_argument, "review the plan");
+    }
 
     #[test]
     fn sdk_text_events_replace_the_accumulated_message_and_finish_once() {
@@ -235,15 +423,11 @@ mod tests {
     }
 
     #[test]
-    fn tool_result_details_are_bounded_single_line_text() {
-        assert_eq!(
-            render_tool_done("bash", "line one\nline two", None),
-            "bash: line one line two"
-        );
+    fn tool_result_details_are_bounded() {
         let long = "x".repeat(MAX_TOOL_DETAIL_BYTES + 1);
         assert_eq!(
-            render_tool_done("bash", &long, None).len(),
-            "bash: ".len() + MAX_TOOL_DETAIL_BYTES + "…".len()
+            bounded_detail(&long).len(),
+            MAX_TOOL_DETAIL_BYTES + "…".len()
         );
     }
 }

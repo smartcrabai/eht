@@ -181,17 +181,29 @@ contract for the custom tools EHT executes itself: gates block or rewrite,
 observers are fire-and-forget, failures fail open. `ultracode` in a prompt
 drives dynamic workflows (ADR-0025): model-written JavaScript with concurrent
 `agent()` subagents on rquickjs, deterministic, user-approved before running,
-resumable after restarts; `deep-research` is built in. `/workflows` opens the
-interactive progress view — drill into phases and agents, `p` pause/resume,
-`x` stop, `r` restart, `s` save the script as a reusable workflow.
+resumable after restarts. `deep-research` is built in.
 
-Overlays never block the rest of the UI: Tab cycles keyboard focus between
-the input line, an open `/workflows` panel, and an open question popup, and
-keys a focused surface does not use are left to the others — you can keep
-typing prompts or commands while a workflow panel or a question is open.
-Ctrl-C interrupts a running turn, Ctrl-E expands folded output, and Ctrl-D
-quits. Open questions appear as a popup: arrow keys pick an option, or type a
-free answer.
+### Terminal view and keys
+
+The screen has a startup heading, a borderless transcript, a prompt composer,
+and a status footer. The transcript shows prompts, replies, inline cards, and
+tool calls with their status, elapsed time, and foldable result details. While
+EHT is working, a line above the composer area shows elapsed time and the
+current SKILL.state step when available. The footer shows the model, reasoning
+effort and workspace. For recognized Anthropic and OpenAI providers, it also
+estimates remaining context when token usage and a nonzero effective context
+budget are available.
+
+Questions and approvals share a non-modal bottom dock with `/workflows`.
+The dock sits above the composer without covering the transcript. Switch
+back to the composer to type prompts or commands while the dock stays open.
+
+| Focus | Keys |
+| --- | --- |
+| Anywhere | Tab / Shift-Tab cycle through the composer and open panes (forward / backward). Page Up / Page Down scroll the transcript. Ctrl-C interrupts the active turn, Ctrl-E toggles folded output, and Ctrl-D quits when both the composer and question-answer buffers are empty. |
+| Composer | Enter submits a prompt or command. |
+| Question or approval | Up / Down select an option or scroll a question without options. Shift-Page Up / Shift-Page Down scroll the question pane. Enter submits the selection or a typed answer. `1` through `9` send the corresponding option immediately when the question-answer buffer is empty, even with a composer draft. |
+| Workflows | Up / Down select or scroll. Enter / Right drill down or expand agent detail. Left / Esc go back, and Esc closes the pane at the run list. `j` / `k` scroll agent detail, `f` cycles the agent filter, `p` pauses or resumes the run, `s` saves its script, `x` stops the run or selected agent, and `r` restarts the selected agent. |
 
 ## terminal-browser
 
@@ -201,7 +213,7 @@ open --split right`) served by EHT's loopback-only page server; answering in
 either place closes both. `/browse` reopens the focused Session's latest HTML
 or plan card there. The pages live behind a per-process token in the URL path
 on an ephemeral `127.0.0.1` port and never leave the machine. Without the
-binary the TUI popup alone serves questions, and the browser pane shares the
+binary the TUI dock alone serves questions, and the browser pane shares the
 terminal — closing it redraws the TUI.
 
 ## Development

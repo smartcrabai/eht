@@ -63,6 +63,7 @@ include = ["NOTICE"]
 
 [dependencies]
 anyhow = "1.0.102"
+base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = [
   "clock",
   "serde",

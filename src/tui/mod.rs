@@ -15,6 +15,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use base64::prelude::{BASE64_STANDARD, Engine as _};
 use ratatui::DefaultTerminal;
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
@@ -130,6 +131,13 @@ fn leave_modes(out: &mut impl Write) -> io::Result<()> {
     )
 }
 
+/// Ask the terminal to set the clipboard (OSC 52). Terminals do not confirm
+/// it, and tmux passes it on only when its `set-clipboard` option allows that.
+fn write_clipboard(out: &mut impl Write, text: &str) -> io::Result<()> {
+    write!(out, "\x1b]52;c;{}\x07", BASE64_STANDARD.encode(text))?;
+    out.flush()
+}
+
 /// Leave the terminal modes before the panic hook that is installed now runs.
 fn leave_modes_on_panic() {
     let hook = std::panic::take_hook();
@@ -224,6 +232,16 @@ fn event_loop(
                 dispatch(app, tx, action);
             }
             dirty |= changed;
+            if let Some(text) = model.clipboard.take() {
+                match write_clipboard(&mut io::stdout(), &text) {
+                    Ok(()) => {
+                        model.notice =
+                            Some("Sent the latest response to the clipboard".to_string());
+                    }
+                    Err(error) => model.command_diagnostic(format!("could not copy: {error}")),
+                }
+                dirty = true;
+            }
         }
     }
     Ok(())
@@ -442,6 +460,16 @@ mod tests {
         }
         assert_eq!(switched(&enter, 'h'), switched(&leave, 'l'));
         assert!(enter.contains("\x1b[>1u") && leave.contains("\x1b[<1u"));
+    }
+
+    #[test]
+    fn the_clipboard_sequence_carries_the_text_in_base64() {
+        let mut out = Vec::new();
+        write_clipboard(&mut out, "返答\nok").unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "\x1b]52;c;6L+U562UCm9r\x07"
+        );
     }
 
     #[test]

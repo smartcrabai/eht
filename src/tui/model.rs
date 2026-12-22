@@ -255,6 +255,8 @@ pub struct Model {
     pub input: Composer,
     /// Paths offered after `@`.
     pub(crate) files: FileIndex,
+    /// Text the run loop must hand to the terminal's clipboard.
+    pub(crate) clipboard: Option<String>,
     pub notice: Option<String>,
     pub visibility: VisibilitySettings,
     /// Shows folded Rolling output in full.
@@ -285,8 +287,9 @@ pub(crate) struct Suggestion<'a> {
 }
 
 /// Commands offered after `/`: name, arguments, description.
-const COMMANDS: [(&str, &str, &str); 12] = [
+const COMMANDS: [(&str, &str, &str); 13] = [
     ("browse", "", "open the latest card in terminal-browser"),
+    ("copy", "", "copy the latest response"),
     ("effort", "<level>", "set the reasoning effort"),
     ("help", "", "list commands and keys"),
     ("mode", "interactive|plangoal", "set the session mode"),
@@ -304,7 +307,7 @@ const COMMANDS: [(&str, &str, &str); 12] = [
     ("workflows", "", "show workflow runs"),
 ];
 
-const HELP: &str = "/new [provider]  /open <dir>  /workflows  /browse  /model <id>  /effort <level>  /plan on|off  /show tool|output|thought hidden|rolling|full  /quit · Enter: send · Ctrl-J: newline · Up/Down: history · Tab: complete / or @, else focus input/panel/question · Ctrl-C: interrupt · Ctrl-E: expand · wheel/PgUp/PgDn: scroll · End: latest";
+const HELP: &str = "/new [provider]  /open <dir>  /workflows  /browse  /copy  /model <id>  /effort <level>  /plan on|off  /show tool|output|thought hidden|rolling|full  /quit · Enter: send · Ctrl-J: newline · Up/Down: history · Tab: complete / or @, else focus input/panel/question · Ctrl-C: interrupt · Ctrl-E: expand · wheel/PgUp/PgDn: scroll · End: latest";
 
 impl Model {
     #[must_use]
@@ -1303,6 +1306,20 @@ impl Model {
                 self.notice = Some("No card yet in this Session".to_string());
                 None
             }
+            ("copy", []) => {
+                let session = self.current().map_or("", |s| s.native_ref.as_str());
+                let latest = self
+                    .transcript(session)
+                    .iter()
+                    .rev()
+                    .find(|entry| entry.kind == EntryKind::Output(VisibilityCategory::UserOutput))
+                    .map(|entry| entry.text.trim_end().to_string());
+                if latest.is_none() {
+                    self.notice = Some("No response to copy yet".to_string());
+                }
+                self.clipboard = latest;
+                None
+            }
             ("model", [model]) => {
                 need_session(&mut self.notice).map(|session_id| Action::SetModel {
                     session_id,
@@ -1557,6 +1574,30 @@ mod tests {
         model.on_key(key(KeyCode::Down));
         type_draft(&mut model, "d");
         assert_eq!(words(&model), ["mode", "model"], "editing reopens the list");
+    }
+
+    #[test]
+    fn copy_takes_the_whole_latest_response_of_the_current_session() {
+        let mut model = with_sessions(&[("a", "idle"), ("b", "idle")]);
+        type_line(&mut model, "/copy");
+        assert_eq!(model.clipboard, None);
+        assert_eq!(model.notice.as_deref(), Some("No response to copy yet"));
+        model.visibility.rolling_max_lines = 1;
+        for (session, category, text) in [
+            ("n-a", "userOutput", "earlier"),
+            ("n-a", "toolCall", "a tool"),
+            ("n-a", "userOutput", "最新の返答\n"),
+            ("n-a", "userOutput", "second line\n"),
+            ("n-a", "thought", "a thought"),
+            ("n-b", "userOutput", "another session"),
+        ] {
+            model.apply_event(
+                "stream",
+                &json!({"sessionRef": session, "category": category, "text": text}),
+            );
+        }
+        type_line(&mut model, "/copy");
+        assert_eq!(model.clipboard.as_deref(), Some("最新の返答\nsecond line"));
     }
 
     #[test]

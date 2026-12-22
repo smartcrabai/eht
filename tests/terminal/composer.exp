@@ -55,6 +55,28 @@ proc check_paste {} {
     }
 }
 
+proc check_copy {} {
+    global spawn_id timeout
+    send -- "first turn\r"
+    expect {
+        -exact {planned} {}
+        eof { fail "eht exited before the first assistant response" }
+        timeout { fail "first assistant response was not visible" }
+    }
+    send -- "second turn\r"
+    expect {
+        -re {second turn.*second} {}
+        eof { fail "eht exited before the latest assistant response" }
+        timeout { fail "latest assistant response was not visible" }
+    }
+    send -- "/copy\r"
+    expect {
+        -re {\x1b\]52;[^;]*;c2Vjb25k(\x07|\x1b\\)} {}
+        eof { fail "eht exited before writing the clipboard sequence" }
+        timeout { fail "/copy did not emit OSC 52 for the latest response (second)" }
+    }
+}
+
 proc check_wheel {} {
     global spawn_id timeout
     send -- [string repeat "/help\r" 16]
@@ -78,6 +100,7 @@ proc check_wheel {} {
 switch -- $scenario {
     paste { check_paste }
     wheel { check_wheel }
+    copy { check_copy }
     cleanup {}
     default { fail "unknown scenario: $scenario" }
 }

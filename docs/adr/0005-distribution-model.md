@@ -5,3 +5,11 @@ EHT will be distributed to an unspecified audience as a prebuilt application whi
 ## Amended
 
 ADR-0016 removes the GUI: releases ship the `eht` binary as tarballs (macOS binaries signed and notarized) instead of Tauri bundles.
+
+## Amended 2026-12-21
+
+EHT is distributed as open source under Apache-2.0. Tagged releases are built
+by dist for macOS (arm64/x86_64) and Linux (x86_64/arm64), published to GitHub
+Releases with shell and Homebrew installers, and the formula is pushed to
+`smartcrabai/homebrew-tap`. The dist migration does not preserve the former
+macOS signing and notarization steps.

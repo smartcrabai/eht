@@ -182,11 +182,19 @@ fn run_sync(
         #[cfg(unix)]
         {
             // Negative pid: the whole group, including disowned grandchildren.
-            let _ = Command::new("kill")
-                .args(["-9", &format!("-{}", child.id())])
-                .status();
+            // Use libc directly: procps `kill` parses `-<pid>` as options unless
+            // `--` is present, which silently leaves the group alive on Linux.
+            if let Ok(pid) = libc::pid_t::try_from(child.id())
+                && let Some(group) = pid.checked_neg()
+            {
+                // SAFETY: the signal number is valid and the call has no
+                // memory-safety preconditions; failure is reported only in
+                // errno, which the fallback direct kill below covers.
+                unsafe {
+                    libc::kill(group, libc::SIGKILL);
+                }
+            }
         }
-        #[cfg(not(unix))]
         let _ = child.kill();
     }
     let status = child.wait().map_err(|e| format!("hook wait failed: {e}"))?;

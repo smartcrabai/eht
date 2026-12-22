@@ -7,13 +7,37 @@ layers its own UX, including HTML generation, questions, and Plan Mode
 See [CONTEXT.md](CONTEXT.md) and [docs/adr/](docs/adr/) for terminology and design
 decisions.
 
+## Installation
+
+### Homebrew
+
+```sh
+brew install smartcrabai/tap/eht
+```
+
+### Shell installer
+
+```sh
+curl --proto '=https' --tlsv1.2 -LsSf https://github.com/smartcrabai/eht/releases/latest/download/eht-installer.sh | sh
+```
+
+The shell installer places `eht` in `~/.local/bin`; make sure that directory is
+on `PATH`.
+
+### Cargo
+
+```sh
+cargo install --git https://github.com/smartcrabai/eht --locked --bin eht
+```
+
 ## Prerequisites
 
 EHT requires a jcode runtime whose API advertises `session_tools` (`jcode >=
 0.88.0`). The SDK still needs the `jcode` executable, available on `PATH` or
 selected with `EHT_JCODE_BINARY`; EHT does not bundle it.
 
-- Rust stable (selected by `rust-toolchain.toml`).
+Rust stable (selected by `rust-toolchain.toml`) is required only when building
+from source.
 
 ## SDK integration
 
@@ -194,3 +218,9 @@ cargo test --workspace
 ```sh
 cargo build --release   # target/release/eht
 ```
+
+## License
+
+EHT is licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE).
+Third-party attribution for code ported from cruise is preserved in
+[NOTICE](NOTICE).

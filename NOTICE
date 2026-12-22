@@ -6,5 +6,5 @@ Version 2.0:
 - src/spec_review.rs (process supervision and Quint/Alloy tool pipeline
   adapted from src/formal_verify/ and src/quint_workflow/)
 
-A copy of the Apache License, Version 2.0, is at
-https://www.apache.org/licenses/LICENSE-2.0
+A copy of the Apache License, Version 2.0, is in the LICENSE file at the root
+of this repository.

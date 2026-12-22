@@ -1146,7 +1146,11 @@ impl std::future::Future for AgentFuture {
         self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
     ) -> std::task::Poll<Self::Output> {
-        if let Some(result) = lock(&self.shared.result).take() {
+        // Keep the result locked while publishing the waker: the worker
+        // writes the result and then reads the waker in the same lock order,
+        // so completion cannot slip through between the two operations.
+        let mut result_slot = lock(&self.shared.result);
+        if let Some(result) = result_slot.take() {
             // Unrecoverable failure is the script-visible `null` per contract,
             // never a rejected promise - scripts branch on null, not catch.
             return std::task::Poll::Ready(Ok(AgentJsResult(result)));

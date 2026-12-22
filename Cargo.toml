@@ -1,10 +1,19 @@
 [package]
 description = "EHT — terminal UI for the jcode coding agent"
 edition = "2024"
+homepage = "https://github.com/smartcrabai/eht"
+license = "Apache-2.0"
 name = "eht"
 publish = false
+repository = "https://github.com/smartcrabai/eht"
 rust-version = "1.95"
 version.workspace = true
+
+[package.metadata.dist]
+dist = true
+
+[package.metadata.dist.binaries]
+"*" = ["eht"]
 
 [workspace]
 default-members = ["."]
@@ -12,7 +21,45 @@ members = ["."]
 resolver = "2"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.1.1"
+
+# The profile that 'dist' will build with
+[profile.dist]
+inherits = "release"
+lto = "thin"
+
+# Config for 'dist'
+[workspace.metadata.dist]
+# release.yml is hand-edited for Homebrew publishing auth; keep dist from rewriting it.
+allow-dirty = ["ci"]
+# The preferred dist version to use in CI
+cargo-dist-version = "0.34.0"
+# CI backends to support
+ci = "github"
+# Path that installers should place binaries in
+install-path = "~/.local/bin"
+# The installers to generate for each app
+installers = ["shell", "homebrew"]
+# Publish jobs to run in CI
+publish-jobs = ["homebrew"]
+# A GitHub repo to push Homebrew formulas to
+tap = "smartcrabai/homebrew-tap"
+# Target platforms to build apps for (Rust target-triple syntax)
+targets = [
+  "aarch64-apple-darwin",
+  "aarch64-unknown-linux-gnu",
+  "x86_64-apple-darwin",
+  "x86_64-unknown-linux-gnu",
+]
+# Whether to install an updater program
+install-updater = false
+# Include the cruise attribution required by the Apache-2.0 NOTICE.
+include = ["NOTICE"]
+
+[workspace.metadata.dist.github-action-commits]
+"actions/checkout" = "3d3c42e5aac5ba805825da76410c181273ba90b1" # v7
+"actions/upload-artifact" = "cf430e030ddbb5b0abf93d22962f4752f3646cd9" # v7
+"actions/download-artifact" = "9000827ccba6bdab643e8b6fd33ac0654aef8333" # v8
 
 [dependencies]
 anyhow = "1.0.102"
@@ -57,6 +104,10 @@ libc = "0.2"
 codegen-units = 1
 lto = true
 strip = true
+
+[lints.cargo]
+# dist uses homepage for the Homebrew formula even when it duplicates repository.
+redundant_homepage = "allow"
 
 [lints.clippy]
 dbg_macro = "deny"

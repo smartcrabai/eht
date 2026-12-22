@@ -4,16 +4,23 @@
 //! [`model::Model`]; key presses become [`model::Action`]s that run on worker
 //! threads, because several backend calls block (the auth probe, cancellation).
 
+pub mod composer;
+mod files;
 pub mod model;
 pub mod view;
 
+use std::io::{self, Write};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use ratatui::DefaultTerminal;
-use ratatui::crossterm::event::{self, Event};
+use ratatui::crossterm::event::{
+    self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyboardEnhancementFlags,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
+use ratatui::crossterm::execute;
 use serde_json::{Value, json};
 
 use crate::app::{EhtApp, EventSink};
@@ -95,6 +102,31 @@ pub enum Startup {
     ListAndExit,
 }
 
+/// Switch on the terminal modes ratatui does not manage. Terminals without the
+/// keyboard protocol ignore the request and keep reporting Shift-Enter as Enter.
+fn enter_modes(out: &mut impl Write) -> io::Result<()> {
+    execute!(
+        out,
+        EnableBracketedPaste,
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+    )
+}
+
+/// Undo [`enter_modes`]. Must run before the alternate screen closes, because
+/// terminals keep separate keyboard modes for it.
+fn leave_modes(out: &mut impl Write) -> io::Result<()> {
+    execute!(out, PopKeyboardEnhancementFlags, DisableBracketedPaste)
+}
+
+/// Leave the terminal modes before the panic hook that is installed now runs.
+fn leave_modes_on_panic() {
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = leave_modes(&mut io::stdout());
+        hook(info);
+    }));
+}
+
 /// Run the UI until the user quits. The terminal is restored on every exit
 /// path, including errors.
 ///
@@ -110,6 +142,10 @@ pub fn run(
 ) -> Result<()> {
     let mut model = Model::new(workspace.clone(), app.visibility());
     let mut terminal = ratatui::init();
+    leave_modes_on_panic();
+    if let Err(error) = enter_modes(&mut io::stdout()) {
+        tracing::warn!(%error, "could not set the terminal modes");
+    }
     match startup {
         Startup::New | Startup::Continue => dispatch(
             app,
@@ -123,6 +159,7 @@ pub fn run(
         Startup::ListAndExit => {}
     }
     let result = event_loop(&mut terminal, app, &mut model, tx, rx);
+    let _ = leave_modes(&mut io::stdout());
     ratatui::restore();
     result
 }
@@ -143,6 +180,7 @@ fn event_loop(
         while let Ok((name, payload)) = rx.try_recv() {
             dirty |= apply_frame(model, &name, &payload);
         }
+        dirty |= model.files.arrived();
         // Workflow snapshots refresh on a slow tick while the panel is open
         // or a run is active; the clone is small next to a redraw.
         let wf_watching = model.watching_workflows();
@@ -171,6 +209,10 @@ fn event_loop(
                         dispatch(app, tx, action);
                     }
                     dirty |= changed;
+                }
+                Event::Paste(text) => {
+                    model.on_paste(&text);
+                    dirty = true;
                 }
                 Event::Resize(..) => dirty = true,
                 _ => {}
@@ -329,4 +371,75 @@ fn execute(app: &EhtApp, action: Action) -> Result<Option<Frame>> {
             notice(format!("Saved {}", path.display()))
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    const PANIC_CHILD: &str = "EHT_TEST_PANIC_CHILD";
+
+    fn has_leave_modes(output: &[u8]) -> bool {
+        let mut expected = Vec::new();
+        leave_modes(&mut expected).unwrap();
+        output
+            .windows(expected.len())
+            .any(|window| window == expected)
+    }
+
+    #[test]
+    fn leaving_switches_off_every_mode_that_entering_switched_on() {
+        let bytes = |modes: fn(&mut Vec<u8>) -> io::Result<()>| {
+            let mut out = Vec::new();
+            modes(&mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let (enter, leave) = (bytes(enter_modes), bytes(leave_modes));
+        let switched = |text: &str, end: char| {
+            let mut modes: Vec<_> = text
+                .split("\x1b[?")
+                .filter_map(|part| part.split_once(end))
+                .filter_map(|(mode, _)| mode.parse::<u16>().ok())
+                .collect();
+            modes.sort_unstable();
+            modes
+        };
+        assert!(switched(&enter, 'h').contains(&2004), "{enter:?}");
+        assert_eq!(switched(&enter, 'h'), switched(&leave, 'l'));
+        assert!(enter.contains("\x1b[>1u") && leave.contains("\x1b[<1u"));
+    }
+
+    /// A panic hook is process-wide, so the panic happens in a second process
+    /// that runs only this test.
+    #[test]
+    fn a_panic_leaves_the_terminal_modes() {
+        if std::env::var_os(PANIC_CHILD).is_some() {
+            std::panic::set_hook(Box::new(|_| {
+                let _ = io::stdout().write_all(b"previous hook");
+            }));
+            leave_modes_on_panic();
+            panic!("on purpose");
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tui::tests::a_panic_leaves_the_terminal_modes",
+                "--nocapture",
+            ])
+            .env(PANIC_CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(
+            has_leave_modes(&output.stdout),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("previous hook"),
+            "ratatui's own restore hook must still run"
+        );
+    }
 }

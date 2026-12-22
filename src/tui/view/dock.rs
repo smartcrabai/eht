@@ -10,13 +10,15 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph, Wrap},
 };
 
-use super::Model;
+use super::{Focus, Model};
 
 pub(super) struct Dock<'a> {
     title: Line<'a>,
     lines: Vec<Line<'a>>,
     selected: usize,
     scroll: Option<u16>,
+    /// Line and column of the text cursor.
+    cursor: Option<(usize, u16)>,
 }
 
 fn rows(lines: &[Line<'_>], width: u16) -> u16 {
@@ -40,6 +42,7 @@ impl<'a> Dock<'a> {
             lines,
             selected,
             scroll,
+            cursor: None,
         }
     }
 
@@ -82,6 +85,13 @@ impl<'a> Dock<'a> {
             .scroll
             .unwrap_or_else(|| selected_end.saturating_sub(content.height))
             .min(max_scroll);
+        if let Some((line, column)) = self.cursor {
+            let row = rows(&self.lines[..line], content.width).checked_sub(offset);
+            if let Some(row) = row.filter(|row| *row < content.height && content.width > 0) {
+                let x = column.min(content.width - 1);
+                frame.set_cursor_position((content.x + x, content.y + row));
+            }
+        }
         frame.render_widget(Paragraph::new(self.title).wrap(wrap), title);
         frame.render_widget(
             Paragraph::new(self.lines).wrap(wrap).scroll((offset, 0)),
@@ -91,7 +101,8 @@ impl<'a> Dock<'a> {
     }
 }
 
-pub(super) fn question(model: &Model) -> Option<Dock<'_>> {
+pub(super) fn question(model: &Model, width: u16) -> Option<Dock<'_>> {
+    const LABEL: &str = "Answer: ";
     let question = model.questions.first()?;
     let waiting = model.questions.len() - 1;
     let mut title = "? Question".to_string();
@@ -117,8 +128,20 @@ pub(super) fn question(model: &Model) -> Option<Dock<'_>> {
                 if selected { line.reversed() } else { line }
             }),
     );
+    let mut cursor = None;
     let selected = if !model.question_answer.is_empty() {
-        lines.len()
+        let label_width = u16::try_from(LABEL.len()).unwrap_or(0);
+        let (answer, (row, column)) = model
+            .question_answer
+            .layout(width.saturating_sub(label_width), false);
+        let row = lines.len() + usize::from(row);
+        cursor = (model.focus == Focus::Question).then_some((row, label_width + column));
+        lines.extend(answer.into_iter().enumerate().map(|(index, mut line)| {
+            let label = if index == 0 { LABEL } else { "        " };
+            line.spans.insert(0, label.into());
+            line
+        }));
+        row
     } else if question
         .options
         .as_ref()
@@ -128,12 +151,6 @@ pub(super) fn question(model: &Model) -> Option<Dock<'_>> {
     } else {
         0
     };
-    if !model.question_answer.is_empty() {
-        lines.push(Line::from(vec![
-            "Answer: ".into(),
-            model.question_answer.as_str().into(),
-        ]));
-    }
     let hint = if question
         .options
         .as_ref()
@@ -144,7 +161,10 @@ pub(super) fn question(model: &Model) -> Option<Dock<'_>> {
         "↑↓ / Shift-PgUp/Dn scroll · type answer · Enter send · Tab message"
     };
     lines.push(Line::from(hint).dark_gray());
-    Some(Dock::new(title, lines, selected, model.question_scroll))
+    Some(Dock {
+        cursor,
+        ..Dock::new(title, lines, selected, model.question_scroll)
+    })
 }
 
 /// One-line agent counts by status, for phase rows and the footer.

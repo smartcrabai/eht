@@ -110,3 +110,24 @@ run_at_both_sizes() {
   run_at_both_sizes render-alloy-approval digit || failed=1
   [[ $failed -eq 0 ]]
 }
+
+run_composer_at_both_sizes() {
+  local scenario=$1 size failed=0
+  start_fixture "composer-$scenario" || return 1
+  for size in 100x30 76x24; do
+    run expect -f "$BATS_TEST_DIRNAME/composer.exp" "$bins/eht" "$workspace" "${size%x*}" "${size#*x}" "$scenario"
+    if [[ $status -ne 0 ]]; then
+      printf '%s: %s\n' "$size" "$output" >&2
+      failed=1
+    fi
+  done
+  [[ $failed -eq 0 ]]
+}
+
+@test "bracketed multiline paste stays in the composer until Enter" {
+  run_composer_at_both_sizes paste
+}
+
+@test "normal TUI exit releases the terminal modes" {
+  run_composer_at_both_sizes cleanup
+}

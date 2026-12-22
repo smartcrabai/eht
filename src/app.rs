@@ -10,9 +10,10 @@
 //! - ADR-0004: Plan Mode configures an allowlist on the next turn.
 //! - ADR-0015: EHT tools are per-session custom SDK tools, not home MCP servers.
 
+mod history;
 mod steering;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
@@ -396,7 +397,7 @@ struct Inner {
     /// Lazily started terminal-browser page server; `None` when it cannot bind.
     browser_once: std::sync::OnceLock<Option<Arc<BrowserServer>>>,
     /// Workflow names the user approved with "don't ask again" (per process).
-    workflow_approved: Mutex<std::collections::HashSet<String>>,
+    workflow_approved: Mutex<HashSet<String>>,
     workflows: crate::workflow::WorkflowRegistry,
     subagent_slots: crate::subagent::SubagentSlots,
     /// Active SKILL.state runs by Session id.
@@ -412,6 +413,8 @@ struct Inner {
     /// Accepted inputs by Session id that the model has not received yet.
     /// Never locked while waiting for `runs`.
     inputs: Mutex<HashMap<String, InputQueue>>,
+    /// Sessions whose transcript is being restored; their inputs wait.
+    restoring: Mutex<HashSet<String>>,
     plan_modes: Mutex<HashMap<String, bool>>,
     visibility: Mutex<VisibilitySettings>,
     turn_seq: AtomicU64,
@@ -425,6 +428,16 @@ enum TurnPrompt<'a> {
     Inputs,
 }
 
+/// Separates EHT's instructions to the model from what the user typed.
+const USER_INPUT_MARKER: &str = "\n\nThe user's input: ";
+const PLANGOAL_PREAMBLE: &str = "You are in the goal-setting phase of a PlanGoal session.";
+const ULTRACODE_PREAMBLE: &str = "The user invoked ultracode.";
+
+/// Whether EHT put its own instructions before the user's input.
+fn is_eht_preamble(text: &str) -> bool {
+    text.starts_with(PLANGOAL_PREAMBLE) || text.starts_with(ULTRACODE_PREAMBLE)
+}
+
 /// Dynamic Workflows (PR12): the `ultracode` Magic Word asks the model to
 /// orchestrate the task as a workflow through `eht_workflow`.
 fn expand_ultracode(text: &str) -> String {
@@ -435,7 +448,7 @@ fn expand_ultracode(text: &str) -> String {
         return text.to_string();
     }
     format!(
-        "The user invoked ultracode. Orchestrate this task as a dynamic workflow:                  write JavaScript starting with `export const meta` and run it with the                  eht_workflow tool. Inside the script use agent(prompt, options) for                  self-contained subtasks, pipeline/parallel for concurrency, and phase()                  to structure progress. The script must be deterministic (no Date.now,                  Math.random, bare new Date(), or import()). Saved workflows live in                  .eht/workflows/ and ~/.config/eht/workflows/; the built-in deep-research                  workflow is available as `deep-research`.\n\nThe user's input: {text}"
+        "{ULTRACODE_PREAMBLE} Orchestrate this task as a dynamic workflow:                  write JavaScript starting with `export const meta` and run it with the                  eht_workflow tool. Inside the script use agent(prompt, options) for                  self-contained subtasks, pipeline/parallel for concurrency, and phase()                  to structure progress. The script must be deterministic (no Date.now,                  Math.random, bare new Date(), or import()). Saved workflows live in                  .eht/workflows/ and ~/.config/eht/workflows/; the built-in deep-research                  workflow is available as `deep-research`.{USER_INPUT_MARKER}{text}"
     )
 }
 
@@ -584,6 +597,39 @@ impl Inner {
         Ok(())
     }
 
+    fn restore_session(&self, session: &Session) -> Result<()> {
+        if session.native_ref.is_empty() {
+            return Ok(());
+        }
+        let client = (self.connect)()?;
+        client.attach_session(&session.native_ref)?;
+        let messages = match client.get_history(&session.native_ref) {
+            Ok(messages) => messages,
+            // The Session works without its past.
+            Err(error) => {
+                self.emit_stream_error(
+                    &session.native_ref,
+                    format!("could not restore the transcript: {error}"),
+                );
+                return Ok(());
+            }
+        };
+        let events = history::events(
+            &session.native_ref,
+            &messages,
+            crate::tui::model::MAX_TRANSCRIPT_BYTES,
+        );
+        // It would replace what a running turn has shown in the meantime.
+        let runs = lock(&self.runs);
+        if !runs.contains_key(&session.id) {
+            self.sink.emit(
+                "history",
+                json!({"sessionRef": session.native_ref, "events": events}),
+            );
+        }
+        Ok(())
+    }
+
     /// Start a turn on a worker thread. With [`TurnPrompt::Inputs`], a turn that
     /// already runs gets the inputs instead, and an empty queue starts nothing.
     #[allow(clippy::too_many_lines)]
@@ -724,7 +770,7 @@ impl Inner {
             )
         };
         *text = format!(
-            "You are in the goal-setting phase of a PlanGoal session. Pin down the goal and approach with the user; do not write code or modify files. When the goal and plan are concrete, present them with eht_plan — the user decides.{grilling}{spec}\n\nThe user's input: {text}"
+            "{PLANGOAL_PREAMBLE} Pin down the goal and approach with the user; do not write code or modify files. When the goal and plan are concrete, present them with eht_plan — the user decides.{grilling}{spec}{USER_INPUT_MARKER}{text}"
         );
     }
 
@@ -1367,9 +1413,7 @@ impl Inner {
                 return false;
             }
             return control
-                .send_step(
-                    "You ended the turn without calling eht_state_update. Call it now with a valid state_patch and status.",
-                )
+                .send_step(crate::skill_state::STEP_NUDGE)
                 .unwrap_or(false);
         }
         *lock(&run.updated_this_turn) = false;
@@ -2344,9 +2388,10 @@ impl EhtApp {
         Ok(SessionView::from(session))
     }
 
-    /// Attaches to the native SDK session before exposing it as resumed. Existing
-    /// CLI-created native refs are passed through unchanged; incompatible refs
-    /// surface the SDK attach error rather than being silently replaced.
+    /// Attaches to the native SDK session before exposing it as resumed, and
+    /// restores its transcript. Existing CLI-created native refs are passed
+    /// through unchanged; incompatible refs surface the SDK attach error rather
+    /// than being silently replaced.
     ///
     /// # Errors
     ///
@@ -2355,12 +2400,13 @@ impl EhtApp {
     pub fn resume_session(&self, session_id: &str) -> Result<()> {
         let session_id = require_arg("resumeSession", session_id)?;
         let session = self.require_session(session_id)?;
-        if !session.native_ref.is_empty() {
-            let client = (self.inner.connect)()?;
-            client.attach_session(&session.native_ref)?;
-        }
+        lock(&self.inner.restoring).insert(session.id.clone());
+        let resumed = self.inner.restore_session(&session);
+        lock(&self.inner.restoring).remove(&session.id);
         self.inner.emit_sessions();
-        Ok(())
+        // Entered while the transcript was on its way.
+        let delivered = self.inner.deliver_inputs(&session.id);
+        resumed.and(delivered)
     }
 
     /// Starts one SDK turn on a worker thread and returns immediately; output
@@ -2636,12 +2682,13 @@ impl Inner {
             sessions: SessionStore::new(),
             workspaces: WorkspaceStore::new(),
             browser_once: std::sync::OnceLock::new(),
-            workflow_approved: Mutex::new(std::collections::HashSet::new()),
+            workflow_approved: Mutex::new(HashSet::new()),
             workflows: std::sync::Arc::new(Mutex::new(std::collections::HashMap::new())),
             subagent_slots: crate::subagent::SubagentSlots::new(2),
             pending: Mutex::new(HashMap::new()),
             runs: Mutex::new(HashMap::new()),
             inputs: Mutex::new(HashMap::new()),
+            restoring: Mutex::new(HashSet::new()),
             plan_modes: Mutex::new(HashMap::new()),
             skill_runs: Mutex::new(HashMap::new()),
             modes: Mutex::new(HashMap::new()),
@@ -3150,6 +3197,8 @@ impl EhtApp {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
+    #[cfg(unix)]
+    mod history;
     #[cfg(unix)]
     mod steering;
 

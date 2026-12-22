@@ -24,7 +24,7 @@ use crate::types::{
 
 /// Transcript bytes kept per Session; older entries are dropped first so a
 /// long-running Session cannot grow the process without bound.
-pub const MAX_TRANSCRIPT_BYTES: usize = 1024 * 1024;
+pub(crate) const MAX_TRANSCRIPT_BYTES: usize = 1024 * 1024;
 
 /// Something the run loop must ask `EhtApp` to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -521,6 +521,7 @@ impl Model {
                     self.runtime.insert(session_ref.to_string(), runtime);
                 }
             }
+            "history" => self.restore_transcript(payload),
             "input.delivered" => {
                 for input in self.settle_pending(payload) {
                     let session = self.sessions.iter().find(|s| s.id == input.session_id);
@@ -746,6 +747,36 @@ impl Model {
                 self.push(session_ref, EntryKind::Output(category), text);
             }
         }
+    }
+
+    /// Replace a transcript with the stored conversation.
+    fn restore_transcript(&mut self, payload: &Value) {
+        let (Some(session_ref), Ok(events)) = (
+            payload["sessionRef"].as_str(),
+            Vec::<(String, Value)>::deserialize(&payload["events"]),
+        ) else {
+            return;
+        };
+        self.transcripts.remove(session_ref);
+        for (event, payload) in &events {
+            if let Ok(tool) = ToolBlock::deserialize(&payload["tool"]) {
+                // Never an update: earlier turns can have used the same call id.
+                let entries = self.transcripts.entry(session_ref.to_string()).or_default();
+                entries.push(Entry {
+                    kind: EntryKind::Tool,
+                    text: String::new(),
+                    tool: Some(tool),
+                });
+                trim_transcript(entries);
+            } else if event == "prompt" {
+                let text = payload["text"].as_str().unwrap_or_default();
+                self.push(session_ref, EntryKind::Prompt, text);
+            } else {
+                self.apply_event(event, payload);
+            }
+        }
+        self.scroll = None;
+        self.invalidate_transcript();
     }
 
     fn update_tool(&mut self, session_ref: &str, mut tool: ToolBlock) {

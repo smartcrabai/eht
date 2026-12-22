@@ -76,8 +76,14 @@ impl Inner {
             self.steer(session_id, &control);
             return Ok(());
         }
-        // The approved plan is about to start its own turn, which takes them.
-        if lock(&self.plan_approvals).contains_key(session_id) {
+        // Whoever clears these starts a turn that takes the inputs, or calls
+        // this again.
+        if lock(&self.plan_approvals).contains_key(session_id)
+            || lock(&self.restoring).contains(session_id)
+        {
+            return Ok(());
+        }
+        if !self.with_inputs(session_id, |queue| queue.is_waiting()) {
             return Ok(());
         }
         let started = self

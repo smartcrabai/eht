@@ -40,6 +40,10 @@ impl InputQueue {
         self.0.push(Input { id, text, place });
     }
 
+    pub(crate) fn is_waiting(&self) -> bool {
+        self.0.iter().any(|input| input.place == Place::Waiting)
+    }
+
     /// Claim everything that waits as the prompt of `turn`.
     pub(crate) fn start(&mut self, turn: u64) -> Option<String> {
         let mut texts = Vec::new();

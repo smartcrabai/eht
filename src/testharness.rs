@@ -65,6 +65,10 @@ pub struct FakeHarnessState {
     pub without_steering: bool,
     /// Test hook: an adverse interleaving to force.
     pub race: Option<Race>,
+    /// The stored conversation that `get_history` returns.
+    pub history: Vec<jcode_sdk::api::HistoryMessage>,
+    /// Test hook: refuse `get_history`.
+    pub refuse_history: bool,
     turn: Option<turns::HeldTurn>,
 }
 
@@ -89,7 +93,14 @@ impl FakeHarness {
     /// it at `$TMPDIR/jcode-api.sock`.
     #[must_use]
     pub fn start_at(socket: &std::path::Path) -> Self {
-        Self::start_with(socket.to_path_buf(), None, FakeHarnessState::default())
+        Self::start_with(
+            socket.to_path_buf(),
+            None,
+            FakeHarnessState {
+                history: turns::stored_conversation(),
+                ..FakeHarnessState::default()
+            },
+        )
     }
 
     fn start_in_tempdir(state: FakeHarnessState) -> Self {
@@ -656,6 +667,23 @@ impl FakeHarness {
                                     )
                                     .unwrap();
                                 }
+                            }
+                            ApiRequest::GetHistory { session_id } => {
+                                let state = lock(&server_state);
+                                let answer = if state.refuse_history {
+                                    ApiEvent::Error {
+                                        code: api::ErrorCode::Internal,
+                                        message: "history unavailable".into(),
+                                    }
+                                } else {
+                                    ApiEvent::History {
+                                        session_id,
+                                        messages: state.history.clone(),
+                                        images: Vec::new(),
+                                    }
+                                };
+                                drop(state);
+                                reply(&mut *lock(&writer), frame.id, answer);
                             }
                             ApiRequest::SoftInterrupt {
                                 session_id,

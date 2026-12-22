@@ -3,7 +3,7 @@
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, Mutex};
 
-use jcode_sdk::api::{self, ApiEvent, ErrorCode, ServerFrame};
+use jcode_sdk::api::{self, ApiEvent, ErrorCode, HistoryMessage, HistoryTool, ServerFrame};
 
 use super::{FakeHarness, FakeHarnessState, lock};
 
@@ -133,6 +133,30 @@ impl FakeHarness {
             let _ = lock(&turn.writer).shutdown(std::net::Shutdown::Both);
         }
     }
+}
+
+/// What `eht --continue` finds on the fake daemon.
+pub(super) fn stored_conversation() -> Vec<HistoryMessage> {
+    let row = |role: &str, content: &str| HistoryMessage {
+        response_stats: None,
+        role: role.into(),
+        content: content.into(),
+        tool: None,
+    };
+    let tool = HistoryTool {
+        id: "stored-1".into(),
+        name: "read".into(),
+        input: serde_json::json!({"file_path": "notes/会議.txt"}),
+    };
+    vec![
+        row("user", "会議メモを確認して"),
+        row("assistant", "Reading the notes."),
+        HistoryMessage {
+            tool: Some(tool),
+            ..row("tool", "1 first item\n2 二番目の項目")
+        },
+        row("assistant", "Both items are done. 完了です。"),
+    ]
 }
 
 fn injected(session_id: &str, client_ids: Vec<String>, point: &str) -> ApiEvent {

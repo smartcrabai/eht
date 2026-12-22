@@ -217,8 +217,12 @@ fn tool_lines(lines: &mut Vec<Line<'_>>, tool: &ToolBlock, model: &Model, width:
     } else {
         &tool.name
     };
-    let elapsed = tool.millis();
-    let suffix = format!(" · {state} {}.{:01}s", elapsed / 1000, elapsed % 1000 / 100);
+    let suffix = if tool.state != ToolState::Running && tool.elapsed_ms.is_none() {
+        format!(" · {state}")
+    } else {
+        let elapsed = tool.millis();
+        format!(" · {state} {}.{:01}s", elapsed / 1000, elapsed % 1000 / 100)
+    };
     let label = format!("{name} {}", argument.lines().next().unwrap_or_default());
     let available = usize::from(width).saturating_sub(2 + unicode_width(&suffix));
     lines.push(Line::from(vec![

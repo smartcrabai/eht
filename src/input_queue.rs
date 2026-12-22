@@ -1,0 +1,201 @@
+//! Inputs one Session has accepted but the model has not received yet.
+//!
+//! Every accepted input is in exactly one place: here, delivered, or returned
+//! to the composer. Leaving the queue is the only way to become delivered or
+//! returned, and each removal reports the ids it removed, so a caller cannot
+//! deliver or return one input twice. `tests/formal/tui_session.qnt` models
+//! the same transitions.
+
+/// Where a queued input is on its way to the model.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Place {
+    /// Only EHT knows it.
+    Waiting,
+    /// Part of the prompt of a turn whose message is not sent yet.
+    Starting(u64),
+    /// Handed to the running turn. `held` once the daemon confirmed it.
+    Steered { held: bool },
+}
+
+#[derive(Debug)]
+struct Input {
+    id: String,
+    text: String,
+    place: Place,
+}
+
+impl Input {
+    fn is_steered(&self) -> bool {
+        matches!(self.place, Place::Steered { .. })
+    }
+}
+
+/// The queue of one Session, in the order the user entered the inputs.
+#[derive(Debug, Default)]
+pub(crate) struct InputQueue(Vec<Input>);
+
+impl InputQueue {
+    pub(crate) fn accept(&mut self, id: String, text: String) {
+        let place = Place::Waiting;
+        self.0.push(Input { id, text, place });
+    }
+
+    /// Claim everything that waits as the prompt of `turn`.
+    pub(crate) fn start(&mut self, turn: u64) -> Option<String> {
+        let mut texts = Vec::new();
+        for input in &mut self.0 {
+            if input.place == Place::Waiting {
+                input.place = Place::Starting(turn);
+                texts.push(input.text.as_str());
+            }
+        }
+        (!texts.is_empty()).then(|| texts.join("\n\n"))
+    }
+
+    /// `turn` could not start.
+    pub(crate) fn unstart(&mut self, turn: u64) {
+        for input in &mut self.0 {
+            if input.place == Place::Starting(turn) {
+                input.place = Place::Waiting;
+            }
+        }
+    }
+
+    /// The prompt of `turn` was sent.
+    pub(crate) fn started(&mut self, turn: u64) -> Vec<String> {
+        self.remove(|input| input.place == Place::Starting(turn))
+    }
+
+    /// Claim the oldest waiting input for the running turn. Claiming comes
+    /// before sending, so its injection can never be reported unknown.
+    pub(crate) fn steer(&mut self) -> Option<(String, String)> {
+        let input = self.0.iter_mut().find(|i| i.place == Place::Waiting)?;
+        input.place = Place::Steered { held: false };
+        Some((input.id.clone(), input.text.clone()))
+    }
+
+    pub(crate) fn steered(&self) -> Vec<String> {
+        let steered = self.0.iter().filter(|i| i.is_steered());
+        steered.map(|input| input.id.clone()).collect()
+    }
+
+    /// The daemon does not hold these inputs any more, and never injected them.
+    pub(crate) fn unsteer(&mut self, ids: &[String]) {
+        for input in &mut self.0 {
+            if input.is_steered() && ids.contains(&input.id) {
+                input.place = Place::Waiting;
+            }
+        }
+    }
+
+    /// The model received these inputs.
+    pub(crate) fn injected(&mut self, ids: &[String]) -> Vec<String> {
+        self.remove(|input| ids.contains(&input.id))
+    }
+
+    /// Take the inputs only EHT knows, to give them back to the user.
+    pub(crate) fn take_waiting(&mut self) -> Vec<String> {
+        self.remove(|input| input.place == Place::Waiting)
+    }
+
+    /// The daemon accepted this input.
+    pub(crate) fn held(&mut self, id: &str) {
+        for input in &mut self.0 {
+            if input.is_steered() && input.id == id {
+                input.place = Place::Steered { held: true };
+            }
+        }
+    }
+
+    /// The daemon says it does not hold these inputs. It injected those it had
+    /// accepted; the others may never have reached it.
+    pub(crate) fn gone(&mut self, ids: &[String]) -> Vec<String> {
+        self.remove(|input| input.place == Place::Steered { held: true } && ids.contains(&input.id))
+    }
+
+    /// Take the inputs whose fate the daemon could not tell.
+    pub(crate) fn take_steered(&mut self) -> Vec<String> {
+        self.remove(Input::is_steered)
+    }
+
+    /// Take everything, to give it back to the user.
+    pub(crate) fn take_all(&mut self) -> Vec<String> {
+        self.remove(|_| true)
+    }
+
+    fn remove(&mut self, which: impl Fn(&Input) -> bool) -> Vec<String> {
+        self.0
+            .extract_if(.., |input| which(input))
+            .map(|input| input.id)
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn queue(ids: &[&str]) -> InputQueue {
+        let mut queue = InputQueue::default();
+        for id in ids {
+            queue.accept((*id).to_string(), format!("text {id}"));
+        }
+        queue
+    }
+
+    fn ids(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn a_turn_starts_with_everything_that_waits_and_only_once() {
+        let mut queue = queue(&["a", "b"]);
+        assert_eq!(queue.start(1).as_deref(), Some("text a\n\ntext b"));
+        assert_eq!(queue.start(2), None);
+        queue.accept("c".into(), "late".into());
+        assert_eq!(queue.started(2), ids(&[]), "another turn's prompt");
+        queue.unstart(1);
+        assert_eq!(queue.start(3).as_deref(), Some("text a\n\ntext b\n\nlate"));
+        queue.accept("d".into(), "later".into());
+        assert_eq!(queue.started(3), ids(&["a", "b", "c"]));
+        assert_eq!(queue.take_all(), ids(&["d"]));
+    }
+
+    #[test]
+    fn a_taken_back_input_keeps_its_place_in_the_order() {
+        let mut queue = queue(&["a", "b", "c"]);
+        for id in ["a", "b"] {
+            assert_eq!(queue.steer(), Some((id.into(), format!("text {id}"))));
+        }
+        assert_eq!(queue.take_waiting(), ids(&["c"]));
+        queue.accept("d".into(), "text d".into());
+        assert_eq!(queue.injected(&ids(&["a"])), ids(&["a"]));
+        queue.unsteer(&ids(&["a", "b"]));
+        assert_eq!(queue.steered(), ids(&[]));
+        assert_eq!(queue.take_waiting(), ids(&["b", "d"]));
+    }
+
+    #[test]
+    fn only_a_confirmed_input_can_be_gone_into_the_turn() {
+        let mut queue = queue(&["a", "b", "c"]);
+        queue.steer();
+        queue.held("a");
+        queue.steer();
+        queue.held("c");
+        assert_eq!(queue.gone(&ids(&["a", "b", "c"])), ids(&["a"]));
+        assert_eq!(queue.steered(), ids(&["b"]), "no reply: maybe never sent");
+        assert_eq!(queue.take_waiting(), ids(&["c"]), "never handed over");
+    }
+
+    #[test]
+    fn an_input_leaves_the_queue_once() {
+        let mut queue = queue(&["a", "b"]);
+        queue.steer();
+        assert_eq!(queue.injected(&ids(&["a", "unknown"])), ids(&["a"]));
+        assert_eq!(queue.injected(&ids(&["a"])), ids(&[]));
+        queue.steer();
+        assert_eq!(queue.take_steered(), ids(&["b"]));
+        assert_eq!(queue.injected(&ids(&["b"])), ids(&[]));
+        assert_eq!(queue.take_all(), ids(&[]));
+    }
+}

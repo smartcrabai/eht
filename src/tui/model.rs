@@ -37,6 +37,8 @@ pub enum Action {
     ResumeSession(String),
     Send {
         session_id: String,
+        /// Names the input in the `input.*` events.
+        input_id: String,
         text: String,
     },
     Interrupt(String),
@@ -93,6 +95,17 @@ pub struct Entry {
     pub kind: EntryKind,
     pub text: String,
     pub(crate) tool: Option<ToolBlock>,
+}
+
+/// An accepted input the model has not received yet, shown after the
+/// transcript until `input.delivered` or `input.returned` settles it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PendingInput {
+    pub id: String,
+    pub session_id: String,
+    pub text: String,
+    /// Entered while a turn was running, so it waits for that turn.
+    pub queued: bool,
 }
 
 /// Drill level of the `/workflows` panel.
@@ -234,6 +247,8 @@ pub struct Model {
     pub selected: usize,
     /// Keyed by the Session's native ref, which is what stream events carry.
     transcripts: HashMap<String, Vec<Entry>>,
+    /// Accepted inputs the model has not received, oldest first.
+    pending: Vec<PendingInput>,
     runtime: HashMap<String, RuntimeView>,
     turn_runtime: HashSet<String>,
     usage: HashMap<String, TokenUsage>,
@@ -307,7 +322,7 @@ const COMMANDS: [(&str, &str, &str); 13] = [
     ("workflows", "", "show workflow runs"),
 ];
 
-const HELP: &str = "/new [provider]  /open <dir>  /workflows  /browse  /copy  /model <id>  /effort <level>  /plan on|off  /show tool|output|thought hidden|rolling|full  /quit · Enter: send · Ctrl-J: newline · Up/Down: history · Tab: complete / or @, else focus input/panel/question · Ctrl-C: interrupt · Ctrl-E: expand · wheel/PgUp/PgDn: scroll · End: latest";
+const HELP: &str = "/new [provider]  /open <dir>  /workflows  /browse  /copy  /model <id>  /effort <level>  /plan on|off  /show tool|output|thought hidden|rolling|full  /quit · Enter: send · Ctrl-J: newline · Up/Down: history · Tab: complete / or @, else focus input/panel/question · Esc or Ctrl-C: interrupt · Ctrl-E: expand · wheel/PgUp/PgDn: scroll · End: latest";
 
 impl Model {
     #[must_use]
@@ -327,6 +342,34 @@ impl Model {
     #[must_use]
     pub fn transcript(&self, native_ref: &str) -> &[Entry] {
         self.transcripts.get(native_ref).map_or(&[], Vec::as_slice)
+    }
+
+    /// The current Session's inputs that the model has not received yet.
+    pub(crate) fn pending(&self) -> impl Iterator<Item = &PendingInput> {
+        let session = self.current().map_or("", |session| session.id.as_str());
+        self.pending
+            .iter()
+            .filter(move |input| input.session_id == session)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn deliver_pending(&mut self) {
+        let ids: Vec<_> = self.pending.iter().map(|input| &input.id).collect();
+        let payload = serde_json::json!({"ids": ids});
+        self.apply_event("input.delivered", &payload);
+    }
+
+    /// Remove the inputs an `input.*` event names; oldest first.
+    fn settle_pending(&mut self, payload: &Value) -> Vec<PendingInput> {
+        let ids = Vec::<String>::deserialize(&payload["ids"]).unwrap_or_default();
+        let settled: Vec<_> = self
+            .pending
+            .extract_if(.., |input| ids.contains(&input.id))
+            .collect();
+        if !settled.is_empty() {
+            self.invalidate_transcript();
+        }
+        settled
     }
 
     pub(crate) fn runtime(&self) -> Option<&RuntimeView> {
@@ -477,6 +520,19 @@ impl Model {
                     }
                     self.runtime.insert(session_ref.to_string(), runtime);
                 }
+            }
+            "input.delivered" => {
+                for input in self.settle_pending(payload) {
+                    let session = self.sessions.iter().find(|s| s.id == input.session_id);
+                    if let Some(native_ref) = session.map(|s| s.native_ref.clone()) {
+                        self.push(&native_ref, EntryKind::Prompt, &input.text);
+                    }
+                }
+            }
+            "input.returned" => {
+                let returned = self.settle_pending(payload);
+                let texts: Vec<_> = returned.iter().map(|input| input.text.as_str()).collect();
+                self.input.put_back(&texts.join("\n"));
             }
             "tool.hook" => {
                 if let (Some(session_ref), Some(name), Some(reason)) = (
@@ -977,6 +1033,9 @@ impl Model {
             Focus::Workflows if self.workflows.open => return self.on_workflows_key(key),
             _ => {}
         }
+        if key.code == KeyCode::Esc {
+            return self.interrupt_turn();
+        }
         if key.code == KeyCode::Enter && !key.modifiers.contains(KeyModifiers::SHIFT) {
             return self.submit();
         }
@@ -1193,16 +1252,16 @@ impl Model {
     }
 
     fn interrupt(&mut self) -> Option<Action> {
-        let session = self.current()?;
-        if matches!(
-            session.status,
-            SessionStatus::Running | SessionStatus::WaitingForInput
-        ) {
-            Some(Action::Interrupt(session.id.clone()))
-        } else {
+        let interrupted = self.interrupt_turn();
+        if interrupted.is_none() {
             self.input.clear();
-            None
         }
+        interrupted
+    }
+
+    fn interrupt_turn(&self) -> Option<Action> {
+        let session = self.current().filter(|session| session.is_busy())?;
+        Some(Action::Interrupt(session.id.clone()))
     }
 
     pub(crate) fn command_diagnostic(&mut self, text: String) {
@@ -1215,6 +1274,11 @@ impl Model {
     }
 
     fn submit(&mut self) -> Option<Action> {
+        let command = self.input.text().trim_start().starts_with('/');
+        if self.current().is_none() && !command && !self.input.text().trim().is_empty() {
+            self.notice = Some("No Session yet: /new creates one".to_string());
+            return None;
+        }
         let line = self.input.submit();
         let line = line.as_str();
         if line.is_empty() {
@@ -1228,16 +1292,20 @@ impl Model {
             }
             return action;
         }
-        let Some(session) = self.current() else {
-            self.notice = Some("No Session yet: /new creates one".to_string());
-            return None;
+        let session = self.current()?;
+        let input = PendingInput {
+            id: uuid::Uuid::new_v4().to_string(),
+            session_id: session.id.clone(),
+            text: line.to_string(),
+            queued: session.is_busy() || self.pending().next().is_some(),
         };
-        let (id, native_ref) = (session.id.clone(), session.native_ref.clone());
-        self.push(&native_ref, EntryKind::Prompt, line);
+        self.pending.push(input.clone());
+        self.invalidate_transcript();
         self.scroll = None;
         Some(Action::Send {
-            session_id: id,
-            text: line.to_string(),
+            session_id: input.session_id,
+            input_id: input.id,
+            text: input.text,
         })
     }
 
@@ -1791,15 +1859,105 @@ mod tests {
     #[test]
     fn prompt_is_sent_to_the_focused_session_and_recorded() {
         let mut model = with_sessions(&[("a", "idle"), ("b", "idle")]);
-        assert_eq!(
-            type_line(&mut model, "hello"),
-            Some(Action::Send {
-                session_id: "a".into(),
-                text: "hello".into()
-            })
-        );
+        let Some(Action::Send {
+            session_id,
+            input_id,
+            text,
+        }) = type_line(&mut model, "hello")
+        else {
+            panic!("not sent");
+        };
+        assert_eq!((session_id.as_str(), text.as_str()), ("a", "hello"));
+        assert_eq!(model.pending().count(), 1);
+        for _ in 0..2 {
+            model.apply_event(
+                "input.delivered",
+                &json!({"sessionId": "a", "ids": [input_id]}),
+            );
+        }
+        assert_eq!(model.pending().count(), 0);
+        assert_eq!(model.transcript("n-a").len(), 1);
         assert_eq!(model.transcript("n-a")[0].kind, EntryKind::Prompt);
         assert_eq!(model.input, "");
+    }
+
+    #[test]
+    fn escape_interrupts_only_when_nothing_else_wants_it() {
+        let escape = |model: &mut Model| model.on_key(key(KeyCode::Esc));
+        let interrupt = Some(Action::Interrupt("a".into()));
+
+        let mut model = with_sessions(&[("a", "idle")]);
+        type_draft(&mut model, "draft");
+        assert_eq!(escape(&mut model), None, "nothing runs");
+        assert_eq!(model.input, "draft");
+
+        for status in ["running", "waitingForInput"] {
+            let mut model = with_sessions(&[("a", status)]);
+            assert_eq!(escape(&mut model), interrupt);
+            type_draft(&mut model, "draft");
+            assert_eq!(escape(&mut model), interrupt);
+            assert_eq!(model.input, "draft");
+        }
+
+        let mut model = with_sessions(&[("a", "running")]);
+        type_draft(&mut model, "/he");
+        assert_ne!(model.suggestions(), []);
+        assert_eq!(escape(&mut model), None, "closes the suggestions first");
+        assert_eq!(model.suggestions(), []);
+        assert_eq!(escape(&mut model), interrupt);
+
+        let mut model = with_sessions(&[("a", "running")]);
+        model.command("workflows");
+        assert_eq!(model.focus, Focus::Workflows);
+        assert_eq!(escape(&mut model), None);
+        assert_eq!(escape(&mut model), interrupt, "the panel is closed now");
+
+        let mut model = with_sessions(&[("a", "running")]);
+        model.apply_event(
+            "tool.question",
+            &json!({
+                "requestId": "q", "sessionId": "a", "sessionRef": "n-a", "question": "Go on?",
+                "options": [], "browserUrl": "http://localhost:1/q"
+            }),
+        );
+        assert_eq!(model.focus, Focus::Question);
+        assert_eq!(escape(&mut model), None);
+        assert_eq!(model.focus, Focus::Question);
+        model.on_key(key(KeyCode::Tab));
+        assert_eq!(model.focus, Focus::Input);
+        assert_eq!(escape(&mut model), interrupt);
+    }
+
+    #[test]
+    fn returned_inputs_go_before_the_draft_and_out_of_the_queue() {
+        let mut model = with_sessions(&[("a", "running"), ("b", "running")]);
+        let mut send = |text: &str| {
+            model.on_paste(text);
+            match model.on_key(key(KeyCode::Enter)) {
+                Some(Action::Send { input_id, .. }) => input_id,
+                other => panic!("{other:?}"),
+            }
+        };
+        let ids = ["one", "two\nlines", "three"].map(&mut send);
+        assert!(model.pending().all(|input| input.queued));
+        type_draft(&mut model, "draft");
+        // The order of the ids does not matter, only that of the inputs.
+        let returned = json!({"sessionId": "a", "ids": [ids[2], ids[0], ids[1]]});
+        model.apply_event("input.returned", &returned);
+        assert_eq!(model.input, "one\ntwo\nlines\nthree\ndraft");
+        assert_eq!(model.pending().count(), 0);
+        model.apply_event("input.returned", &returned);
+        model.apply_event("input.delivered", &returned);
+        assert_eq!(model.input, "one\ntwo\nlines\nthree\ndraft");
+        assert_eq!(model.transcript("n-a").len(), 0);
+    }
+
+    #[test]
+    fn a_prompt_without_a_session_stays_in_the_composer() {
+        let mut model = Model::new("/w".into(), crate::types::VisibilitySettings::default());
+        assert_eq!(type_line(&mut model, "hello"), None);
+        assert_eq!(model.input, "hello");
+        assert!(model.notice.is_some());
     }
 
     #[test]

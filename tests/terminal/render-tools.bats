@@ -139,3 +139,7 @@ run_composer_at_both_sizes() {
 @test "/copy writes the latest assistant response to the terminal clipboard" {
   run_composer_at_both_sizes copy
 }
+
+@test "an input entered during a turn is queued, and Esc returns it to the composer" {
+  run_composer_at_both_sizes steering
+}

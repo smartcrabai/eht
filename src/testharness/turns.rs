@@ -1,0 +1,154 @@
+//! A turn the fake daemon keeps open, and the soft interrupts it holds.
+
+use std::os::unix::net::UnixStream;
+use std::sync::{Arc, Mutex};
+
+use jcode_sdk::api::{self, ApiEvent, ErrorCode, ServerFrame};
+
+use super::{FakeHarness, FakeHarnessState, lock};
+
+type Writer = Arc<Mutex<UnixStream>>;
+
+pub(super) struct HeldTurn {
+    session_id: String,
+    writer: Writer,
+}
+
+/// What the daemon does at the worst possible moment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Race {
+    /// Inject everything just before a request to take it back.
+    InjectBeforeTakeBack,
+    /// End the turn just before a soft interrupt arrives.
+    FinishBeforeInterrupt,
+    /// Refuse soft interrupts.
+    RefuseInterrupt,
+}
+
+pub(super) fn send(writer: &Writer, event: ApiEvent) {
+    // The client may be gone; that is its business.
+    let _ = api::write_frame(&mut *lock(writer), &ServerFrame::event(event));
+}
+
+pub(super) fn turn_done(session_id: &str) -> ApiEvent {
+    ApiEvent::TurnDone {
+        session_id: session_id.into(),
+        success: None,
+        stop_reason: None,
+        pending_soft_interrupts: None,
+    }
+}
+
+impl FakeHarnessState {
+    pub(super) fn hold(&mut self, session_id: &str, writer: &Writer) {
+        self.turn = Some(HeldTurn {
+            session_id: session_id.into(),
+            writer: Arc::clone(writer),
+        });
+    }
+
+    /// Queue on the open turn, or start a turn when the session is idle.
+    pub(super) fn soft_interrupt(
+        &mut self,
+        session_id: &str,
+        writer: &Writer,
+        id: String,
+        content: String,
+    ) -> ApiEvent {
+        match self.race {
+            Some(Race::RefuseInterrupt) => {
+                return ApiEvent::Error {
+                    code: ErrorCode::InvalidRequest,
+                    message: "refused".into(),
+                };
+            }
+            Some(Race::FinishBeforeInterrupt) => self.finish(),
+            _ => {}
+        }
+        let command = content.clone();
+        if self.turn.is_some() {
+            self.held.push((id, content));
+        } else {
+            self.delivered.push(content);
+            send(writer, injected(session_id, vec![id], "turn_start"));
+            send(writer, text(session_id, "late reply"));
+            send(writer, turn_done(session_id));
+        }
+        // Lets a PTY script, which has only the prompt, drive the turn.
+        match command.as_str() {
+            "inject" => self.inject(),
+            "finish" => self.finish(),
+            _ => {}
+        }
+        ApiEvent::Ok
+    }
+
+    /// Answer a request to take soft interrupts back by id.
+    pub(super) fn take_back(&mut self, ids: &[String]) -> ApiEvent {
+        if self.race == Some(Race::InjectBeforeTakeBack) {
+            self.inject();
+        }
+        let (cancelled, not_queued): (Vec<_>, Vec<_>) = ids
+            .iter()
+            .cloned()
+            .partition(|id| self.held.iter().any(|(held, _)| held == id));
+        self.held.retain(|(id, _)| !ids.contains(id));
+        ApiEvent::SoftInterruptsCancelled {
+            cancelled,
+            not_queued,
+        }
+    }
+
+    fn inject(&mut self) {
+        let Some(turn) = self.turn.as_ref().filter(|_| !self.held.is_empty()) else {
+            return;
+        };
+        let (ids, contents): (Vec<_>, Vec<_>) = self.held.drain(..).unzip();
+        self.delivered.extend(contents);
+        send(&turn.writer, injected(&turn.session_id, ids, "D"));
+        send(&turn.writer, text(&turn.session_id, "noted"));
+    }
+
+    fn finish(&mut self) {
+        if let Some(turn) = self.turn.take() {
+            send(&turn.writer, turn_done(&turn.session_id));
+        }
+    }
+}
+
+impl FakeHarness {
+    /// Give the model everything the daemon holds.
+    pub fn inject(&self) {
+        lock(&self.state).inject();
+    }
+
+    /// End the open turn; soft interrupts it holds stay queued.
+    pub fn finish(&self) {
+        lock(&self.state).finish();
+    }
+
+    /// Drop the connection in the middle of the open turn.
+    pub fn hang_up(&self) {
+        if let Some(turn) = lock(&self.state).turn.take() {
+            let _ = lock(&turn.writer).shutdown(std::net::Shutdown::Both);
+        }
+    }
+}
+
+fn injected(session_id: &str, client_ids: Vec<String>, point: &str) -> ApiEvent {
+    ApiEvent::SoftInterruptInjected {
+        session_id: session_id.into(),
+        client_ids,
+        point: point.into(),
+        tools_skipped: None,
+        display_role: None,
+    }
+}
+
+fn text(session_id: &str, text: &str) -> ApiEvent {
+    ApiEvent::TextDelta {
+        session_id: session_id.into(),
+        text: text.into(),
+        message_id: Some(format!("message-{text}")),
+    }
+}

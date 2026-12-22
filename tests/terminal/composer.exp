@@ -97,7 +97,41 @@ proc check_wheel {} {
     }
 }
 
+proc await {pattern what} {
+    global spawn_id timeout
+    expect {
+        -re $pattern {}
+        eof { fail "eht exited before $what" }
+        timeout { fail "missing: $what" }
+    }
+}
+
+# The fake daemon keeps the turn `hold` open, and gives the model what it holds
+# when it gets `inject`.
+proc check_steering {} {
+    global spawn_id timeout
+    send -- "hold\r"
+    await {waiting} "the reply of the held turn"
+    send -- "\u5165\u529b-note\r"
+    await "queued.*[wide 入力]\[^\r\n\]*-note" "the queued input"
+    send -- "draft"
+    await {draft} "the draft"
+    send -- "\033"
+    # Back in the composer, on the row of its prompt marker.
+    await "›\[^↳\]*[wide 入力]\[^\r\n\]*-note" "the returned input"
+    send -- "\r"
+    await {planned} "the turn with the returned input and the draft"
+    send -- "hold\r"
+    await {waiting} "the reply of the second held turn"
+    send -- "inject\r"
+    await {noted} "the reply to the injected input"
+    send -- "\033"
+    # "Interrupted" replaces "running", with which it shares cells.
+    await {Inte} "the end of the interrupted turn"
+}
+
 switch -- $scenario {
+    steering { check_steering }
     paste { check_paste }
     wheel { check_wheel }
     copy { check_copy }

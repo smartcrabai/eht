@@ -9,6 +9,7 @@ pub mod config;
 pub mod domain;
 pub mod event;
 pub mod hooks;
+mod input_queue;
 pub mod jcode;
 pub mod plan_mode;
 pub mod routing;

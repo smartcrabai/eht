@@ -321,6 +321,7 @@ fn apply_frame(model: &mut Model, name: &str, payload: &Value) -> bool {
 
 /// Run one action on a worker thread; failures come back as a notice.
 fn dispatch(app: &Arc<EhtApp>, tx: &Sender<Frame>, action: Action) {
+    accept(app, &action);
     let app = Arc::clone(app);
     let tx = tx.clone();
     let spawned = std::thread::Builder::new()
@@ -338,7 +339,19 @@ fn dispatch(app: &Arc<EhtApp>, tx: &Sender<Frame>, action: Action) {
     }
 }
 
-fn execute(app: &EhtApp, action: Action) -> Result<Option<Frame>> {
+/// The part of an action that must happen in the order of the key presses.
+pub(crate) fn accept(app: &EhtApp, action: &Action) {
+    if let Action::Send {
+        session_id,
+        input_id,
+        text,
+    } = action
+    {
+        app.accept_input(session_id, input_id.clone(), text.clone());
+    }
+}
+
+pub(crate) fn execute(app: &EhtApp, action: Action) -> Result<Option<Frame>> {
     let notice = |text: String| Some(("tui.notice".to_string(), json!(text)));
     Ok(match action {
         Action::OpenWorkspace(path) => {
@@ -356,8 +369,9 @@ fn execute(app: &EhtApp, action: Action) -> Result<Option<Frame>> {
             app.resume_session(&id)?;
             Some(("tui.select".to_string(), json!(id)))
         }
-        Action::Send { session_id, text } => {
-            app.send_prompt(&session_id, &text)?;
+        // `accept` has queued the text.
+        Action::Send { session_id, .. } => {
+            app.deliver_inputs(&session_id)?;
             None
         }
         Action::Interrupt(id) => {

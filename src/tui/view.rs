@@ -71,7 +71,7 @@ pub fn draw(frame: &mut Frame<'_>, model: &Model) {
         let progress = step.map_or_else(String::new, |step| format!(" · SKILL.state step {step}"));
         frame.render_widget(
             Paragraph::new(format!(
-                "{} Working ({}s · Ctrl-C to interrupt){progress}",
+                "{} Working ({}s · Esc to interrupt){progress}",
                 SPINNER[tick],
                 elapsed.as_secs()
             )),
@@ -180,6 +180,17 @@ fn transcript_text(model: &Model, width: u16) -> Text<'_> {
                 }
                 fold_line(&mut lines, &projection);
             }
+        }
+    }
+    for input in model.pending() {
+        let marker = if input.queued { "↳ queued " } else { "› " };
+        for (index, line) in input.text.lines().enumerate() {
+            let line = match (input.queued, index) {
+                (false, _) => Line::from(vec![marker.cyan().bold(), line.bold()]),
+                (true, 0) => Line::from(vec![marker.cyan(), line.dark_gray()]),
+                (true, _) => Line::from(vec!["  ".into(), line.dark_gray()]),
+            };
+            lines.push(line);
         }
     }
     Text::from(lines)
@@ -575,6 +586,7 @@ mod tests {
             press(model, KeyCode::Char(c));
         }
         press(model, KeyCode::Enter);
+        model.deliver_pending();
     }
 
     fn model_with_session() -> Model {
@@ -1167,7 +1179,7 @@ mod tests {
             assert!(
                 screen.lines().any(|line| {
                     line.contains("Working")
-                        && line.contains("Ctrl-C")
+                        && line.contains("Esc")
                         && line.contains(&format!("step {display}"))
                 }),
                 "{screen}"

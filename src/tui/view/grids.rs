@@ -34,6 +34,7 @@ fn running_tool_grids() {
     let mut model = session("running");
     model.input = "Inspect the file".into();
     press(&mut model, KeyCode::Enter);
+    model.deliver_pending();
     stream(
         &mut model,
         json!({"category": "userOutput", "text": "Checking the file."}),
@@ -62,7 +63,7 @@ fn running_tool_grids() {
                 "● read notes.txt · running 0.2s",
             ],
             blank_rows,
-            dock: &["⠋ Working (0s · Ctrl-C to interrupt) · SKILL.state step 2"],
+            dock: &["⠋ Working (0s · Esc to interrupt) · SKILL.state step 2"],
             composer: COMPOSER_HINT,
             footer: (SESSION_FOOTER, "running"),
         }

@@ -15,10 +15,12 @@ use std::fmt::Write as _;
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::choices::{ChoiceList, ListKind, SHOW_CATEGORIES};
 use super::composer::{Composer, Query};
 use super::files::FileIndex;
 use crate::app::SessionView;
 use crate::event::{TokenUsage, ToolBlock, ToolState};
+use crate::models::Choice;
 use crate::types::{
     AUTO_PROVIDER, ReasoningEffort, SessionStatus, VisibilityCategory, VisibilityMode,
     VisibilitySettings,
@@ -47,6 +49,11 @@ pub enum Action {
         text: String,
     },
     Interrupt(String),
+    /// Load the `/model` list; the reply carries `request` back.
+    ListModels {
+        session_id: String,
+        request: u64,
+    },
     SetPlanMode {
         session_id: String,
         active: bool,
@@ -236,6 +243,8 @@ pub enum Focus {
     Workflows,
     /// The question pane.
     Question,
+    /// The list of a command's arguments.
+    Choices,
 }
 
 #[derive(Debug, Default, PartialEq, Eq, Deserialize)]
@@ -299,6 +308,13 @@ pub struct Model {
     pub workflows: WorkflowsPanel,
     /// Which surface keys go to.
     pub focus: Focus,
+    /// The open list of a command's arguments.
+    pub(crate) choices: Option<ChoiceList>,
+    /// Model ids by the `/model` argument that reaches them, from the lists
+    /// loaded so far; a profile the user named is not otherwise recognised.
+    shown_names: HashMap<String, String>,
+    /// Numbers the `/model` loads, to drop a reply nothing waits for.
+    last_request: u64,
     /// Set by Ctrl+C: another one before this instant quits.
     pub(crate) quit_armed: Option<Instant>,
     pub quit: bool,
@@ -319,24 +335,24 @@ pub(crate) struct Suggestion<'a> {
 const COMMANDS: [(&str, &str, &str); 13] = [
     ("browse", "", "open the latest card in terminal-browser"),
     ("copy", "", "copy the latest response"),
-    ("effort", "<level>", "set the reasoning effort"),
+    ("effort", "[level]", "set the reasoning effort"),
     ("help", "", "list commands and keys"),
-    ("mode", "interactive|plangoal", "set the session mode"),
-    ("model", "<id>", "set the model"),
+    ("mode", "[interactive|plangoal]", "set the session mode"),
+    ("model", "[id]", "set the model"),
     ("new", "[provider]", "start a new session"),
     ("open", "<dir>", "change the workspace"),
-    ("plan", "on|off", "turn Plan mode on or off"),
+    ("plan", "[on|off]", "turn Plan mode on or off"),
     ("quit", "", "quit eht"),
     ("resume", "", "reconnect the current session"),
     (
         "show",
-        "tool|output|thought <mode>",
+        "[tool|output|thought <mode>]",
         "set what the transcript shows",
     ),
     ("workflows", "", "show workflow runs"),
 ];
 
-const HELP: &str = "/new [provider]  /open <dir>  /workflows  /browse  /copy  /model <id>  /effort <level>  /plan on|off  /show tool|output|thought hidden|rolling|full  /quit · Enter: send · Ctrl-J: newline · Up/Down: history · Tab: complete / or @, else focus input/panel/question · Esc: interrupt · Ctrl-C: interrupt or clear, twice to quit · Ctrl-E: expand · wheel/PgUp/PgDn: scroll · End: latest · Ctrl-D: quit · ? in an empty message: this help";
+const HELP: &str = "/new [provider]  /open <dir>  /workflows  /browse  /copy  /model [id]  /effort [level]  /mode [interactive|plangoal]  /plan [on|off]  /show [tool|output|thought hidden|rolling|full]  /quit · a command without its argument opens a list · Enter: send · Ctrl-J: newline · Up/Down: history · Tab: complete / or @, else focus input/panel/question · Esc: interrupt · Ctrl-C: interrupt or clear, twice to quit · Ctrl-E: expand · wheel/PgUp/PgDn: scroll · End: latest · Ctrl-D: quit · ? in an empty message: this help";
 
 impl Model {
     #[must_use]
@@ -407,6 +423,13 @@ impl Model {
             .is_some_and(|id| self.current().is_none_or(|session| session.id == *id))
     }
 
+    /// The name to show for a `/model` argument.
+    pub(crate) fn model_name<'a>(&'a self, spec: &'a str) -> &'a str {
+        self.shown_names
+            .get(spec)
+            .map_or_else(|| crate::models::model_name(spec), String::as_str)
+    }
+
     pub(crate) fn runtime(&self) -> Option<&RuntimeView> {
         self.runtime.get(&self.current()?.native_ref)
     }
@@ -456,6 +479,7 @@ impl Model {
             Focus::Input => false,
             Focus::Question => !self.questions.is_empty(),
             Focus::Workflows => self.workflows.open,
+            Focus::Choices => self.choices.is_some(),
         };
         !elsewhere && self.input.is_empty()
     }
@@ -505,6 +529,7 @@ impl Model {
             }
             None => self.pending_select = Some(session_id.to_string()),
         }
+        self.close_foreign_list();
     }
 
     /// Replace a changed workflow snapshot, clamping selections into range.
@@ -637,7 +662,9 @@ impl Model {
                 {
                     // The next key of someone who is typing must not grant
                     // a permission.
-                    if !question.permission || self.input.is_empty() {
+                    // An open list keeps the keys, so that its Enter cannot
+                    // answer.
+                    if self.choices.is_none() && (!question.permission || self.input.is_empty()) {
                         self.focus = Focus::Question;
                     }
                     self.questions.push(question);
@@ -717,6 +744,7 @@ impl Model {
                 };
                 self.push(session_ref, EntryKind::Card, &text);
             }
+            "tui.models" => self.receive_models(payload),
             "plan.mode" => {
                 if let (Some(id), Some(active)) = (
                     payload.get("sessionId").and_then(Value::as_str),
@@ -796,6 +824,7 @@ impl Model {
             self.selected = selected;
             self.invalidate_transcript();
         }
+        self.close_foreign_list();
     }
 
     fn apply_stream(&mut self, payload: &Value) {
@@ -913,7 +942,11 @@ impl Model {
             self.question_answer.clear();
         }
         if self.questions.is_empty() && self.focus == Focus::Question {
-            self.focus = Focus::Input;
+            self.focus = if self.choices.is_some() {
+                Focus::Choices
+            } else {
+                Focus::Input
+            };
         }
     }
 
@@ -948,6 +981,13 @@ impl Model {
     /// Insert pasted text into the focused text field. Pasting never submits.
     pub(crate) fn on_paste(&mut self, text: &str) {
         self.quit_armed = None;
+        if self.focus == Focus::Choices
+            && let Some(list) = self.choices.as_mut()
+        {
+            list.edit_filter(|filter| filter.extend(text.chars().filter(|c| !c.is_control())));
+            self.revision += 1;
+            return;
+        }
         let question = self.questions.first();
         if self.focus == Focus::Question && question.is_some_and(|q| !q.permission) {
             self.question_answer.insert(text);
@@ -1113,6 +1153,9 @@ impl Model {
                     return None;
                 }
                 self.quit_armed = Some(Instant::now() + QUIT_WINDOW);
+                if self.choices.is_some() {
+                    self.close_list();
+                }
                 return self.interrupt();
             }
             KeyCode::Char('d')
@@ -1169,6 +1212,7 @@ impl Model {
         match self.focus {
             Focus::Question if !self.questions.is_empty() => return self.on_question_key(key),
             Focus::Workflows if self.workflows.open => return self.on_workflows_key(key),
+            Focus::Choices if self.choices.is_some() => return self.on_list_key(key),
             _ => {}
         }
         if key.code == KeyCode::Esc {
@@ -1193,11 +1237,15 @@ impl Model {
     }
 
     /// Cycle keyboard focus through the open surfaces: input, the workflows
-    /// pane when open, the question pane while a question waits.
+    /// pane and the argument list when open, the question pane while a
+    /// question waits.
     fn cycle_focus(&mut self, backwards: bool) {
         let mut surfaces = vec![Focus::Input];
         if self.workflows.open {
             surfaces.push(Focus::Workflows);
+        }
+        if self.choices.is_some() {
+            surfaces.push(Focus::Choices);
         }
         if !self.questions.is_empty() {
             surfaces.push(Focus::Question);
@@ -1211,6 +1259,142 @@ impl Model {
         let step = if backwards { -1 } else { 1 };
         let next = (current + step).rem_euclid(len).cast_unsigned();
         self.focus = surfaces[next];
+    }
+
+    /// Open the list of `kind` and give it the keys; `/model` first loads it.
+    fn open_list(&mut self, kind: ListKind) -> Option<Action> {
+        let session_id = self.current().map(|session| session.id.clone());
+        // `/show` changes what this terminal shows, so it needs no Session.
+        if session_id.is_none() && kind != ListKind::Show {
+            self.notice = Some("No Session selected".to_string());
+            return None;
+        }
+        if self.choices.is_some() {
+            self.notice = Some("A list is already open: Tab to it, Esc closes it".to_string());
+            return None;
+        }
+        let mut list = ChoiceList::new(kind, session_id.clone());
+        let load = session_id
+            .filter(|_| kind == ListKind::Model)
+            .map(|session_id| {
+                self.last_request += 1;
+                list.loading = Some(self.last_request);
+                Action::ListModels {
+                    session_id,
+                    request: self.last_request,
+                }
+            });
+        self.choices = Some(list);
+        self.focus = Focus::Choices;
+        self.revision += 1;
+        load
+    }
+
+    fn close_list(&mut self) {
+        self.choices = None;
+        self.focus = Focus::Input;
+        self.revision += 1;
+    }
+
+    /// Another Session is shown: its list would act on the wrong one.
+    fn close_foreign_list(&mut self) {
+        let session = self.current().map(|session| session.id.as_str());
+        if self
+            .choices
+            .as_ref()
+            .is_none_or(|list| list.session_id.as_deref() == session)
+        {
+            return;
+        }
+        let question = self.focus == Focus::Question;
+        self.close_list();
+        if question {
+            self.focus = Focus::Question;
+        }
+    }
+
+    fn receive_models(&mut self, payload: &Value) {
+        let waiting = self
+            .choices
+            .as_mut()
+            .filter(|list| list.loading.is_some() && list.loading == payload["request"].as_u64());
+        let Some(list) = waiting else {
+            return;
+        };
+        if let Ok(models) = Vec::<Choice>::deserialize(&payload["models"]) {
+            let names = models
+                .iter()
+                .map(|choice| (choice.value.clone(), choice.name.clone()));
+            self.shown_names.extend(names);
+            list.fill(models);
+            self.revision += 1;
+            return;
+        }
+        self.close_list();
+        if self.input.is_empty() {
+            self.input.insert("/model ");
+        }
+        let error = payload["error"].as_str().unwrap_or("no reply");
+        self.command_diagnostic(format!("could not list models: {error}"));
+    }
+
+    /// Keys of the argument list; while it loads only Esc does something.
+    fn on_list_key(&mut self, key: KeyEvent) -> Option<Action> {
+        if key.code == KeyCode::Esc {
+            self.close_list();
+            return None;
+        }
+        let list = self.choices.as_mut()?;
+        if list.loading.is_some() {
+            return None;
+        }
+        match key.code {
+            KeyCode::Up => list.move_cursor(true),
+            KeyCode::Down => list.move_cursor(false),
+            KeyCode::Backspace => list.edit_filter(|filter| {
+                filter.pop();
+            }),
+            KeyCode::Char(c) if (key.modifiers - KeyModifiers::SHIFT).is_empty() => {
+                list.edit_filter(|filter| filter.push(c));
+            }
+            KeyCode::Enter if !key.modifiers.contains(KeyModifiers::SHIFT) => {
+                return self.choose();
+            }
+            _ => return None,
+        }
+        self.revision += 1;
+        None
+    }
+
+    /// Run the command with the highlighted argument, as if it had been typed.
+    fn choose(&mut self) -> Option<Action> {
+        let list = self.choices.as_ref()?;
+        let value = list.selected()?.value.clone();
+        let (kind, session_id) = (list.kind, list.session_id.clone());
+        let command = match kind {
+            ListKind::Show => {
+                let category = SHOW_CATEGORIES.into_iter().find(|c| *c == value)?;
+                self.choices = Some(ChoiceList::new(ListKind::ShowMode(category), session_id));
+                self.revision += 1;
+                return None;
+            }
+            // A route's name may hold spaces, which the command line splits.
+            ListKind::Model => {
+                self.close_list();
+                self.notice = None;
+                return Some(Action::SetModel {
+                    session_id: session_id?,
+                    model: value,
+                });
+            }
+            ListKind::Effort => format!("effort {value}"),
+            ListKind::Mode => format!("mode {value}"),
+            ListKind::Plan => format!("plan {value}"),
+            ListKind::ShowMode(category) => format!("show {category} {value}"),
+        };
+        self.close_list();
+        self.notice = None;
+        self.command(&command)
     }
 
     /// Scroll the transcript by `delta` rows; reaching the tail follows it.
@@ -1510,15 +1694,11 @@ impl Model {
                 self.workflows.level = WfLevel::Runs;
                 None
             }
-            ("mode", []) => {
-                let Some(session) = self.current() else {
-                    self.notice = Some("No Session selected".to_string());
-                    return None;
-                };
-                let _ = session;
-                self.notice = Some("Usage: /mode interactive|plangoal".to_string());
-                None
-            }
+            ("model", []) => self.open_list(ListKind::Model),
+            ("effort", []) => self.open_list(ListKind::Effort),
+            ("mode", []) => self.open_list(ListKind::Mode),
+            ("plan", []) => self.open_list(ListKind::Plan),
+            ("show", []) => self.open_list(ListKind::Show),
             ("mode", [mode]) => need_session(&mut self.notice).map(|session_id| Action::SetMode {
                 session_id,
                 mode: (*mode).to_string(),
@@ -1829,16 +2009,246 @@ mod tests {
         assert_eq!(model.clipboard.as_deref(), Some("最新の返答\nsecond line"));
     }
 
+    fn loading(model: &mut Model) -> u64 {
+        match type_line(model, "/model") {
+            Some(Action::ListModels { request, .. }) => request,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn models(request: u64) -> Value {
+        json!({"request": request, "models": [
+            {"value": "claude-api:claude-a", "name": "claude-a", "provider": "Anthropic"},
+            {"value": "openai-api:gpt-a", "name": "gpt-a", "provider": "OpenAI", "current": true},
+        ]})
+    }
+
+    fn highlighted(model: &Model) -> Option<&str> {
+        let list = model.choices.as_ref()?;
+        list.selected().map(|choice| choice.value.as_str())
+    }
+
+    fn set_model(value: &str) -> Action {
+        Action::SetModel {
+            session_id: "a".into(),
+            model: value.into(),
+        }
+    }
+
+    fn ask(model: &mut Model, permission: bool) {
+        model.apply_event(
+            "tool.question",
+            &json!({"requestId": "q", "sessionRef": "n-a", "question": "ok?",
+                "options": ["yes", "no"], "permission": permission}),
+        );
+    }
+
+    /// `chooseTest`
+    #[test]
+    fn a_loaded_model_list_narrows_and_applies_the_choice() {
+        let mut model = with_sessions(&[("a", "idle")]);
+        let request = loading(&mut model);
+        assert_eq!(model.on_key(key(KeyCode::Enter)), None);
+        model.apply_event("tui.models", &models(request));
+        // The Session's model is highlighted.
+        assert_eq!(highlighted(&model), Some("openai-api:gpt-a"));
+        model.on_key(key(KeyCode::Up));
+        assert_eq!(highlighted(&model), Some("claude-api:claude-a"));
+        type_draft(&mut model, "GPT");
+        assert_eq!(highlighted(&model), Some("openai-api:gpt-a"));
+        type_draft(&mut model, "zz");
+        assert_eq!(model.on_key(key(KeyCode::Enter)), None);
+        assert!(model.choices.is_some());
+        model.on_key(key(KeyCode::Backspace));
+        model.on_key(key(KeyCode::Backspace));
+        // The provider's name narrows too.
+        for _ in 0..3 {
+            model.on_key(key(KeyCode::Backspace));
+        }
+        model.on_paste("anthro");
+        assert_eq!(
+            model.on_key(key(KeyCode::Enter)),
+            Some(set_model("claude-api:claude-a"))
+        );
+        assert!(model.choices.is_none());
+        assert_eq!(model.focus, Focus::Input);
+        assert_eq!(model.input, "");
+    }
+
+    /// `cancelLoadingTest`
+    #[test]
+    fn a_reply_no_list_waits_for_is_dropped() {
+        let mut model = with_sessions(&[("a", "running")]);
+        let first = loading(&mut model);
+        // Esc closes the list and leaves the turn running.
+        assert_eq!(model.on_key(key(KeyCode::Esc)), None);
+        model.apply_event("tui.models", &models(first));
+        assert!(model.choices.is_none());
+        assert_eq!(model.focus, Focus::Input);
+
+        // Ctrl+C closes it and interrupts, as the first press does.
+        let second = loading(&mut model);
+        assert_eq!(model.on_key(ctrl('c')), Some(Action::Interrupt("a".into())));
+        assert!(model.choices.is_none() && model.quit_armed.is_some());
+        model.apply_event("tui.models", &models(second));
+        assert!(model.choices.is_none());
+
+        // A reply for an earlier list does not fill the next one.
+        let third = loading(&mut model);
+        model.apply_event("tui.models", &models(second));
+        assert_eq!(highlighted(&model), None);
+        model.apply_event("tui.models", &models(third));
+        assert!(highlighted(&model).is_some());
+    }
+
+    /// `failedTest`
+    #[test]
+    fn a_failed_load_says_why_and_leaves_the_command_to_type() {
+        let mut model = with_sessions(&[("a", "idle")]);
+        let request = loading(&mut model);
+        model.apply_event(
+            "tui.models",
+            &json!({"request": request, "error": "no daemon"}),
+        );
+        assert!(model.choices.is_none());
+        assert_eq!(model.focus, Focus::Input);
+        assert_eq!(model.input, "/model ");
+        assert_eq!(
+            model.notice.as_deref(),
+            Some("could not list models: no daemon")
+        );
+        assert!(
+            model
+                .transcript("n-a")
+                .iter()
+                .any(|entry| entry.kind == EntryKind::Failure)
+        );
+        type_draft(&mut model, "gpt-a");
+        assert_eq!(model.on_key(key(KeyCode::Enter)), Some(set_model("gpt-a")));
+    }
+
+    /// `showTest`
+    #[test]
+    fn show_chooses_the_category_and_then_the_mode() {
+        let mut model = with_sessions(&[("a", "idle")]);
+        assert_eq!(type_line(&mut model, "/show"), None);
+        assert_eq!(model.on_key(key(KeyCode::Enter)), None);
+        assert_eq!(
+            model.choices.as_ref().map(|list| list.kind),
+            Some(ListKind::ShowMode("tool"))
+        );
+        type_draft(&mut model, "full");
+        assert_eq!(
+            model.on_key(key(KeyCode::Enter)),
+            Some(Action::SetVisibility(
+                VisibilityCategory::ToolCall,
+                VisibilityMode::Full
+            ))
+        );
+        assert!(model.choices.is_none());
+        assert_eq!(type_line(&mut model, "/show"), None);
+        assert_eq!(model.on_key(key(KeyCode::Esc)), None);
+        assert!(model.choices.is_none());
+    }
+
+    #[test]
+    fn a_fixed_list_runs_the_command_it_completes() {
+        for (command, expected) in [
+            (
+                "/effort",
+                Action::SetEffort {
+                    session_id: "a".into(),
+                    effort: ReasoningEffort::Minimal,
+                },
+            ),
+            (
+                "/mode",
+                Action::SetMode {
+                    session_id: "a".into(),
+                    mode: "plangoal".into(),
+                },
+            ),
+            (
+                "/plan",
+                Action::SetPlanMode {
+                    session_id: "a".into(),
+                    active: false,
+                },
+            ),
+        ] {
+            let mut model = with_sessions(&[("a", "idle")]);
+            assert_eq!(type_line(&mut model, command), None);
+            model.on_key(key(KeyCode::Down));
+            assert_eq!(model.on_key(key(KeyCode::Enter)), Some(expected));
+        }
+    }
+
+    /// `questionTest`: a question that arrives meanwhile cannot take the Enter
+    /// meant for the list.
+    #[test]
+    fn a_question_leaves_the_keys_on_the_open_list() {
+        for permission in [false, true] {
+            let mut model = with_sessions(&[("a", "running")]);
+            assert_eq!(type_line(&mut model, "/plan"), None);
+            ask(&mut model, permission);
+            assert_eq!(model.focus, Focus::Choices);
+            assert_eq!(
+                model.on_key(key(KeyCode::Enter)),
+                Some(Action::SetPlanMode {
+                    session_id: "a".into(),
+                    active: true,
+                })
+            );
+            assert_eq!(model.questions.len(), 1);
+            assert_eq!(model.focus, Focus::Input);
+        }
+    }
+
+    /// `tabTest`
+    #[test]
+    fn tab_moves_between_the_list_the_question_and_the_composer() {
+        let mut model = with_sessions(&[("a", "running"), ("b", "idle")]);
+        assert_eq!(type_line(&mut model, "/plan"), None);
+        ask(&mut model, false);
+        model.on_key(key(KeyCode::Tab));
+        assert_eq!(model.focus, Focus::Question);
+        assert!(matches!(
+            model.on_key(key(KeyCode::Enter)),
+            Some(Action::Answer { .. })
+        ));
+        assert_eq!(model.focus, Focus::Choices);
+        model.on_key(key(KeyCode::Tab));
+        assert_eq!(model.focus, Focus::Input);
+        model.on_key(key(KeyCode::Tab));
+        assert_eq!(model.focus, Focus::Choices);
+        // Another Session: the list would act on the wrong one.
+        model.select("b");
+        assert!(model.choices.is_none());
+        assert_eq!(model.focus, Focus::Input);
+    }
+
+    #[test]
+    fn a_second_list_does_not_replace_the_open_one() {
+        let mut model = with_sessions(&[("a", "idle")]);
+        assert_eq!(type_line(&mut model, "/plan"), None);
+        model.on_key(key(KeyCode::Tab));
+        assert_eq!(type_line(&mut model, "/effort"), None);
+        assert_eq!(
+            model.choices.as_ref().map(|list| list.kind),
+            Some(ListKind::Plan)
+        );
+    }
+
     #[test]
     fn every_suggested_command_is_known() {
         for (name, arguments, _) in COMMANDS {
             let mut model = with_sessions(&[("a", "idle")]);
             let arguments = match arguments {
-                "" | "[provider]" => "",
-                "<level>" => "high",
-                "interactive|plangoal" => "plangoal",
-                "on|off" => "on",
-                "tool|output|thought <mode>" => "tool full",
+                "" | "[provider]" | "[id]" => "",
+                "[level]" => "high",
+                "[interactive|plangoal]" => "plangoal",
+                "[on|off]" => "on",
+                "[tool|output|thought <mode>]" => "tool full",
                 _ => "x",
             };
             model.command(&format!("{name} {arguments}"));
@@ -2466,18 +2876,20 @@ mod tests {
             run("/ne", 0).0,
             Some(Action::CreateSession { .. })
         ));
-        for (typed, downs, completed) in [
-            ("/mo", 1, "/model "),
-            ("/model", 0, "/model "),
-            ("/effort", 0, "/effort "),
+        // Without its argument a command opens the list of them.
+        for (typed, downs, kind) in [
+            ("/mo", 1, ListKind::Model),
+            ("/model", 0, ListKind::Model),
+            ("/effort", 0, ListKind::Effort),
+            ("/mo", 0, ListKind::Mode),
+            ("/pl", 0, ListKind::Plan),
+            ("/sh", 0, ListKind::Show),
         ] {
-            let (action, mut model) = run(typed, downs);
-            assert_eq!(action, None);
-            assert_eq!(model.input, completed);
+            let (_, model) = run(typed, downs);
+            assert_eq!(model.choices.as_ref().map(|list| list.kind), Some(kind));
+            assert_eq!(model.focus, Focus::Choices);
+            assert_eq!(model.input, "");
             assert_eq!(model.notice, None);
-            assert_eq!(model.suggestions().len(), 0);
-            model.on_paste("x");
-            assert_eq!(model.input, format!("{completed}x").as_str());
         }
         // The typed argument counts, wherever the cursor is.
         let mut model = with_sessions(&[("a", "idle")]);

@@ -6,7 +6,8 @@
 //! Usage: run it, then start `eht` with the same `TMPDIR` (or point both at a
 //! custom socket with `JCODE_API_SOCKET`). Child sessions complete immediately
 //! unless `EHT_FAKE_CHILD_DELAY_MS` stretches them, which keeps workflows busy
-//! long enough to exercise the interactive controls.
+//! long enough to exercise the interactive controls. It lists a few model
+//! routes for `/model`; `EHT_FAKE_MODELS_FAIL=1` fails that list instead.
 #[cfg(unix)]
 fn main() {
     use eht::testharness::FakeHarness;

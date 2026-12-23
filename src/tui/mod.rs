@@ -4,6 +4,7 @@
 //! [`model::Model`]; key presses become [`model::Action`]s that run on worker
 //! threads, because several backend calls block (the auth probe, cancellation).
 
+mod choices;
 pub mod composer;
 mod files;
 pub mod model;
@@ -395,13 +396,25 @@ pub(crate) fn execute(app: &EhtApp, action: Action) -> Result<Option<Frame>> {
             app.interrupt(&id)?;
             notice("Interrupted".to_string())
         }
+        Action::ListModels {
+            session_id,
+            request,
+        } => {
+            // A failure is part of the reply: the list is waiting for it.
+            let reply = match app.list_models(&session_id) {
+                Ok(models) => json!({ "request": request, "models": models }),
+                Err(error) => json!({ "request": request, "error": format!("{error:#}") }),
+            };
+            Some(("tui.models".to_string(), reply))
+        }
         Action::SetPlanMode { session_id, active } => {
             app.set_plan_mode(&session_id, active)?;
             None
         }
         Action::SetModel { session_id, model } => {
             app.set_model(&session_id, &model)?;
-            notice(format!("Model {model} applies from the next turn"))
+            let name = crate::models::model_name(&model);
+            notice(format!("Model {name} applies from the next turn"))
         }
         Action::SetEffort { session_id, effort } => {
             app.set_run_options(&session_id, false, Some(effort))?;

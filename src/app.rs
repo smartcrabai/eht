@@ -36,6 +36,7 @@ use crate::config::DefaultMode;
 use crate::event::{StreamChunk, ToolBlock, TurnAccumulator};
 use crate::input_queue::InputQueue;
 use crate::jcode;
+use crate::models::{self, Choice};
 use crate::plan_mode::{self, PlanModeResult, PlanProposal};
 use crate::session::{SessionStore, WorkspaceStore};
 use crate::skill_state::{RunPhase, RunState, SkillStore, StepStatus, coding_spec, step_prompt};
@@ -2708,6 +2709,47 @@ impl EhtApp {
         Ok(result)
     }
 
+    /// The models of the logged-in Providers, the Session's own one marked.
+    /// Blocks on the auth probe and the runtime.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unknown Session, when jcode cannot be asked, or
+    /// when it offers no model.
+    pub fn list_models(&self, session_id: &str) -> Result<Vec<Choice>> {
+        self.models_for(session_id, &jcode::auth_status()?)
+    }
+
+    fn models_for(
+        &self,
+        session_id: &str,
+        logins: &[jcode::ProviderStatus],
+    ) -> Result<Vec<Choice>> {
+        let session = self.require_session(session_id)?;
+        // A running turn's connection is attached already.
+        let running = lock(&self.inner.runs)
+            .get(&session.id)
+            .and_then(|run| run.control.connection());
+        let (client, native_ref) = if let Some(connection) = running {
+            connection
+        } else {
+            let (client, attached) = self.inner.attach_native(&session.id)?;
+            (client, attached.native_ref)
+        };
+        let runtime = client.get_runtime_info(&native_ref)?;
+        let models = models::choices(
+            &runtime.routes,
+            logins,
+            session.model.as_deref(),
+            runtime.model.as_deref(),
+            runtime.auth_method.as_deref(),
+        );
+        if models.is_empty() {
+            bail!("jcode offers no model of a logged-in Provider");
+        }
+        Ok(models)
+    }
+
     /// Selects the model for the next turn through the SDK's session API.
     ///
     /// # Errors
@@ -4061,6 +4103,68 @@ mod tests {
 
         app.shutdown();
         assert_eq!(lock(&fake.state).cancel_count, 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_model_list_comes_from_the_routes_of_logged_in_providers() {
+        let fake = crate::testharness::FakeHarness::start();
+        let route = |model: &str, api_method: &str| jcode_sdk::api::ModelRouteInfo {
+            model: model.into(),
+            provider: "Anthropic".into(),
+            api_method: api_method.into(),
+            available: true,
+            detail: String::new(),
+            usage: None,
+        };
+        lock(&fake.state).routes = vec![
+            route("gpt-4.1-mini", "claude-oauth"),
+            route("claude-a", "claude-api"),
+        ];
+        let app = EhtApp::new_for_tests_with_client(Arc::new(Recorder::default()), fake.client());
+        let dir = tempfile::tempdir().unwrap();
+        let session = app.seed_session(dir.path(), "sdk-session", SessionStatus::Idle);
+        let logins = [jcode::ProviderStatus {
+            id: "anthropic-api".into(),
+            display_name: "Anthropic API".into(),
+            status: "not_configured".into(),
+            available: false,
+        }];
+
+        let models = app.models_for(&session.id, &logins).unwrap();
+        assert_eq!(
+            models,
+            [Choice {
+                value: "claude-oauth:gpt-4.1-mini".into(),
+                name: "gpt-4.1-mini".into(),
+                provider: "Anthropic".into(),
+                current: true,
+            }]
+        );
+        lock(&fake.state).refuse_runtime_info = true;
+        let error = app.models_for(&session.id, &logins).unwrap_err();
+        assert!(
+            error.to_string().contains("model catalog unavailable"),
+            "{error:#}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_model_list_of_an_unprompted_session_survives_any_wait() {
+        let (fake, app, session, _dir) = new_unprompted_session();
+        lock(&fake.state).routes = vec![jcode_sdk::api::ModelRouteInfo {
+            model: "claude-a".into(),
+            provider: "Anthropic".into(),
+            api_method: "claude-api".into(),
+            available: true,
+            detail: String::new(),
+            usage: None,
+        }];
+        assert_eq!(app.models_for(&session.id, &[]).unwrap().len(), 1);
+        fake.restart_daemon();
+        assert_eq!(app.models_for(&session.id, &[]).unwrap().len(), 1);
+        send_and_settle(&fake, &app, &session.id);
     }
 
     /// `quickQuitTest` of `tests/formal/quit_ctrl_c.qnt`: the second Ctrl+C

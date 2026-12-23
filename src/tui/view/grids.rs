@@ -118,20 +118,20 @@ fn suggestion_grids() {
             "/mo",
             COMMAND_HINT,
             vec![
-                "› /mode interactive|plangoal  set the session mode",
-                "  /model <id>                 set the model",
+                "› /mode [interactive|plangoal]  set the session mode",
+                "  /model [id]                   set the model",
             ],
         ),
         (
             "/",
             COMMAND_HINT,
             vec![
-                "› /browse                     open the latest card in terminal-browser",
-                "  /copy                       copy the latest response",
-                "  /effort <level>             set the reasoning effort",
-                "  /help                       list commands and keys",
-                "  /mode interactive|plangoal  set the session mode",
-                "  /model <id>                 set the model",
+                "› /browse                       open the latest card in terminal-browser",
+                "  /copy                         copy the latest response",
+                "  /effort [level]               set the reasoning effort",
+                "  /help                         list commands and keys",
+                "  /mode [interactive|plangoal]  set the session mode",
+                "  /model [id]                   set the model",
             ],
         ),
         (

@@ -36,6 +36,13 @@ pub fn draw(frame: &mut Frame<'_>, model: &Model) {
     let queued_height = u16::try_from(queued.len()).unwrap_or(u16::MAX);
     let fixed_height = heading_height + queued_height + suggestions_height + composer_height + 3;
     let dock_limit = (area.height / 2).min(area.height.saturating_sub(fixed_height));
+    let choices = dock::choices(model, area.width);
+    let choices_height = choices.as_ref().map_or(0, |choices| {
+        let shared = workflow.is_some() || question.is_some();
+        let limit = if shared { dock_limit / 2 } else { dock_limit };
+        choices.height(area.width).min(limit)
+    });
+    let dock_limit = dock_limit - choices_height;
     let (workflow_height, question_height) = match (&workflow, &question) {
         (Some(workflow), Some(question)) => {
             let question_height = question.height(area.width).min(dock_limit / 2);
@@ -53,13 +60,25 @@ pub fn draw(frame: &mut Frame<'_>, model: &Model) {
         (None, Some(question)) => (0, question.height(area.width).min(dock_limit)),
         (None, None) => (0, 0),
     };
-    let [heading, body, work, queue, wf, ask, suggest, input, footer] = Layout::vertical([
+    let [
+        heading,
+        body,
+        work,
+        queue,
+        wf,
+        ask,
+        pick,
+        suggest,
+        input,
+        footer,
+    ] = Layout::vertical([
         Constraint::Length(heading_height),
         Constraint::Min(1),
         Constraint::Length(u16::from(working.is_some())),
         Constraint::Length(queued_height),
         Constraint::Length(workflow_height),
         Constraint::Length(question_height),
+        Constraint::Length(choices_height),
         Constraint::Length(suggestions_height),
         Constraint::Length(composer_height),
         Constraint::Length(1),
@@ -87,6 +106,9 @@ pub fn draw(frame: &mut Frame<'_>, model: &Model) {
     }
     if let Some(question) = question {
         model.question_viewport.set(question.draw(frame, ask));
+    }
+    if let Some(choices) = choices {
+        choices.draw(frame, pick);
     }
     draw_suggestions(frame, &suggestions, model.input.selected, suggest);
     draw_input(frame, model, composer, cursor, input);
@@ -491,7 +513,7 @@ fn status_model_name(model: &Model) -> &str {
     model
         .current_turn_runtime()
         .and_then(|r| r.model.as_deref())
-        .or_else(|| current.and_then(|s| s.model.as_deref()))
+        .or_else(|| current.and_then(|s| s.model.as_deref().map(|spec| model.model_name(spec))))
         .or_else(|| {
             (!current.is_some_and(|s| {
                 matches!(
@@ -1059,6 +1081,89 @@ mod tests {
         assert!(!screen.contains("l3-tail"));
         model.expanded = true;
         assert!(rendered(&model).contains("l3-tail"));
+    }
+
+    #[test]
+    fn a_chosen_model_is_shown_without_its_connection() {
+        for (spec, shown) in [
+            (
+                "claude-oauth@claude-jdoe:claude-haiku-5-5",
+                "claude-haiku-5-5",
+            ),
+            ("openrouter:vendor/model:free", "vendor/model:free"),
+            // A profile of the user's own, known from the loaded list.
+            ("my-server:local-model", "local-model"),
+        ] {
+            let mut model = model_with_session();
+            for c in "/model".chars() {
+                press(&mut model, ratatui::crossterm::event::KeyCode::Char(c));
+            }
+            press(&mut model, ratatui::crossterm::event::KeyCode::Enter);
+            model.apply_event(
+                "tui.models",
+                &json!({"request": 1, "models": [
+                    {"value": "my-server:local-model", "name": "local-model"},
+                ]}),
+            );
+            press(&mut model, ratatui::crossterm::event::KeyCode::Esc);
+            model.sessions[0].model = Some(spec.to_string());
+            let screen = rows(&snapshot(&model, 80, 24));
+            let footer = screen.last().unwrap();
+            assert!(
+                screen[1].starts_with(&format!("{shown} ·")),
+                "{}",
+                screen[1]
+            );
+            assert!(footer.starts_with(&format!("{shown} ·")), "{footer}");
+        }
+    }
+
+    #[test]
+    fn a_model_list_fits_the_dock_and_keeps_its_mark_on_a_long_name() {
+        use ratatui::crossterm::event::KeyCode;
+
+        let mut model = model_with_session();
+        for c in "/model".chars() {
+            press(&mut model, KeyCode::Char(c));
+        }
+        press(&mut model, KeyCode::Enter);
+        let shown = rows(&snapshot(&model, 80, 24)).join("\n");
+        assert!(shown.contains("Loading models…"), "{shown}");
+        assert!(shown.contains("Esc cancel"), "{shown}");
+        model.apply_event(
+            "tui.models",
+            &json!({"request": 1, "models": [
+                {"value": "a", "name": "claude-a", "provider": "Anthropic"},
+                {"value": "b", "name": "vendor/".to_string() + &"long-".repeat(30),
+                 "provider": "OpenRouter", "current": true},
+            ]}),
+        );
+        let shown = rows(&snapshot(&model, 80, 24));
+        let selected = shown.iter().find(|row| row.starts_with('›')).unwrap();
+        assert!(
+            selected.trim_end().ends_with("… · OpenRouter (current)"),
+            "{selected}"
+        );
+        assert!(
+            shown
+                .iter()
+                .any(|row| row.starts_with("  claude-a · Anthropic"))
+        );
+        assert!(shown.join("\n").contains("Enter select · Esc close"));
+
+        // A question meanwhile says how to reach it and has no highlight.
+        model.apply_event(
+            "tool.question",
+            &json!({"requestId": "q", "sessionRef": "n", "question": "ship it?",
+                "options": ["yes", "no"]}),
+        );
+        let shown = rows(&snapshot(&model, 80, 24)).join("\n");
+        assert!(shown.contains("Tab to answer"), "{shown}");
+        assert!(
+            shown.contains("  1. yes") && !shown.contains("› 1. yes"),
+            "{shown}"
+        );
+        assert!(shown.contains("(current)"), "{shown}");
     }
 
     #[test]

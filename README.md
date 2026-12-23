@@ -110,6 +110,9 @@ Logging out of `claude` or `openai` removes all of its accounts and the saved
 API key. Environment variables and other tools' logins are left alone. jcode
 (seen with 1.11.7) keeps a `.bak` copy of a removed API key file under
 `$JCODE_HOME/config/jcode/`; delete it, and revoke the key, if it must be gone.
+The same goes for OAuth tokens: after logging out of `openai` or `claude`,
+`openai-auth.bak` or `auth.bak` in `$JCODE_HOME` (default `~/.jcode`) can still
+hold them. `eht logout` prints the path; logout does not revoke them upstream.
 
 ### Over SSH
 

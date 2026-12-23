@@ -5,6 +5,7 @@
 //! codes and tokens are never printed, logged or put into errors.
 
 use std::io::{BufRead, IsTerminal, Write};
+use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -437,6 +438,7 @@ fn remove_credential(id: &str) -> Result<()> {
         other => other?,
     };
     println!("{}", output.message);
+    print_leftover_backup(id);
     client.notify_auth_changed(id)?;
     let errors = output.data["errors"].as_array();
     if let Some(errors) = errors.filter(|errors| !errors.is_empty()) {
@@ -447,4 +449,27 @@ fn remove_credential(id: &str) -> Result<()> {
         bail!("logout was incomplete: {}", errors.join("; "));
     }
     Ok(())
+}
+
+/// jcode copies a credential file to `.bak` before rewriting it, so removed
+/// OAuth tokens stay in the copy. Only report it: the file is jcode's.
+fn print_leftover_backup(id: &str) {
+    let name = match id {
+        "openai" => "openai-auth.bak",
+        "claude" => "auth.bak",
+        _ => return,
+    };
+    let jcode_home = std::env::var_os("JCODE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| home::home_dir().map(|home| home.join(".jcode")));
+    if let Some(path) = jcode_home
+        .map(|dir| dir.join(name))
+        .filter(|path| path.exists())
+    {
+        println!(
+            "jcode keeps a backup copy that can still hold the removed tokens: {}\n\
+             Delete it if they must be gone.",
+            path.display()
+        );
+    }
 }

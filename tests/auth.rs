@@ -47,6 +47,7 @@ echo '{"any_available":true,"providers":[
         let mut child = Command::new(env!("CARGO_BIN_EXE_eht"))
             .args(args)
             .env("HOME", self.dir.path())
+            .env("JCODE_HOME", self.dir.path())
             .env("EHT_JCODE_BINARY", self.dir.path().join("jcode"))
             .env("JCODE_API_SOCKET", &self.socket)
             .stdin(Stdio::piped())
@@ -85,6 +86,20 @@ fn declining_a_confirmation_leaves_the_credential_store_alone() {
     assert!(output.contains("all of its accounts"), "{output}");
     let (_, logouts) = sandbox.changes();
     assert_eq!(logouts, [["claude", "confirm"]]);
+}
+
+#[test]
+fn logout_points_at_the_token_backup_jcode_leaves_behind() {
+    let sandbox = Sandbox::new();
+    let backup = sandbox.dir.path().join("auth.bak");
+    std::fs::write(&backup, "{}").unwrap();
+
+    let (ok, output) = sandbox.eht(&["logout", "openrouter"], "y\n");
+    assert!(ok && !output.contains("backup copy"), "{output}");
+
+    let (ok, output) = sandbox.eht(&["logout", "claude"], "y\n");
+    assert!(ok && output.contains(backup.to_str().unwrap()), "{output}");
+    assert!(backup.exists());
 }
 
 #[test]

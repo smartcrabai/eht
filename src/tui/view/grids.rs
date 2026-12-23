@@ -9,9 +9,10 @@ use serde_json::{Value, json};
 use super::test_support::{rows, snapshot};
 use super::{Focus, Model};
 use crate::event::{ToolBlock, ToolState};
+use crate::tui::files::FileIndex;
 use crate::types::{VisibilityMode, VisibilitySettings};
 
-const COMPOSER_HINT: &str = "› Message eht · /help for commands";
+const COMPOSER_HINT: &str = "› Message eht  ( / commands · @ files )";
 const SESSION_FOOTER: &str = "m-1 · high · /w";
 
 #[test]
@@ -67,6 +68,111 @@ fn running_tool_grids() {
             dock: &["⠋ Working (0s · Ctrl-C to interrupt) · SKILL.state step 2"],
             composer: COMPOSER_HINT,
             footer: (SESSION_FOOTER, "running"),
+        }
+        .assert(&model);
+    }
+}
+
+/// Full-width characters fill two cells; the second one reads as a space.
+#[test]
+fn multiline_composer_grids() {
+    let mut model = session("idle");
+    model.on_paste("one\ntwo\n三行目");
+    for (size, blank_rows) in [(WIDE, 22), (NARROW, 16)] {
+        Grid {
+            size,
+            transcript: &[],
+            blank_rows,
+            dock: &[],
+            composer: "› one\n  two\n  三 行 目",
+            footer: (SESSION_FOOTER, "ready"),
+        }
+        .assert(&model);
+    }
+    model.on_paste("\n4\n5\n6\n7\n8");
+    for (size, blank_rows) in [(WIDE, 19), (NARROW, 13)] {
+        Grid {
+            size,
+            transcript: &[],
+            blank_rows,
+            dock: &[],
+            composer: "› 三 行 目\n  4\n  5\n  6\n  7\n  8",
+            footer: (SESSION_FOOTER, "ready"),
+        }
+        .assert(&model);
+    }
+}
+
+#[test]
+fn suggestion_grids() {
+    const COMMAND_HINT: &str = "↑↓ select · Tab complete · Enter run · Esc close";
+    let mut model = session("idle");
+    model.files = FileIndex::listed(
+        "/w",
+        &["docs/notes.md", "notes.txt", "src/note.rs", "readme"],
+    );
+    for (draft, hint, mut dock) in [
+        (
+            "/mo",
+            COMMAND_HINT,
+            vec![
+                "› /mode interactive|plangoal  set the session mode",
+                "  /model <id>                 set the model",
+            ],
+        ),
+        (
+            "/",
+            COMMAND_HINT,
+            vec![
+                "› /browse                     open the latest card in terminal-browser",
+                "  /copy                       copy the latest response",
+                "  /effort <level>             set the reasoning effort",
+                "  /help                       list commands and keys",
+                "  /mode interactive|plangoal  set the session mode",
+                "  /model <id>                 set the model",
+            ],
+        ),
+        (
+            "read @note",
+            "↑↓ select · Tab insert · Esc close",
+            vec!["› @docs/notes.md", "  @notes.txt", "  @src/note.rs"],
+        ),
+    ] {
+        dock.push(hint);
+        model.input = draft.into();
+        for (size, rows) in [(WIDE, 24), (NARROW, 18)] {
+            Grid {
+                size,
+                transcript: &[],
+                blank_rows: rows - dock.len(),
+                dock: &dock,
+                composer: &format!("› {draft}"),
+                footer: (SESSION_FOOTER, "ready"),
+            }
+            .assert(&model);
+        }
+    }
+}
+
+#[test]
+fn multiline_answer_grids() {
+    let mut model = session("waitingForInput");
+    question(&mut model, "why", "Why this format?", &[]);
+    model.on_paste("short\nand 平易");
+    for (size, blank_rows) in [(WIDE, 19), (NARROW, 13)] {
+        Grid {
+            size,
+            transcript: &[],
+            blank_rows,
+            dock: &[
+                "─",
+                "? Why this format?",
+                "Answer: short",
+                "        and 平 易",
+                "type a free answer · Enter send · Tab to message box",
+            ],
+            composer: "› Tab to message eht",
+            footer: (SESSION_FOOTER, "waiting"),
         }
         .assert(&model);
     }
@@ -397,6 +503,47 @@ fn error_grids() {
     }
 }
 
+/// The hint is there only while Up brings the message of the failed turn back.
+#[test]
+fn retry_grids() {
+    let mut model = session("idle");
+    model.input = "Try this".into();
+    press(&mut model, KeyCode::Enter);
+    stream(
+        &mut model,
+        json!({"error": true, "text": "Provider rejected request"}),
+    );
+    let grid = |model: &Model, hint: &[&str], composer: &str, status: &str| {
+        let turn = ["› Try this", "✗ Provider rejected request"];
+        let transcript = [&turn, hint].concat();
+        for (size, rows) in [(WIDE, 24), (NARROW, 18)] {
+            Grid {
+                size,
+                transcript: &transcript,
+                blank_rows: rows - transcript.len(),
+                dock: &[],
+                composer,
+                footer: (SESSION_FOOTER, status),
+            }
+            .assert(model);
+        }
+    };
+    grid(&model, &[], COMPOSER_HINT, "Ctrl-D quit");
+    let mut failed = model.current().expect("a session").clone();
+    failed.status = crate::types::SessionStatus::Error;
+    model.apply_event("sessions", &json!({"sessions": [failed]}));
+    let hint = ["↑ recalls your last message to retry"];
+    grid(&model, &hint, COMPOSER_HINT, "error");
+    press(&mut model, KeyCode::Up);
+    grid(&model, &[], "› Try this", "error");
+    press(&mut model, KeyCode::Down);
+    grid(&model, &hint, COMPOSER_HINT, "error");
+    // Now Up would bring the command back.
+    model.input = "/show tool rolling".into();
+    press(&mut model, KeyCode::Enter);
+    grid(&model, &[], COMPOSER_HINT, "error");
+}
+
 #[test]
 fn extra_transcript_row_changes_the_grid() {
     let mut session_model = session("idle");
@@ -569,9 +716,9 @@ impl Grid<'_> {
                 (*row).to_owned()
             }
         }));
+        expected.push("─".repeat(columns));
+        expected.extend(self.composer.lines().map(str::to_owned));
         expected.extend([
-            "─".repeat(columns),
-            self.composer.to_owned(),
             "─".repeat(columns),
             format!(
                 "{}{}{}",

@@ -11,13 +11,12 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 
-use crate::domain::magic_words::find_magic_words;
 use crate::domain::visibility::{VisibilityProjection, apply_visibility};
 use crate::event::digest::{DiffLine, DiffParser, DiffRow, DiffRowKind};
 use crate::event::{ToolBlock, ToolState};
 use crate::types::{ReasoningEffort, SessionStatus, VisibilityCategory, VisibilityMode};
 
-use super::model::{EntryKind, Focus, Model};
+use super::model::{EntryKind, Focus, Model, Suggestion};
 
 pub fn draw(frame: &mut Frame<'_>, model: &Model) {
     let area = frame.area();
@@ -28,10 +27,13 @@ pub fn draw(frame: &mut Frame<'_>, model: &Model) {
     let question = dock::question(model, area.width);
     let working = model.working();
     let heading_height = 2;
-    let composer_height = 3;
+    let suggestions = model.suggestions();
+    let suggestions_height = suggestion_rows(suggestions.len());
+    let (composer, cursor) = model.input.layout(area.width.saturating_sub(2), true);
+    let composer_height = u16::try_from(composer.len()).unwrap_or(u16::MAX) + 2;
     let dock_limit = (area.height / 2).min(
         area.height
-            .saturating_sub(heading_height + composer_height + 3),
+            .saturating_sub(heading_height + suggestions_height + composer_height + 3),
     );
     let (workflow_height, question_height) = match (&workflow, &question) {
         (Some(workflow), Some(question)) => {
@@ -50,12 +52,13 @@ pub fn draw(frame: &mut Frame<'_>, model: &Model) {
         (None, Some(question)) => (0, question.height(area.width).min(dock_limit)),
         (None, None) => (0, 0),
     };
-    let [heading, body, work, wf, ask, input, footer] = Layout::vertical([
+    let [heading, body, work, wf, ask, suggest, input, footer] = Layout::vertical([
         Constraint::Length(heading_height),
         Constraint::Min(1),
         Constraint::Length(u16::from(working.is_some())),
         Constraint::Length(workflow_height),
         Constraint::Length(question_height),
+        Constraint::Length(suggestions_height),
         Constraint::Length(composer_height),
         Constraint::Length(1),
     ])
@@ -82,7 +85,8 @@ pub fn draw(frame: &mut Frame<'_>, model: &Model) {
     if let Some(question) = question {
         model.question_viewport.set(question.draw(frame, ask));
     }
-    draw_input(frame, model, input);
+    draw_suggestions(frame, &suggestions, model.input.selected, suggest);
+    draw_input(frame, model, composer, cursor, input);
     draw_status(frame, model, footer);
 }
 
@@ -207,6 +211,9 @@ fn transcript_text(model: &Model, width: u16) -> Text<'_> {
             previous = Some(entry.kind);
         }
     }
+    if model.can_retry() {
+        lines.push(Line::from("↑ recalls your last message to retry").dark_gray());
+    }
     Text::from(lines)
 }
 
@@ -321,59 +328,116 @@ fn draw_transcript(frame: &mut Frame<'_>, model: &Model, area: Rect) {
     let total = model.line_count(area.width, || {
         u16::try_from(paragraph.line_count(area.width)).unwrap_or(u16::MAX)
     });
-    let bottom = total.saturating_sub(area.height);
+    let tail = total.saturating_sub(area.height);
+    model.transcript_tail.set(tail);
+    let Some(top) = model.scroll.filter(|top| *top < tail) else {
+        frame.render_widget(paragraph.scroll((tail, 0)), area);
+        return;
+    };
+    let [rows, marker] = Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
+    let below = total - top - rows.height;
+    frame.render_widget(paragraph.scroll((top, 0)), rows);
     frame.render_widget(
-        paragraph.scroll((bottom.saturating_sub(model.scroll), 0)),
-        area,
+        Line::from(format!("↓ {below} lines below · PgDn / End"))
+            .dark_gray()
+            .right_aligned(),
+        marker,
     );
 }
 
-fn input_line(input: &str) -> Line<'_> {
-    let mut spans = Vec::new();
-    let mut at = 0;
-    for hit in find_magic_words(input) {
-        if hit.start < at {
-            continue;
-        }
-        spans.push(Span::raw(&input[at..hit.start]));
-        spans.push(Span::styled(
-            &input[hit.start..hit.end],
-            Style::default().fg(Color::Yellow).bold(),
-        ));
-        at = hit.end;
-    }
-    spans.push(Span::raw(&input[at..]));
-    Line::from(spans)
+/// Rows of the suggestion list with its hint; longer lists scroll with the
+/// selection.
+fn suggestion_rows(count: usize) -> u16 {
+    const MAX_ROWS: u16 = 6;
+    let rows = u16::try_from(count).unwrap_or(u16::MAX).min(MAX_ROWS);
+    rows + u16::from(rows > 0)
 }
 
-fn draw_input(frame: &mut Frame<'_>, model: &Model, area: Rect) {
+fn draw_suggestions(
+    frame: &mut Frame<'_>,
+    suggestions: &[Suggestion<'_>],
+    selected: usize,
+    area: Rect,
+) {
+    let Some(suggestion) = suggestions.first() else {
+        return;
+    };
+    let hint = if suggestion.prefix == '/' {
+        "↑↓ select · Tab complete · Enter run · Esc close"
+    } else {
+        "↑↓ select · Tab insert · Esc close"
+    };
+    let [area, hint_area] =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
+    frame.render_widget(Line::from(hint).dark_gray(), hint_area);
+    let selected = selected.min(suggestions.len() - 1);
+    let first = (selected + 1).saturating_sub(usize::from(area.height));
+    let rows: Vec<_> = suggestions
+        .iter()
+        .enumerate()
+        .skip(first)
+        .take(usize::from(area.height))
+        .map(|(index, s)| {
+            let label = format!("{}{} {}", s.prefix, s.word, s.arguments);
+            (index == selected, label.trim_end().to_string(), s)
+        })
+        .collect();
+    let column = rows
+        .iter()
+        .map(|(_, label, _)| unicode_width(label))
+        .max()
+        .unwrap_or(0);
+    let lines: Vec<_> = rows
+        .into_iter()
+        .map(|(selected, label, suggestion)| {
+            let gap = " ".repeat(column - unicode_width(&label) + 2);
+            Line::from(vec![
+                if selected {
+                    format!("› {label}").cyan().bold()
+                } else {
+                    format!("  {label}").into()
+                },
+                format!("{gap}{}", suggestion.description).dark_gray(),
+            ])
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), area);
+}
+
+fn draw_input(
+    frame: &mut Frame<'_>,
+    model: &Model,
+    mut lines: Vec<Line<'_>>,
+    (row, column): (u16, u16),
+    area: Rect,
+) {
     let editing = model.focus == Focus::Input;
-    let text = model.input.as_str();
-    let mut line = input_line(text);
-    if text.is_empty() {
-        line.spans.push(if editing {
-            "Message eht · /help for commands".dark_gray()
+    if model.input.is_empty() {
+        lines[0].spans.push(if editing {
+            "Message eht  ( / commands · @ files )".dark_gray()
         } else {
             "Tab to message eht".dark_gray()
         });
     }
-    line.spans.insert(0, "› ".cyan());
-    let cursor_offset = u16::try_from(unicode_width(text))
-        .unwrap_or(u16::MAX)
-        .saturating_add(2);
-    let scroll = cursor_offset.saturating_sub(area.width.saturating_sub(1));
+    for (index, line) in lines.iter_mut().enumerate() {
+        let prompt = if index == 0 {
+            "› ".cyan()
+        } else {
+            "  ".into()
+        };
+        line.spans.insert(0, prompt);
+    }
     frame.render_widget(
-        Paragraph::new(line)
-            .block(
-                Block::default()
-                    .borders(Borders::TOP | Borders::BOTTOM)
-                    .border_style(Color::DarkGray),
-            )
-            .scroll((0, scroll)),
+        Paragraph::new(lines).block(
+            Block::default()
+                .borders(Borders::TOP | Borders::BOTTOM)
+                .border_style(Color::DarkGray),
+        ),
         area,
     );
-    if editing && area.width > 0 && area.height > 1 {
-        frame.set_cursor_position((area.x + cursor_offset.saturating_sub(scroll), area.y + 1));
+    if editing && area.width > 0 && area.height > row + 1 {
+        let x = (column + 2).min(area.width - 1);
+        frame.set_cursor_position((area.x + x, area.y + 1 + row));
     }
 }
 
@@ -596,6 +660,297 @@ mod tests {
             }]}),
         );
         model
+    }
+
+    #[test]
+    fn multiline_composer_snapshot_scrolls_after_six_rows() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        for (width, height) in SIZES {
+            let mut model = model_with_session();
+            add_visible_transcript(&mut model);
+            for n in 1_u8..=7 {
+                if n > 1 {
+                    model.on_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL));
+                }
+                for c in format!("界-draft-{n}").chars() {
+                    press(&mut model, KeyCode::Char(c));
+                }
+                let screen = rows(&snapshot(&model, width, height)).join("\n");
+                let visible: Vec<_> = screen
+                    .lines()
+                    .filter(|row| row.contains("-draft-"))
+                    .collect();
+                let expected: Vec<_> = ((n + 1).saturating_sub(6).max(1)..=n)
+                    .map(|row| format!("-draft-{row}"))
+                    .collect();
+                assert_eq!(visible.len(), expected.len(), "{width}x{height}:\n{screen}");
+                for (row, text) in visible.iter().zip(expected) {
+                    assert!(
+                        row.contains('界') && row.contains(&text),
+                        "{width}x{height}:\n{screen}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn terminal_cursor_follows_the_text_in_the_focused_field() {
+        let cursor = |model: &Model| {
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(76, 24)).unwrap();
+            terminal.draw(|frame| draw(frame, model)).unwrap();
+            let position = terminal.get_cursor_position().unwrap();
+            (position.x, position.y)
+        };
+        let mut model = model_with_session();
+        model.on_paste("one\n界x");
+        assert_eq!(cursor(&model), (5, 21));
+        press(&mut model, ratatui::crossterm::event::KeyCode::Up);
+        assert_eq!(cursor(&model), (5, 20));
+        model.apply_event(
+            "tool.question",
+            &json!({"requestId": "q", "sessionRef": "n-1", "question": "Why?"}),
+        );
+        model.on_paste("a\n界");
+        assert_eq!(cursor(&model), (10, 17), "{}", {
+            rows(&snapshot(&model, 76, 24)).join("\n")
+        });
+    }
+
+    #[test]
+    fn magic_word_on_second_composer_line_is_highlighted() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut model = model_with_session();
+        for c in "first row".chars() {
+            press(&mut model, KeyCode::Char(c));
+        }
+        model.on_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::CONTROL));
+        for c in "plain ultrathink".chars() {
+            press(&mut model, KeyCode::Char(c));
+        }
+        let buffer = snapshot(&model, 76, 24);
+        let screen = rows(&buffer);
+        let (y, row) = screen
+            .iter()
+            .enumerate()
+            .find(|(_, row)| row.contains("plain ultrathink"))
+            .unwrap();
+        let cell = |word: &str| {
+            let column = row.split_once(word).unwrap().0.chars().count();
+            &buffer[(u16::try_from(column).unwrap(), u16::try_from(y).unwrap())]
+        };
+        let plain = cell("plain");
+        let magic = cell("ultrathink");
+        assert_ne!(
+            (plain.fg, plain.bg, plain.modifier),
+            (magic.fg, magic.bg, magic.modifier),
+            "{screen:?}"
+        );
+    }
+
+    #[test]
+    fn slash_suggestions_snapshot_is_above_draft_and_esc_keeps_draft() {
+        use ratatui::crossterm::event::KeyCode;
+
+        for (width, height) in SIZES {
+            let mut model = model_with_session();
+            for c in "/hel".chars() {
+                press(&mut model, KeyCode::Char(c));
+            }
+            let render = |model: &Model| rows(&snapshot(model, width, height)).join("\n");
+            let screen = render(&model);
+            let suggestion = screen.lines().skip(2).position(|row| {
+                row.split_once("/help")
+                    .is_some_and(|(_, description)| description.chars().any(char::is_alphabetic))
+            });
+            let draft = screen
+                .lines()
+                .skip(2)
+                .position(|row| row.trim_end().ends_with("/hel"));
+            assert!(
+                matches!((suggestion, draft), (Some(s), Some(d)) if s < d),
+                "{screen}"
+            );
+            press(&mut model, KeyCode::Esc);
+            let closed = render(&model);
+            assert!(
+                closed.lines().any(|row| row.trim_end().ends_with("/hel")),
+                "{closed}"
+            );
+            assert!(
+                !closed.lines().skip(2).any(|row| row.contains("/help")),
+                "{closed}"
+            );
+        }
+    }
+
+    #[test]
+    fn tab_completes_a_slash_command() {
+        use ratatui::crossterm::event::KeyCode;
+
+        let mut model = model_with_session();
+        for c in "/wor".chars() {
+            press(&mut model, KeyCode::Char(c));
+        }
+        press(&mut model, KeyCode::Tab);
+        press(&mut model, KeyCode::Enter);
+        let screen = rendered(&model);
+        assert!(screen.contains("No workflow runs"), "{screen}");
+    }
+
+    #[test]
+    fn non_git_file_suggestions_snapshot_and_tab_completion() {
+        use ratatui::crossterm::event::KeyCode;
+        use std::time::{Duration, Instant};
+
+        let workspace = tempfile::tempdir().unwrap();
+        std::fs::create_dir(workspace.path().join("nested")).unwrap();
+        std::fs::write(workspace.path().join("nested/unique-note.txt"), "fixture").unwrap();
+        for (width, height) in SIZES {
+            let mut model = Model::new(
+                workspace.path().display().to_string(),
+                VisibilitySettings::default(),
+            );
+            for c in "@nested/uni".chars() {
+                press(&mut model, KeyCode::Char(c));
+            }
+            let render = |model: &Model| rows(&snapshot(model, width, height)).join("\n");
+            let deadline = Instant::now() + Duration::from_secs(3);
+            loop {
+                let screen = render(&model);
+                let file = screen
+                    .lines()
+                    .position(|row| row.contains("nested/unique-note.txt"));
+                let draft = screen
+                    .lines()
+                    .position(|row| row.trim_end().ends_with("@nested/uni"));
+                if matches!((file, draft), (Some(f), Some(d)) if f < d) {
+                    break;
+                }
+                assert!(
+                    Instant::now() < deadline,
+                    "{width}x{height}: missing file suggestion above draft:\n{screen}"
+                );
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            press(&mut model, KeyCode::Tab);
+            let screen = render(&model);
+            assert!(
+                screen
+                    .lines()
+                    .any(|row| row.trim_end().ends_with("@nested/unique-note.txt")),
+                "{screen}"
+            );
+        }
+    }
+
+    /// Sixty rows of one message.
+    fn numbered(name: &str) -> String {
+        let rows: Vec<_> = (1..=60).map(|n| format!("{name}{n:02}")).collect();
+        rows.join("\n")
+    }
+
+    #[test]
+    fn transcript_paging_shows_unseen_lines_and_end_returns_to_tail() {
+        use ratatui::crossterm::event::KeyCode;
+
+        let mut model = model_with_session();
+        submit(&mut model, &numbered("paging-row-"));
+        let at_tail = |model: &Model| {
+            let screen = rendered(model);
+            assert!(screen.contains("paging-row-60"), "{screen}");
+            assert!(!screen.contains("lines below"), "{screen}");
+        };
+        at_tail(&model);
+        for return_key in [KeyCode::PageDown, KeyCode::End] {
+            press(&mut model, KeyCode::PageUp);
+            let screen = rendered(&model);
+            let last = screen
+                .lines()
+                .filter_map(|row| row.split_once("paging-row-"))
+                .filter_map(|(_, number)| number.get(..2)?.parse::<u16>().ok())
+                .max()
+                .unwrap();
+            assert!(last < 60, "{screen}");
+            assert!(
+                screen.lines().any(|row| {
+                    let marker = format!(" ↓ {} lines below · PgDn / End", 60 - last);
+                    row.ends_with(&marker)
+                }),
+                "{screen}"
+            );
+            press(&mut model, return_key);
+            at_tail(&model);
+        }
+    }
+
+    #[test]
+    fn a_scrolled_transcript_holds_its_place_and_stops_at_both_ends() {
+        use ratatui::crossterm::event::KeyCode;
+
+        let mut model = model_with_session();
+        press(&mut model, KeyCode::PageUp);
+        assert_eq!(model.scroll, None, "nothing to scroll yet");
+        submit(&mut model, &numbered("row-"));
+        let first = |model: &Model| rows(&snapshot(model, 76, 24))[2].trim_end().to_string();
+        first(&model);
+        model.scroll_transcript(-3);
+        let held = first(&model);
+        let below = |model: &Model| {
+            let screen = rows(&snapshot(model, 76, 24)).join("\n");
+            let (_, rest) = screen
+                .split_once("↓ ")
+                .unwrap_or_else(|| panic!("{screen}"));
+            rest.split_once(" lines below")
+                .unwrap()
+                .0
+                .parse::<u16>()
+                .unwrap()
+        };
+        let before = below(&model);
+        model.apply_event(
+            "stream",
+            &json!({"sessionRef": "n-1", "category": "userOutput", "text": "a\nb"}),
+        );
+        assert_eq!(first(&model), held, "new output moved the page");
+        assert_eq!(below(&model), before + 2);
+        for _ in 0..20 {
+            press(&mut model, KeyCode::PageUp);
+        }
+        assert_eq!(first(&model), "› row-01");
+        press(&mut model, KeyCode::PageDown);
+        assert_eq!(
+            first(&model),
+            "› row-11",
+            "no dead key presses past the top"
+        );
+        press(&mut model, KeyCode::End);
+        assert_eq!(model.scroll, None);
+    }
+
+    #[test]
+    fn end_moves_the_composer_cursor_only_at_the_tail() {
+        use ratatui::crossterm::event::KeyCode;
+
+        let mut model = model_with_session();
+        submit(&mut model, &numbered("row-"));
+        rendered(&model);
+        model.on_paste("draft");
+        for code in [
+            KeyCode::Home,
+            KeyCode::PageUp,
+            KeyCode::End,
+            KeyCode::Char('<'),
+        ] {
+            press(&mut model, code);
+        }
+        assert_eq!(model.input, "<draft");
+        press(&mut model, KeyCode::End);
+        press(&mut model, KeyCode::Char('>'));
+        assert_eq!(model.input, "<draft>");
     }
 
     #[test]
@@ -880,7 +1235,9 @@ mod tests {
             let screen = rendered(&model);
             assert!(
                 screen.lines().any(|line| {
-                    line.contains("Working") && line.contains(&format!("step {display}"))
+                    line.contains("Working")
+                        && line.contains("Ctrl-C")
+                        && line.contains(&format!("step {display}"))
                 }),
                 "{screen}"
             );
@@ -937,7 +1294,7 @@ mod tests {
                             assert!(rendered.contains(text), "{rendered}");
                         }
                         assert_eq!(model.questions.len(), 1);
-                        assert_eq!(model.scroll, 0);
+                        assert_eq!(model.scroll, None);
                     }
                     assert!(screen(&model).contains(endpoint));
                 }
@@ -983,6 +1340,10 @@ mod tests {
                 "requestId": "approval", "sessionRef": "n-1", "options": ["Approve"],
                 "question": format!("Approve this Alloy specification of the plan?\n\n```\n{source}\n```")
             });
+            let reply = json!({
+                "sessionRef": "n-1", "category": "userOutput", "text": "row\n".repeat(40)
+            });
+            model.apply_event("stream", &reply);
             let screen = |m: &Model| rows(&snapshot(m, width, height)).join("\n");
             for answer_key in [KeyCode::Enter, KeyCode::Char('1')] {
                 model.apply_event("tool.question", &question);
@@ -999,10 +1360,11 @@ mod tests {
                     assert!(screen(&model).contains(expected));
                 }
                 assert!(screen(&model).contains("1. Approve"));
-                assert_eq!(model.scroll, 0);
+                assert_eq!(model.scroll, None);
                 press(&mut model, KeyCode::PageUp);
-                assert_eq!(model.scroll, 10);
+                assert_eq!(model.scroll, Some(model.transcript_tail.get() - 10));
                 press(&mut model, KeyCode::PageDown);
+                assert_eq!(model.scroll, None);
                 assert_eq!(
                     model.on_key(KeyEvent::new(answer_key, KeyModifiers::NONE)),
                     Some(Action::Answer {

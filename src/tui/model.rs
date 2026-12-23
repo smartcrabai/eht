@@ -15,6 +15,8 @@ use std::fmt::Write as _;
 use serde::Deserialize;
 use serde_json::Value;
 
+use super::composer::{Composer, Query};
+use super::files::FileIndex;
 use crate::app::SessionView;
 use crate::event::{TokenUsage, ToolBlock, ToolState};
 use crate::types::{
@@ -251,18 +253,25 @@ pub struct Model {
     pub option_cursor: usize,
     pub(crate) question_scroll: Option<u16>,
     pub(crate) question_viewport: Cell<(u16, u16, u16)>,
-    pub(crate) question_answer: String,
+    pub(crate) question_answer: Composer,
     /// Session ids with Plan Mode on.
     plan_modes: HashMap<String, bool>,
     /// Latest terminal-browser card URL per Session native ref.
     card_urls: HashMap<String, String>,
-    pub input: String,
+    pub input: Composer,
+    /// Paths offered after `@`.
+    pub(crate) files: FileIndex,
+    /// Text the run loop must hand to the terminal's clipboard.
+    pub(crate) clipboard: Option<String>,
     pub notice: Option<String>,
     pub visibility: VisibilitySettings,
     /// Shows folded Rolling output in full.
     pub expanded: bool,
-    /// Lines scrolled up from the bottom of the transcript.
-    pub scroll: u16,
+    /// First transcript row on show, which new output does not move; `None`
+    /// follows the tail.
+    pub scroll: Option<u16>,
+    /// First row of the transcript's tail, as last drawn.
+    pub(crate) transcript_tail: Cell<u16>,
     /// Session id to focus once the `sessions` event lists it.
     pending_select: Option<String>,
     /// The `/workflows` panel.
@@ -272,7 +281,39 @@ pub struct Model {
     pub quit: bool,
 }
 
-const HELP: &str = "/new [provider]  /open <dir>  /workflows  /browse  /model <id>  /effort <level>  /plan on|off  /show tool|output|thought hidden|rolling|full  /quit · Tab: focus input/panel/question · Ctrl-C: interrupt · Ctrl-E: expand · PgUp/PgDn: scroll";
+/// One line of the list above the composer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Suggestion<'a> {
+    /// What Tab puts into the composer, with its leading `/` or `@`.
+    pub prefix: char,
+    pub word: &'a str,
+    /// Arguments the command takes.
+    pub arguments: &'a str,
+    pub description: &'a str,
+}
+
+/// Commands offered after `/`: name, arguments, description.
+const COMMANDS: [(&str, &str, &str); 13] = [
+    ("browse", "", "open the latest card in terminal-browser"),
+    ("copy", "", "copy the latest response"),
+    ("effort", "<level>", "set the reasoning effort"),
+    ("help", "", "list commands and keys"),
+    ("mode", "interactive|plangoal", "set the session mode"),
+    ("model", "<id>", "set the model"),
+    ("new", "[provider]", "start a new session"),
+    ("open", "<dir>", "change the workspace"),
+    ("plan", "on|off", "turn Plan mode on or off"),
+    ("quit", "", "quit eht"),
+    ("resume", "", "reconnect the current session"),
+    (
+        "show",
+        "tool|output|thought <mode>",
+        "set what the transcript shows",
+    ),
+    ("workflows", "", "show workflow runs"),
+];
+
+const HELP: &str = "/new [provider]  /open <dir>  /workflows  /browse  /copy  /model <id>  /effort <level>  /plan on|off  /show tool|output|thought hidden|rolling|full  /quit · Enter: send · Ctrl-J: newline · Up/Down: history · Tab: complete / or @, else focus input/panel/question · Ctrl-C: interrupt · Ctrl-E: expand · wheel/PgUp/PgDn: scroll · End: latest";
 
 impl Model {
     #[must_use]
@@ -358,6 +399,26 @@ impl Model {
         ))
     }
 
+    /// Whether the transcript ends with a failed turn and Up recalls the
+    /// message that started it.
+    pub(crate) fn can_retry(&self) -> bool {
+        let Some(session) = self.current() else {
+            return false;
+        };
+        let transcript = self.transcript(&session.native_ref);
+        let last = transcript
+            .iter()
+            .rfind(|entry| entry.kind == EntryKind::Prompt);
+        let failed = transcript
+            .last()
+            .is_some_and(|entry| entry.kind == EntryKind::Failure);
+        failed
+            && session.status == SessionStatus::Error
+            && self.focus == Focus::Input
+            && self.input.is_empty()
+            && last.is_some_and(|entry| self.input.last_entry() == Some(&entry.text))
+    }
+
     pub(crate) fn line_count(&self, width: u16, measure: impl FnOnce() -> u16) -> u16 {
         *self
             .line_counts
@@ -375,9 +436,9 @@ impl Model {
     pub fn select(&mut self, session_id: &str) {
         match self.sessions.iter().position(|s| s.id == session_id) {
             Some(index) => {
-                if self.selected != index || self.scroll != 0 {
+                if self.selected != index || self.scroll.is_some() {
                     self.selected = index;
-                    self.scroll = 0;
+                    self.scroll = None;
                     self.invalidate_transcript();
                 }
             }
@@ -775,11 +836,136 @@ impl Model {
         (action, self.key_state() != before)
     }
 
+    /// Insert pasted text into the focused text field. Pasting never submits.
+    pub(crate) fn on_paste(&mut self, text: &str) {
+        if self.focus == Focus::Question && !self.questions.is_empty() {
+            self.question_answer.insert(text);
+            self.question_scroll = None;
+        } else {
+            self.focus = Focus::Input;
+            self.input.insert(text);
+            self.load_files();
+        }
+    }
+
+    /// List the workspace once a path is asked for.
+    fn load_files(&mut self) {
+        if matches!(self.input.query(), Some((_, Query::File(_)))) {
+            let root = self.current().map_or_else(
+                || self.workspace.clone().into(),
+                |session| session.workspace.path.clone(),
+            );
+            self.files.load(&root);
+        }
+    }
+
+    /// Suggestions for the word at the cursor, best match first.
+    pub(crate) fn suggestions(&self) -> Vec<Suggestion<'_>> {
+        if self.focus != Focus::Input {
+            return Vec::new();
+        }
+        match self.input.query() {
+            None => Vec::new(),
+            Some((_, Query::Command(typed))) => COMMANDS
+                .iter()
+                .filter(|(name, ..)| name.starts_with(typed))
+                .map(|(word, arguments, description)| Suggestion {
+                    prefix: '/',
+                    word,
+                    arguments,
+                    description,
+                })
+                .collect(),
+            Some((_, Query::File(typed))) => {
+                let typed = typed.to_lowercase();
+                let mut paths: Vec<_> = self
+                    .files
+                    .files()
+                    .iter()
+                    .filter_map(|path| {
+                        let lower = path.to_lowercase();
+                        let at = lower.find(&typed)?;
+                        let name = lower.rfind('/').map_or(0, |slash| slash + 1);
+                        let rank = if lower[name..].starts_with(&typed) {
+                            0
+                        } else {
+                            1 + u8::from(at > 0)
+                        };
+                        Some((rank, path.as_str()))
+                    })
+                    .collect();
+                paths.sort_by_key(|(rank, _)| *rank);
+                paths
+                    .into_iter()
+                    .map(|(_, word)| Suggestion {
+                        prefix: '@',
+                        word,
+                        arguments: "",
+                        description: "",
+                    })
+                    .collect()
+            }
+        }
+    }
+
+    /// Keys of the open suggestion list; false leaves the key to the composer.
+    /// On Enter, put the highlighted command into the field. True when it still
+    /// needs an argument, so that there is nothing to run yet.
+    fn complete_command(&mut self) -> bool {
+        let suggestions = self.suggestions();
+        let Some(command) = suggestions
+            .get(self.input.selected.min(suggestions.len().saturating_sub(1)))
+            .filter(|suggestion| suggestion.prefix == '/')
+        else {
+            return false;
+        };
+        let word = format!("/{}", command.word);
+        let needs_argument = !command.arguments.is_empty() && !command.arguments.starts_with('[');
+        let Some((range, _)) = self.input.query() else {
+            return false;
+        };
+        // With arguments behind the word, run what was typed.
+        if !self.input.text()[range.end..].trim().is_empty() {
+            return false;
+        }
+        self.input.complete(range, &word);
+        needs_argument
+    }
+
+    fn on_suggestion_key(&mut self, key: KeyEvent) -> bool {
+        if !matches!(
+            key.code,
+            KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::Esc
+        ) {
+            return false;
+        }
+        let suggestions = self.suggestions();
+        let Some(last) = suggestions.len().checked_sub(1) else {
+            return false;
+        };
+        let selected = self.input.selected.min(last);
+        match key.code {
+            KeyCode::Up => self.input.select(selected.saturating_sub(1)),
+            KeyCode::Down => self.input.select((selected + 1).min(last)),
+            KeyCode::Tab => {
+                let word = format!(
+                    "{}{}",
+                    suggestions[selected].prefix, suggestions[selected].word
+                );
+                if let Some((range, _)) = self.input.query() {
+                    self.input.complete(range, &word);
+                }
+            }
+            _ => self.input.dismiss(),
+        }
+        true
+    }
+
     fn key_state(&self) -> impl PartialEq + use<> {
         let panel = &self.workflows;
         (
             self.revision,
-            (self.input.clone(), self.question_answer.clone()),
+            (self.input.revision, self.question_answer.revision),
             self.notice.clone(),
             self.focus,
             self.scroll,
@@ -833,14 +1019,22 @@ impl Model {
             });
             return None;
         }
+        if self.on_suggestion_key(key) {
+            return None;
+        }
         // Unmodified paging scrolls the transcript in every focus.
         match key.code {
             KeyCode::PageUp => {
-                self.scroll = self.scroll.saturating_add(10);
+                self.scroll_transcript(-10);
                 return None;
             }
             KeyCode::PageDown => {
-                self.scroll = self.scroll.saturating_sub(10);
+                self.scroll_transcript(10);
+                return None;
+            }
+            // At the tail, End belongs to the composer.
+            KeyCode::End if self.scroll.is_some() => {
+                self.scroll = None;
                 return None;
             }
             KeyCode::Tab | KeyCode::BackTab => {
@@ -854,14 +1048,14 @@ impl Model {
             Focus::Workflows if self.workflows.open => return self.on_workflows_key(key),
             _ => {}
         }
-        match key.code {
-            KeyCode::Enter => return self.submit(),
-            KeyCode::Backspace => {
-                self.input.pop();
+        if key.code == KeyCode::Enter && !key.modifiers.contains(KeyModifiers::SHIFT) {
+            if self.complete_command() {
+                return None;
             }
-            KeyCode::Char(c) if !ctrl => self.input.push(c),
-            _ => {}
+            return self.submit();
         }
+        self.input.on_key(key);
+        self.load_files();
         None
     }
 
@@ -884,6 +1078,13 @@ impl Model {
         let step = if backwards { -1 } else { 1 };
         let next = (current + step).rem_euclid(len).cast_unsigned();
         self.focus = surfaces[next];
+    }
+
+    /// Scroll the transcript by `delta` rows; reaching the tail follows it.
+    pub(crate) fn scroll_transcript(&mut self, delta: i16) {
+        let tail = self.transcript_tail.get();
+        let top = self.scroll.unwrap_or(tail).min(tail);
+        self.scroll = Some(top.saturating_add_signed(delta)).filter(|top| *top < tail);
     }
 
     fn scroll_question(&mut self, delta: i16) {
@@ -909,6 +1110,13 @@ impl Model {
             return Some(Action::Answer { request_id, answer });
         }
         match key.code {
+            // A typed answer takes the arrows until its first or last row.
+            KeyCode::Up | KeyCode::Down
+                if !self.question_answer.is_empty()
+                    && self.question_answer.move_row(key.code == KeyCode::Up) =>
+            {
+                self.question_scroll = None;
+            }
             KeyCode::Up if options == 0 => self.scroll_question(-1),
             KeyCode::Down if options == 0 => self.scroll_question(1),
             KeyCode::Up if self.option_cursor > 0 => {
@@ -919,27 +1127,26 @@ impl Model {
                 self.option_cursor += 1;
                 self.question_scroll = None;
             }
-            KeyCode::Backspace => {
-                if self.question_answer.pop().is_some() {
-                    self.question_scroll = None;
-                }
-            }
-            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.question_answer.push(c);
-                self.question_scroll = None;
-            }
-            KeyCode::Enter => {
+            KeyCode::Enter if !key.modifiers.contains(KeyModifiers::SHIFT) => {
                 let question = &self.questions[0];
-                let answer = if self.question_answer.trim().is_empty() {
+                let typed = self.question_answer.text().trim();
+                let answer = if typed.is_empty() {
                     question.options.as_ref()?.get(self.option_cursor)?.clone()
                 } else {
-                    self.question_answer.trim().to_string()
+                    typed.to_string()
                 };
                 let request_id = question.request_id.clone();
                 self.remove_question(&request_id);
                 return Some(Action::Answer { request_id, answer });
             }
-            _ => {}
+            KeyCode::Up | KeyCode::Down => {}
+            _ => {
+                let revision = self.question_answer.revision;
+                self.question_answer.on_key(key);
+                if self.question_answer.revision != revision {
+                    self.question_scroll = None;
+                }
+            }
         }
         None
     }
@@ -1076,14 +1283,14 @@ impl Model {
         if let Some(session) = self.current() {
             let native_ref = session.native_ref.clone();
             self.push(&native_ref, EntryKind::Failure, &text);
-            self.scroll = 0;
+            self.scroll = None;
         }
         self.notice = Some(text);
     }
 
     fn submit(&mut self) -> Option<Action> {
-        let line = std::mem::take(&mut self.input);
-        let line = line.trim();
+        let line = self.input.submit();
+        let line = line.as_str();
         if line.is_empty() {
             return None;
         }
@@ -1101,7 +1308,7 @@ impl Model {
         };
         let (id, native_ref) = (session.id.clone(), session.native_ref.clone());
         self.push(&native_ref, EntryKind::Prompt, line);
-        self.scroll = 0;
+        self.scroll = None;
         Some(Action::Send {
             session_id: id,
             text: line.to_string(),
@@ -1130,7 +1337,7 @@ impl Model {
                     .current()
                     .map_or_else(String::new, |session| session.native_ref.clone());
                 self.push(&session_ref, EntryKind::Card, HELP);
-                self.scroll = 0;
+                self.scroll = None;
                 None
             }
             ("new", []) => Some(Action::CreateSession {
@@ -1171,6 +1378,20 @@ impl Model {
                     return Some(Action::Browse(url.clone()));
                 }
                 self.notice = Some("No card yet in this Session".to_string());
+                None
+            }
+            ("copy", []) => {
+                let session = self.current().map_or("", |s| s.native_ref.as_str());
+                let latest = self
+                    .transcript(session)
+                    .iter()
+                    .rev()
+                    .find(|entry| entry.kind == EntryKind::Output(VisibilityCategory::UserOutput))
+                    .map(|entry| entry.text.trim_end().to_string());
+                if latest.is_none() {
+                    self.notice = Some("No response to copy yet".to_string());
+                }
+                self.clipboard = latest;
                 None
             }
             ("model", [model]) => {
@@ -1314,6 +1535,162 @@ mod tests {
             model.on_key(key(KeyCode::Char(c)));
         }
         model.on_key(key(KeyCode::Enter))
+    }
+
+    fn type_draft(model: &mut Model, text: &str) {
+        for c in text.chars() {
+            assert_eq!(model.on_key(key(KeyCode::Char(c))), None);
+        }
+    }
+
+    #[allow(clippy::needless_pass_by_value)] // reads as `assert_send(on_key(..), text)`
+    fn assert_send(action: Option<Action>, expected: &str) {
+        assert!(
+            matches!(action, Some(Action::Send { ref text, .. }) if text == expected),
+            "expected Send containing {expected:?}, got {action:?}"
+        );
+    }
+
+    #[test]
+    fn composer_newline_keys_do_not_send_until_plain_enter() {
+        for newline in [
+            ctrl('j'),
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT),
+        ] {
+            let mut model = with_sessions(&[("a", "idle")]);
+            type_draft(&mut model, "first");
+            assert_eq!(model.on_key(newline), None, "{newline:?} submitted a turn");
+            type_draft(&mut model, "second");
+            assert_send(model.on_key(key(KeyCode::Enter)), "first\nsecond");
+        }
+    }
+
+    #[test]
+    fn history_only_takes_vertical_keys_at_composer_boundaries() {
+        let mut model = with_sessions(&[("a", "idle")]);
+        type_line(&mut model, "previous");
+        type_draft(&mut model, "aaa");
+        model.on_key(ctrl('j'));
+        type_draft(&mut model, "bbb");
+        model.on_key(key(KeyCode::Up));
+        type_draft(&mut model, "X");
+        model.on_key(key(KeyCode::Down));
+        assert_send(model.on_key(key(KeyCode::Enter)), "aaaX\nbbb");
+    }
+
+    #[test]
+    fn free_text_question_supports_multiline_cursor_editing() {
+        let mut model = with_sessions(&[("a", "idle")]);
+        model.apply_event(
+            "tool.question",
+            &json!({
+                "requestId": "q", "sessionRef": "n-a", "question": "Why?"
+            }),
+        );
+        type_draft(&mut model, "first");
+        assert_eq!(model.on_key(ctrl('j')), None);
+        type_draft(&mut model, "界尾");
+        model.on_key(key(KeyCode::Left));
+        type_draft(&mut model, "中");
+        let action = model.on_key(key(KeyCode::Enter));
+        assert!(
+            matches!(action, Some(Action::Answer { ref request_id, ref answer })
+            if request_id == "q" && answer == "first\n界中尾"),
+            "{action:?}"
+        );
+    }
+
+    #[test]
+    fn a_multiline_paste_keeps_every_line_and_waits_for_enter() {
+        let mut model = with_sessions(&[("a", "idle")]);
+        type_draft(&mut model, "see: ");
+        model.on_paste("最初の行\r\n\r\nthird");
+        assert_eq!(model.input, "see: 最初の行\n\nthird");
+        assert!(model.transcript("n-a").is_empty(), "the paste submitted");
+        assert_send(model.on_key(key(KeyCode::Enter)), "see: 最初の行\n\nthird");
+    }
+
+    #[test]
+    fn a_paste_goes_to_the_focused_question_and_otherwise_to_the_composer() {
+        let mut model = with_workflows();
+        model.on_paste("one\ntwo");
+        assert_eq!(model.input, "one\ntwo");
+        assert_eq!(model.focus, Focus::Input, "the pasted text can be edited");
+        model.apply_event(
+            "tool.question",
+            &json!({"requestId": "q", "sessionRef": "n-a", "question": "Why?"}),
+        );
+        model.on_paste("a\nb");
+        assert_eq!(model.question_answer, "a\nb");
+        assert_eq!(model.input, "one\ntwo");
+    }
+
+    #[test]
+    fn arrows_pick_a_suggestion_and_esc_returns_them_to_the_history() {
+        let mut model = with_sessions(&[("a", "idle")]);
+        type_line(&mut model, "previous");
+        type_draft(&mut model, "/mo");
+        let words = |model: &Model| -> Vec<String> {
+            let list = model.suggestions();
+            list.iter().map(|s| s.word.to_string()).collect()
+        };
+        assert_eq!(words(&model), ["mode", "model"]);
+        for code in [KeyCode::Down, KeyCode::Down, KeyCode::Tab] {
+            model.on_key(key(code));
+        }
+        assert_eq!(model.input, "/model ");
+        model.input.clear();
+        type_draft(&mut model, "/mo");
+        model.on_key(key(KeyCode::Esc));
+        assert_eq!(words(&model), [""; 0]);
+        assert_eq!(model.input, "/mo", "Esc keeps the draft");
+        model.on_key(key(KeyCode::Up));
+        assert_eq!(model.input, "previous");
+        model.on_key(key(KeyCode::Down));
+        type_draft(&mut model, "d");
+        assert_eq!(words(&model), ["mode", "model"], "editing reopens the list");
+    }
+
+    #[test]
+    fn copy_takes_the_whole_latest_response_of_the_current_session() {
+        let mut model = with_sessions(&[("a", "idle"), ("b", "idle")]);
+        type_line(&mut model, "/copy");
+        assert_eq!(model.clipboard, None);
+        assert_eq!(model.notice.as_deref(), Some("No response to copy yet"));
+        model.visibility.rolling_max_lines = 1;
+        for (session, category, text) in [
+            ("n-a", "userOutput", "earlier"),
+            ("n-a", "toolCall", "a tool"),
+            ("n-a", "userOutput", "最新の返答\n"),
+            ("n-a", "userOutput", "second line\n"),
+            ("n-a", "thought", "a thought"),
+            ("n-b", "userOutput", "another session"),
+        ] {
+            model.apply_event(
+                "stream",
+                &json!({"sessionRef": session, "category": category, "text": text}),
+            );
+        }
+        type_line(&mut model, "/copy");
+        assert_eq!(model.clipboard.as_deref(), Some("最新の返答\nsecond line"));
+    }
+
+    #[test]
+    fn every_suggested_command_is_known() {
+        for (name, arguments, _) in COMMANDS {
+            let mut model = with_sessions(&[("a", "idle")]);
+            let arguments = match arguments {
+                "" | "[provider]" => "",
+                "<level>" => "high",
+                "interactive|plangoal" => "plangoal",
+                "on|off" => "on",
+                "tool|output|thought <mode>" => "tool full",
+                _ => "x",
+            };
+            model.command(&format!("{name} {arguments}"));
+            let notice = model.notice.unwrap_or_default();
+            assert!(!notice.starts_with("Unknown"), "/{name}: {notice}");
+        }
     }
 
     fn session(id: &str, status: &str) -> Value {
@@ -1668,6 +2045,59 @@ mod tests {
         idle.input = "draft".into();
         assert_eq!(idle.on_key(ctrl('c')), None);
         assert_eq!(idle.input, "");
+    }
+
+    #[test]
+    fn enter_runs_the_highlighted_command_or_completes_it() {
+        let run = |typed: &str, downs: usize| {
+            let mut model = with_sessions(&[("a", "idle")]);
+            model.on_paste(typed);
+            for _ in 0..downs {
+                model.on_key(key(KeyCode::Down));
+            }
+            let action = model.on_key(key(KeyCode::Enter));
+            (action, model)
+        };
+        let (action, model) = run("/wor", 0);
+        assert_eq!(action, None);
+        assert!(model.workflows.open);
+        assert_eq!(model.input, "");
+        // `/quit` follows `/plan on|off` in the list.
+        assert!(run("/", 9).1.quit);
+        // An optional argument does not keep a command from running.
+        assert!(matches!(
+            run("/ne", 0).0,
+            Some(Action::CreateSession { .. })
+        ));
+        for (typed, downs, completed) in [
+            ("/mo", 1, "/model "),
+            ("/model", 0, "/model "),
+            ("/effort", 0, "/effort "),
+        ] {
+            let (action, mut model) = run(typed, downs);
+            assert_eq!(action, None);
+            assert_eq!(model.input, completed);
+            assert_eq!(model.notice, None);
+            assert_eq!(model.suggestions().len(), 0);
+            model.on_paste("x");
+            assert_eq!(model.input, format!("{completed}x").as_str());
+        }
+        // The typed argument counts, wherever the cursor is.
+        let mut model = with_sessions(&[("a", "idle")]);
+        model.on_paste("/model m");
+        for _ in 0..3 {
+            model.on_key(key(KeyCode::Left));
+        }
+        assert!(matches!(
+            model.on_key(key(KeyCode::Enter)),
+            Some(Action::SetModel { .. })
+        ));
+        // A closed list leaves the text as it is.
+        let mut model = with_sessions(&[("a", "idle")]);
+        model.on_paste("/wor");
+        model.on_key(key(KeyCode::Esc));
+        model.on_key(key(KeyCode::Enter));
+        assert!(!model.workflows.open);
     }
 
     #[test]

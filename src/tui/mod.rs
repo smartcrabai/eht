@@ -4,16 +4,25 @@
 //! [`model::Model`]; key presses become [`model::Action`]s that run on worker
 //! threads, because several backend calls block (the auth probe, cancellation).
 
+pub mod composer;
+mod files;
 pub mod model;
 pub mod view;
 
+use std::io::{self, Write};
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
 use anyhow::Result;
+use base64::prelude::{BASE64_STANDARD, Engine as _};
 use ratatui::DefaultTerminal;
-use ratatui::crossterm::event::{self, Event};
+use ratatui::crossterm::event::{
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyboardEnhancementFlags, MouseEventKind, PopKeyboardEnhancementFlags,
+    PushKeyboardEnhancementFlags,
+};
+use ratatui::crossterm::execute;
 use serde_json::{Value, json};
 
 use crate::app::{EhtApp, EventSink};
@@ -63,6 +72,11 @@ type Frame = (String, Value);
 
 const TICK: Duration = Duration::from_millis(50);
 const SPINNER_TICK: Duration = Duration::from_millis(100);
+/// Terminal events handled before the next redraw, so that a fast wheel or a
+/// long unbracketed paste does not cost one frame per event.
+const MAX_EVENTS_PER_FRAME: usize = 256;
+/// Transcript rows per wheel step.
+const WHEEL_ROWS: i16 = 3;
 
 /// Forwards `EhtApp` push events to the UI thread.
 pub struct ChannelSink(Sender<Frame>);
@@ -93,6 +107,44 @@ pub enum Startup {
     Resume(String),
     /// Bare `--resume`: list the workspace's sessions on stdout and exit.
     ListAndExit,
+}
+
+/// Switch on the terminal modes ratatui does not manage. Terminals without the
+/// keyboard protocol ignore the request and keep reporting Shift-Enter as Enter.
+fn enter_modes(out: &mut impl Write) -> io::Result<()> {
+    execute!(
+        out,
+        EnableMouseCapture,
+        EnableBracketedPaste,
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+    )
+}
+
+/// Undo [`enter_modes`]. Must run before the alternate screen closes, because
+/// terminals keep separate keyboard modes for it.
+fn leave_modes(out: &mut impl Write) -> io::Result<()> {
+    execute!(
+        out,
+        PopKeyboardEnhancementFlags,
+        DisableBracketedPaste,
+        DisableMouseCapture
+    )
+}
+
+/// Ask the terminal to set the clipboard (OSC 52). Terminals do not confirm
+/// it, and tmux passes it on only when its `set-clipboard` option allows that.
+fn write_clipboard(out: &mut impl Write, text: &str) -> io::Result<()> {
+    write!(out, "\x1b]52;c;{}\x07", BASE64_STANDARD.encode(text))?;
+    out.flush()
+}
+
+/// Leave the terminal modes before the panic hook that is installed now runs.
+fn leave_modes_on_panic() {
+    let hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = leave_modes(&mut io::stdout());
+        hook(info);
+    }));
 }
 
 /// `$HOME` as it is set, and with symbolic links resolved.
@@ -126,6 +178,10 @@ pub fn run(
         model.resumed = Some(id.clone());
     }
     let mut terminal = ratatui::init();
+    leave_modes_on_panic();
+    if let Err(error) = enter_modes(&mut io::stdout()) {
+        tracing::warn!(%error, "could not set the terminal modes");
+    }
     match startup {
         Startup::New | Startup::Continue => dispatch(
             app,
@@ -139,6 +195,7 @@ pub fn run(
         Startup::ListAndExit => {}
     }
     let result = event_loop(&mut terminal, app, &mut model, tx, rx);
+    let _ = leave_modes(&mut io::stdout());
     ratatui::restore();
     result
 }
@@ -159,6 +216,7 @@ fn event_loop(
         while let Ok((name, payload)) = rx.try_recv() {
             dirty |= apply_frame(model, &name, &payload);
         }
+        dirty |= model.files.arrived();
         // Workflow snapshots refresh on a slow tick while the panel is open
         // or a run is active; the clone is small next to a redraw.
         let wf_watching = model.watching_workflows();
@@ -179,21 +237,54 @@ fn event_loop(
         } else {
             TICK
         };
-        if event::poll(poll)? {
-            match event::read()? {
-                Event::Key(key) => {
-                    let (action, changed) = model.handle_key(key);
-                    if let Some(action) = action {
-                        dispatch(app, tx, action);
+        let mut wait = poll;
+        for _ in 0..MAX_EVENTS_PER_FRAME {
+            if model.quit || !event::poll(wait)? {
+                break;
+            }
+            wait = Duration::ZERO;
+            let (action, changed) = handle_event(model, event::read()?);
+            if let Some(action) = action {
+                dispatch(app, tx, action);
+            }
+            dirty |= changed;
+            if let Some(text) = model.clipboard.take() {
+                match write_clipboard(&mut io::stdout(), &text) {
+                    Ok(()) => {
+                        model.notice =
+                            Some("Sent the latest response to the clipboard".to_string());
                     }
-                    dirty |= changed;
+                    Err(error) => model.command_diagnostic(format!("could not copy: {error}")),
                 }
-                Event::Resize(..) => dirty = true,
-                _ => {}
+                dirty = true;
             }
         }
     }
     Ok(())
+}
+
+/// Fold one terminal event; returns the backend call it asks for and whether
+/// the screen changed.
+fn handle_event(model: &mut Model, event: Event) -> (Option<Action>, bool) {
+    let changed = match event {
+        Event::Key(key) => return model.handle_key(key),
+        Event::Paste(text) => {
+            model.on_paste(&text);
+            true
+        }
+        Event::Mouse(mouse) => {
+            let scroll = model.scroll;
+            match mouse.kind {
+                MouseEventKind::ScrollUp => model.scroll_transcript(-WHEEL_ROWS),
+                MouseEventKind::ScrollDown => model.scroll_transcript(WHEEL_ROWS),
+                _ => {}
+            }
+            model.scroll != scroll
+        }
+        Event::Resize(..) => true,
+        _ => false,
+    };
+    (None, changed)
 }
 
 fn apply_frame(model: &mut Model, name: &str, payload: &Value) -> bool {
@@ -345,4 +436,113 @@ fn execute(app: &EhtApp, action: Action) -> Result<Option<Frame>> {
             notice(format!("Saved {}", path.display()))
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::*;
+
+    const PANIC_CHILD: &str = "EHT_TEST_PANIC_CHILD";
+
+    fn has_leave_modes(output: &[u8]) -> bool {
+        let mut expected = Vec::new();
+        leave_modes(&mut expected).unwrap();
+        output
+            .windows(expected.len())
+            .any(|window| window == expected)
+    }
+
+    #[test]
+    fn leaving_switches_off_every_mode_that_entering_switched_on() {
+        let bytes = |modes: fn(&mut Vec<u8>) -> io::Result<()>| {
+            let mut out = Vec::new();
+            modes(&mut out).unwrap();
+            String::from_utf8(out).unwrap()
+        };
+        let (enter, leave) = (bytes(enter_modes), bytes(leave_modes));
+        let switched = |text: &str, end: char| {
+            let mut modes: Vec<_> = text
+                .split("\x1b[?")
+                .filter_map(|part| part.split_once(end))
+                .filter_map(|(mode, _)| mode.parse::<u16>().ok())
+                .collect();
+            modes.sort_unstable();
+            modes
+        };
+        for mode in [1000, 2004] {
+            assert!(switched(&enter, 'h').contains(&mode), "{mode}: {enter:?}");
+        }
+        assert_eq!(switched(&enter, 'h'), switched(&leave, 'l'));
+        assert!(enter.contains("\x1b[>1u") && leave.contains("\x1b[<1u"));
+    }
+
+    #[test]
+    fn the_clipboard_sequence_carries_the_text_in_base64() {
+        let mut out = Vec::new();
+        write_clipboard(&mut out, "返答\nok").unwrap();
+        assert_eq!(
+            String::from_utf8(out).unwrap(),
+            "\x1b]52;c;6L+U562UCm9r\x07"
+        );
+    }
+
+    #[test]
+    fn only_wheel_events_of_the_mouse_do_something() {
+        use ratatui::crossterm::event::{KeyModifiers, MouseButton, MouseEvent};
+
+        let mut model = Model::new("/w".into(), crate::types::VisibilitySettings::default());
+        model.transcript_tail.set(20);
+        let mut send = |kind| {
+            let event = MouseEvent {
+                kind,
+                column: 1,
+                row: 1,
+                modifiers: KeyModifiers::NONE,
+            };
+            let (action, changed) = handle_event(&mut model, Event::Mouse(event));
+            assert_eq!(action, None);
+            (changed, model.scroll)
+        };
+        assert_eq!(send(MouseEventKind::Moved), (false, None));
+        assert_eq!(send(MouseEventKind::Down(MouseButton::Left)), (false, None));
+        assert_eq!(send(MouseEventKind::ScrollDown), (false, None));
+        assert_eq!(send(MouseEventKind::ScrollUp), (true, Some(17)));
+        assert_eq!(send(MouseEventKind::ScrollUp), (true, Some(14)));
+        send(MouseEventKind::ScrollDown);
+        assert_eq!(send(MouseEventKind::ScrollDown), (true, None));
+    }
+
+    /// A panic hook is process-wide, so the panic happens in a second process
+    /// that runs only this test.
+    #[test]
+    fn a_panic_leaves_the_terminal_modes() {
+        if std::env::var_os(PANIC_CHILD).is_some() {
+            std::panic::set_hook(Box::new(|_| {
+                let _ = io::stdout().write_all(b"previous hook");
+            }));
+            leave_modes_on_panic();
+            panic!("on purpose");
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tui::tests::a_panic_leaves_the_terminal_modes",
+                "--nocapture",
+            ])
+            .env(PANIC_CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        assert!(
+            has_leave_modes(&output.stdout),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("previous hook"),
+            "ratatui's own restore hook must still run"
+        );
+    }
 }

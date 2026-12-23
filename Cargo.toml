@@ -63,6 +63,7 @@ include = ["NOTICE"]
 
 [dependencies]
 anyhow = "1.0.102"
+base64 = "0.23"
 chrono = { version = "0.4", default-features = false, features = [
   "clock",
   "serde",
@@ -92,6 +93,7 @@ tokio = { version = "1.49.0", features = [
 tracing = "0.1.44"
 tracing-opentelemetry = "0.34.0"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter", "fmt", "registry"] }
+unicode-segmentation = "1"
 uuid = { version = "1.23.3", features = ["v4"] }
 jcode-sdk = { git = "https://github.com/1jehuang/jcode", tag = "v1.10.1" }
 

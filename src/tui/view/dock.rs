@@ -10,7 +10,7 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph, Wrap},
 };
 
-use super::Model;
+use super::{Focus, Model};
 
 pub(super) struct Dock<'a> {
     title: Option<Line<'a>>,
@@ -19,6 +19,8 @@ pub(super) struct Dock<'a> {
     hints: Vec<Line<'a>>,
     selected: usize,
     scroll: Option<u16>,
+    /// Line and column of the text cursor.
+    cursor: Option<(usize, u16)>,
 }
 
 fn rows(lines: &[Line<'_>], width: u16) -> u16 {
@@ -43,6 +45,7 @@ impl<'a> Dock<'a> {
             hints: Vec::new(),
             selected,
             scroll,
+            cursor: None,
         }
     }
 
@@ -100,6 +103,13 @@ impl<'a> Dock<'a> {
             .scroll
             .unwrap_or_else(|| selected_end.saturating_sub(content.height))
             .min(max_scroll);
+        if let Some((line, column)) = self.cursor {
+            let row = rows(&self.lines[..line], content.width).checked_sub(offset);
+            if let Some(row) = row.filter(|row| *row < content.height && content.width > 0) {
+                let x = column.min(content.width - 1);
+                frame.set_cursor_position((content.x + x, content.y + row));
+            }
+        }
         if let Some(text) = self.title {
             frame.render_widget(Paragraph::new(text).wrap(wrap), title);
         }
@@ -135,6 +145,7 @@ fn hint_lines(hints: &[&str], width: u16) -> Vec<Line<'static>> {
 pub(super) fn question(model: &Model, width: u16) -> Option<Dock<'_>> {
     /// A longer first line scrolls with the rest of the question.
     const HEADING_ROWS: u16 = 2;
+    const LABEL: &str = "Answer: ";
     let question = model.questions.first()?;
     let waiting = model.questions.len() - 1;
     let mut text = question.question.trim_start().lines();
@@ -167,8 +178,20 @@ pub(super) fn question(model: &Model, width: u16) -> Option<Dock<'_>> {
                 if selected { line.reversed() } else { line }
             }),
     );
+    let mut cursor = None;
     let selected = if !model.question_answer.is_empty() {
-        lines.len()
+        let label_width = u16::try_from(LABEL.len()).unwrap_or(0);
+        let (answer, (row, column)) = model
+            .question_answer
+            .layout(width.saturating_sub(label_width), false);
+        let row = lines.len() + usize::from(row);
+        cursor = (model.focus == Focus::Question).then_some((row, label_width + column));
+        lines.extend(answer.into_iter().enumerate().map(|(index, mut line)| {
+            let label = if index == 0 { LABEL } else { "        " };
+            line.spans.insert(0, label.into());
+            line
+        }));
+        row
     } else if question
         .options
         .as_ref()
@@ -178,12 +201,6 @@ pub(super) fn question(model: &Model, width: u16) -> Option<Dock<'_>> {
     } else {
         0
     };
-    if !model.question_answer.is_empty() {
-        lines.push(Line::from(vec![
-            "Answer: ".into(),
-            model.question_answer.as_str().into(),
-        ]));
-    }
     let choose = match question.options.as_ref().map_or(0, Vec::len).min(9) {
         0 => String::new(),
         1 => "↑↓ or 1 choose · ".to_string(),
@@ -193,6 +210,7 @@ pub(super) fn question(model: &Model, width: u16) -> Option<Dock<'_>> {
     lines.push(Line::from(hint).dark_gray());
     Some(Dock {
         title,
+        cursor,
         ..Dock::new("", lines, selected, model.question_scroll)
     })
 }

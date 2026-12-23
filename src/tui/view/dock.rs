@@ -13,8 +13,10 @@ use ratatui::{
 use super::{Focus, Model};
 
 pub(super) struct Dock<'a> {
-    title: Line<'a>,
+    title: Option<Line<'a>>,
     lines: Vec<Line<'a>>,
+    /// Stays below the lines while they scroll.
+    hints: Vec<Line<'a>>,
     selected: usize,
     scroll: Option<u16>,
     /// Line and column of the text cursor.
@@ -38,8 +40,9 @@ impl<'a> Dock<'a> {
         scroll: Option<u16>,
     ) -> Self {
         Self {
-            title: title.into().bold(),
+            title: Some(title.into().bold()),
             lines,
+            hints: Vec::new(),
             selected,
             scroll,
             cursor: None,
@@ -47,12 +50,19 @@ impl<'a> Dock<'a> {
     }
 
     fn heading_height(&self, width: u16) -> u16 {
-        rows(std::slice::from_ref(&self.title), width)
+        self.title
+            .as_ref()
+            .map_or(0, |title| rows(std::slice::from_ref(title), width))
+    }
+
+    fn hints_height(&self) -> u16 {
+        u16::try_from(self.hints.len()).unwrap_or(u16::MAX)
     }
 
     pub(super) fn height(&self, width: u16) -> u16 {
         self.heading_height(width)
             .saturating_add(rows(&self.lines, width))
+            .saturating_add(self.hints_height())
             .saturating_add(1)
     }
 
@@ -73,8 +83,16 @@ impl<'a> Dock<'a> {
         let heading_height = self
             .heading_height(area.width)
             .min(area.height.saturating_sub(1).max(1));
-        let [title, content] =
-            Layout::vertical([Constraint::Length(heading_height), Constraint::Min(0)]).areas(area);
+        // One row must stay for the selected line.
+        let hints_height = self
+            .hints_height()
+            .min(area.height.saturating_sub(heading_height + 1));
+        let [title, content, hints] = Layout::vertical([
+            Constraint::Length(heading_height),
+            Constraint::Min(0),
+            Constraint::Length(hints_height),
+        ])
+        .areas(area);
         let wrap = Wrap { trim: false };
         let selected_end = rows(
             &self.lines[..self.selected.saturating_add(1).min(self.lines.len())],
@@ -92,7 +110,10 @@ impl<'a> Dock<'a> {
                 frame.set_cursor_position((content.x + x, content.y + row));
             }
         }
-        frame.render_widget(Paragraph::new(self.title).wrap(wrap), title);
+        if let Some(text) = self.title {
+            frame.render_widget(Paragraph::new(text).wrap(wrap), title);
+        }
+        frame.render_widget(Paragraph::new(self.hints), hints);
         frame.render_widget(
             Paragraph::new(self.lines).wrap(wrap).scroll((offset, 0)),
             content,
@@ -101,20 +122,45 @@ impl<'a> Dock<'a> {
     }
 }
 
+/// Put as many hints on each line as fit, without breaking one.
+fn hint_lines(hints: &[&str], width: u16) -> Vec<Line<'static>> {
+    let mut rows: Vec<String> = Vec::new();
+    for hint in hints {
+        match rows.last_mut() {
+            Some(row)
+                if super::unicode_width(row) + 3 + super::unicode_width(hint)
+                    <= usize::from(width) =>
+            {
+                row.push_str(" · ");
+                row.push_str(hint);
+            }
+            _ => rows.push((*hint).to_string()),
+        }
+    }
+    rows.into_iter()
+        .map(|row| Line::from(row).dark_gray())
+        .collect()
+}
+
 pub(super) fn question(model: &Model, width: u16) -> Option<Dock<'_>> {
+    /// A longer first line scrolls with the rest of the question.
+    const HEADING_ROWS: u16 = 2;
     const LABEL: &str = "Answer: ";
     let question = model.questions.first()?;
     let waiting = model.questions.len() - 1;
-    let mut title = if question.permission {
-        "? Permission".to_string()
-    } else {
-        "? Question".to_string()
-    };
+    let mut text = question.question.trim_start().lines();
+    let mut heading = Line::from(vec!["? ".into(), text.next().unwrap_or_default().into()]);
     if waiting > 0 {
-        use std::fmt::Write as _;
-        let _ = write!(title, " · {waiting} more waiting");
+        heading.push_span(format!(" · {waiting} more waiting"));
     }
-    let mut lines: Vec<_> = question.question.lines().map(Line::from).collect();
+    let heading = heading.bold();
+    let mut lines: Vec<_> = text.map(Line::from).collect();
+    let title = if rows(std::slice::from_ref(&heading), width) > HEADING_ROWS {
+        lines.insert(0, heading);
+        None
+    } else {
+        Some(heading)
+    };
     let option_start = lines.len();
     lines.extend(
         question
@@ -155,21 +201,22 @@ pub(super) fn question(model: &Model, width: u16) -> Option<Dock<'_>> {
     } else {
         0
     };
-    let hint = if question.permission {
-        "↑↓ select · 1–3 send · Shift-PgUp/Dn scroll · Enter · Tab message"
-    } else if question
-        .options
-        .as_ref()
-        .is_some_and(|options| !options.is_empty())
-    {
-        "↑↓ select · 1–9 send if answer empty · Shift-PgUp/Dn scroll · Enter · Tab"
-    } else {
-        "↑↓ / Shift-PgUp/Dn scroll · type answer · Enter send · Tab message"
+    let choose = match question.options.as_ref().map_or(0, Vec::len).min(9) {
+        0 => String::new(),
+        1 => "↑↓ or 1 choose · ".to_string(),
+        count => format!("↑↓ or 1–{count} choose · "),
     };
+    let answer = if question.permission {
+        ""
+    } else {
+        "type a free answer · "
+    };
+    let hint = format!("{choose}{answer}Enter send · Tab to message box");
     lines.push(Line::from(hint).dark_gray());
     Some(Dock {
+        title,
         cursor,
-        ..Dock::new(title, lines, selected, model.question_scroll)
+        ..Dock::new("", lines, selected, model.question_scroll)
     })
 }
 
@@ -411,18 +458,24 @@ pub(super) fn workflows(model: &Model, width: u16) -> Dock<'_> {
         WfLevel::Detail => (0, Some(panel.detail_scroll)),
     };
     let esc = if matches!(panel.level, WfLevel::Runs) {
-        "hide"
+        "Esc hide"
     } else {
-        "back"
+        "Esc back"
     };
-    Dock::new(
-        format!(
-            "Workflows · ↑↓ select · Enter drill · Esc {esc} · p pause/resume · x stop · r restart · s save · f filter"
-        ),
-        lines,
-        selected,
-        scroll,
-    )
+    let hints = [
+        "↑↓ select",
+        "Enter drill",
+        esc,
+        "p pause/resume",
+        "x stop",
+        "r restart",
+        "s save",
+        "f filter",
+    ];
+    Dock {
+        hints: hint_lines(&hints, width),
+        ..Dock::new("Workflows", lines, selected, scroll)
+    }
 }
 
 #[cfg(test)]
@@ -476,19 +529,31 @@ mod tests {
                 .collect::<Vec<_>>()
         };
 
-        assert!(
-            workflows(&model, 100)
-                .title
-                .to_string()
-                .contains("Esc hide")
-        );
-        press(&mut model, KeyCode::Enter);
-        assert!(
-            workflows(&model, 100)
-                .title
-                .to_string()
-                .contains("Esc back")
-        );
+        // Hints stay whole at every width, below the rows.
+        let hints = |m: &Model, width| {
+            let hints = workflows(m, width).hints;
+            hints.iter().map(ToString::to_string).collect::<Vec<_>>()
+        };
+        for (esc, enter) in [("Esc hide", true), ("Esc back", false)] {
+            assert_eq!(
+                hints(&model, 100),
+                [format!(
+                    "↑↓ select · Enter drill · {esc} · p pause/resume · x stop · r restart · s save · f filter"
+                )]
+            );
+            assert_eq!(
+                hints(&model, 76),
+                [
+                    format!(
+                        "↑↓ select · Enter drill · {esc} · p pause/resume · x stop · r restart"
+                    ),
+                    "s save · f filter".to_string()
+                ]
+            );
+            if enter {
+                press(&mut model, KeyCode::Enter);
+            }
+        }
         let phases = lines(&model);
         assert!(
             phases

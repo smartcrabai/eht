@@ -147,6 +147,18 @@ fn leave_modes_on_panic() {
     }));
 }
 
+/// `$HOME` as it is set, and with symbolic links resolved.
+fn home_names() -> Vec<std::path::PathBuf> {
+    let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+        return Vec::new();
+    };
+    let resolved = home.canonicalize().ok();
+    std::iter::once(home)
+        .chain(resolved)
+        .filter(|home| home.is_absolute() && home.parent().is_some())
+        .collect()
+}
+
 /// Run the UI until the user quits. The terminal is restored on every exit
 /// path, including errors.
 ///
@@ -161,6 +173,10 @@ pub fn run(
     rx: &Receiver<Frame>,
 ) -> Result<()> {
     let mut model = Model::new(workspace.clone(), app.visibility());
+    model.home = home_names();
+    if let Startup::Resume(id) = &startup {
+        model.resumed = Some(id.clone());
+    }
     let mut terminal = ratatui::init();
     leave_modes_on_panic();
     if let Err(error) = enter_modes(&mut io::stdout()) {

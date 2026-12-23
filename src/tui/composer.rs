@@ -94,6 +94,11 @@ impl Composer {
         self.move_to(text.len() + cursor);
     }
 
+    /// The text that Up brings back into an empty field.
+    pub(crate) fn last_entry(&self) -> Option<&str> {
+        self.history.back().map(String::as_str)
+    }
+
     /// Take the text for sending and remember it in the history.
     pub(crate) fn submit(&mut self) -> String {
         let text = std::mem::take(&mut self.text);

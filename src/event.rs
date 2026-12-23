@@ -1,5 +1,7 @@
 //! Projection of SDK API events into EHT's stable UI stream contract.
 
+pub(crate) mod digest;
+
 use std::collections::HashMap;
 use std::time::Instant;
 
@@ -32,6 +34,9 @@ pub struct ToolBlock {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub display_argument: String,
     pub output: String,
+    /// What a collapsed block shows of the whole output.
+    #[serde(default)]
+    pub digest: Box<digest::OutputDigest>,
     pub error: Option<String>,
     pub state: ToolState,
     #[serde(skip, default = "Instant::now")]
@@ -47,6 +52,7 @@ impl ToolBlock {
             input: String::new(),
             display_argument: String::new(),
             output: String::new(),
+            digest: Box::default(),
             error: None,
             state: ToolState::Running,
             started: Instant::now(),
@@ -71,6 +77,7 @@ impl ToolBlock {
     }
 
     pub(crate) fn finish(&mut self, error: Option<&str>) {
+        self.digest.finish(self.edits_files());
         self.error = error.map(bounded_detail);
         self.state = if self.error.is_some() {
             ToolState::Failed
@@ -94,7 +101,15 @@ impl ToolBlock {
             .map_or_else(String::new, bounded_detail);
     }
 
+    pub(crate) fn edits_files(&self) -> bool {
+        matches!(
+            self.name.as_str(),
+            "edit" | "multiedit" | "write" | "replace" | "patch" | "apply_patch"
+        )
+    }
+
     pub(crate) fn append_output(&mut self, text: &str) {
+        self.digest.push(text);
         append_bounded(&mut self.output, text, MAX_TOOL_DETAIL_BYTES);
     }
 }

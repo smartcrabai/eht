@@ -134,7 +134,7 @@ proc check_permission {} {
     global spawn_id timeout
     send -- "permission\r"
     # Blank cells are skipped, so no spaces arrive.
-    await {Permission.*cargo.*always.*Deny} "the permission request"
+    await {Allow.*cargo.*always.*Deny} "the permission request"
     send -- "3"
     await {Deny} "the daemon's reply to the decision"
 }

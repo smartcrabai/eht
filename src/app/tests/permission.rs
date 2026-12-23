@@ -12,7 +12,7 @@ fn answers(screen: &Screen) -> Vec<(String, PermissionDecision)> {
 
 fn asked() -> Screen {
     let mut screen = Screen::running(FakeHarness::start(), "permission");
-    screen.until(|screen| screen.rows().contains("Permission"));
+    screen.until(|screen| screen.rows().contains("? Allow bash?"));
     screen
 }
 
@@ -43,7 +43,7 @@ fn a_permission_request_is_shown_and_answered() {
         screen.until(|screen| screen.rows().contains(&format!("• {decision:?}")));
         assert_eq!(answers(&screen), [("permission-1".into(), decision)]);
         assert!(screen.status(SessionStatus::Running));
-        assert!(!screen.rows().contains("Permission"));
+        assert!(!screen.rows().contains("? Allow bash?"));
         screen.fake.finish();
         screen.until(Screen::idle);
     }
@@ -53,7 +53,7 @@ fn a_permission_request_is_shown_and_answered() {
 fn a_request_does_not_take_the_keys_of_a_draft() {
     let mut screen = Screen::running(FakeHarness::start(), "permission");
     screen.type_text("draft ");
-    screen.until(|screen| screen.rows().contains("Permission"));
+    screen.until(|screen| screen.rows().contains("? Allow bash?"));
     // Typed before the request was noticed.
     screen.type_text("1");
     assert_eq!(answers(&screen), []);
@@ -92,7 +92,7 @@ fn a_failed_answer_asks_again() {
     screen.press(&[Enter]);
     let notice = screen.model.notice.clone().unwrap();
     assert!(notice.contains("no `permissions` capability"), "{notice}");
-    assert!(screen.rows().contains("Permission"));
+    assert!(screen.rows().contains("? Allow bash?"));
     assert!(screen.status(SessionStatus::WaitingForInput));
     lock(&screen.fake.state).refuse_permissions = false;
     screen.press(&[Enter]);
@@ -114,7 +114,7 @@ fn a_request_ends_with_its_turn() {
     for end in [&finish as &dyn Fn(&mut Screen), &interrupt, &hang_up] {
         let mut screen = asked();
         end(&mut screen);
-        screen.until(|screen| !screen.rows().contains("Permission"));
+        screen.until(|screen| !screen.rows().contains("? Allow bash?"));
         screen.until(|screen| lock(&screen.app.inner.runs).is_empty());
         screen.until(|screen| !screen.status(SessionStatus::WaitingForInput));
         assert_eq!(answers(&screen), []);

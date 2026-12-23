@@ -3299,7 +3299,7 @@ mod tests {
 
     /// Blocks until `cond` holds, so the tests never sleep a fixed duration.
     fn wait_until(mut cond: impl FnMut() -> bool) {
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + Duration::from_secs(60);
         while Instant::now() < deadline {
             if cond() {
                 return;

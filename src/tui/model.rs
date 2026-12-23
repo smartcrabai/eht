@@ -3,7 +3,11 @@
 //!
 //! Pure: no terminal and no jcode, so every rule here is unit-testable.
 
-use std::collections::HashMap;
+use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use std::fmt::Write as _;
@@ -12,6 +16,7 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::app::SessionView;
+use crate::event::{TokenUsage, ToolBlock, ToolState};
 use crate::types::{
     AUTO_PROVIDER, ReasoningEffort, SessionStatus, VisibilityCategory, VisibilityMode,
     VisibilitySettings,
@@ -79,12 +84,15 @@ pub enum EntryKind {
     Output(VisibilityCategory),
     /// A plan card or grid rendered as text.
     Card,
+    Tool,
+    Failure,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
     pub kind: EntryKind,
     pub text: String,
+    pub(crate) tool: Option<ToolBlock>,
 }
 
 /// Drill level of the `/workflows` panel.
@@ -203,24 +211,47 @@ pub enum Focus {
     /// The prompt input line.
     #[default]
     Input,
-    /// The `/workflows` panel.
+    /// The `/workflows` pane.
     Workflows,
-    /// The question popup.
+    /// The question pane.
     Question,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Deserialize)]
+pub(crate) struct RuntimeView {
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    pub effort: Option<String>,
+    #[serde(rename = "planMode")]
+    pub plan_mode: Option<bool>,
 }
 
 #[derive(Debug, Default)]
 pub struct Model {
     pub workspace: String,
+    /// The home directory, by every name it has; shown as `~`.
+    pub(crate) home: Vec<PathBuf>,
+    /// Id of the Session this process resumed at startup.
+    pub(crate) resumed: Option<String>,
     pub sessions: Vec<SessionView>,
     /// Index into `sessions` of the focused Session.
     pub selected: usize,
     /// Keyed by the Session's native ref, which is what stream events carry.
     transcripts: HashMap<String, Vec<Entry>>,
+    runtime: HashMap<String, RuntimeView>,
+    turn_runtime: HashSet<String>,
+    usage: HashMap<String, TokenUsage>,
+    turn_starts: HashMap<String, Instant>,
+    skill_steps: HashMap<String, u64>,
+    line_counts: RefCell<HashMap<u16, u16>>,
+    pub(crate) revision: u64,
     /// Open questions, oldest first; the first one is shown.
     pub questions: Vec<QuestionView>,
     /// Highlighted option of the shown question.
     pub option_cursor: usize,
+    pub(crate) question_scroll: Option<u16>,
+    pub(crate) question_viewport: Cell<(u16, u16, u16)>,
+    pub(crate) question_answer: String,
     /// Session ids with Plan Mode on.
     plan_modes: HashMap<String, bool>,
     /// Latest terminal-browser card URL per Session native ref.
@@ -263,6 +294,78 @@ impl Model {
         self.transcripts.get(native_ref).map_or(&[], Vec::as_slice)
     }
 
+    /// The workspace path, with `~` for the home directory.
+    pub(crate) fn workspace_label(&self) -> Cow<'_, str> {
+        let path = Path::new(&self.workspace);
+        match self
+            .home
+            .iter()
+            .find_map(|home| path.strip_prefix(home).ok())
+        {
+            None => Cow::Borrowed(&self.workspace),
+            Some(rest) if rest.as_os_str().is_empty() => Cow::Borrowed("~"),
+            Some(rest) => Cow::Owned(format!("~/{}", rest.display())),
+        }
+    }
+
+    /// Whether the shown Session was resumed at startup.
+    pub(crate) fn is_resumed(&self) -> bool {
+        self.resumed
+            .as_ref()
+            .is_some_and(|id| self.current().is_none_or(|session| session.id == *id))
+    }
+
+    pub(crate) fn runtime(&self) -> Option<&RuntimeView> {
+        self.runtime.get(&self.current()?.native_ref)
+    }
+
+    pub(crate) fn current_turn_runtime(&self) -> Option<&RuntimeView> {
+        let session = self.current()?;
+        self.turn_runtime
+            .contains(&session.native_ref)
+            .then(|| self.runtime())
+            .flatten()
+    }
+
+    pub(crate) fn remaining_context(&self) -> Option<u128> {
+        let usage = self.usage.get(&self.current()?.native_ref)?;
+        let budget = usage.effective_budget? as u128;
+        if budget == 0 {
+            return None;
+        }
+        let provider = self.runtime()?.provider.as_deref()?.to_ascii_lowercase();
+        let input = u128::from(usage.input);
+        let used = match provider.as_str() {
+            "anthropic" | "anthropic api" | "anthropic-api" | "claude" => {
+                input
+                    + u128::from(usage.cache_read_input.unwrap_or(0))
+                    + u128::from(usage.cache_creation_input.unwrap_or(0))
+            }
+            "openai" | "openai api" | "openai-api" => input,
+            _ => return None,
+        };
+        Some(budget.saturating_sub(used) * 100 / budget)
+    }
+
+    pub(crate) fn working(&self) -> Option<(Duration, Option<u64>)> {
+        let session = self.current()?;
+        if session.status != SessionStatus::Running {
+            return None;
+        }
+        Some((
+            self.turn_starts.get(&session.id)?.elapsed(),
+            self.skill_steps.get(&session.native_ref).copied(),
+        ))
+    }
+
+    pub(crate) fn line_count(&self, width: u16, measure: impl FnOnce() -> u16) -> u16 {
+        *self
+            .line_counts
+            .borrow_mut()
+            .entry(width)
+            .or_insert_with(measure)
+    }
+
     #[must_use]
     pub fn plan_mode(&self, session_id: &str) -> bool {
         self.plan_modes.get(session_id).copied().unwrap_or(false)
@@ -272,17 +375,22 @@ impl Model {
     pub fn select(&mut self, session_id: &str) {
         match self.sessions.iter().position(|s| s.id == session_id) {
             Some(index) => {
-                self.selected = index;
-                self.scroll = 0;
+                if self.selected != index || self.scroll != 0 {
+                    self.selected = index;
+                    self.scroll = 0;
+                    self.invalidate_transcript();
+                }
             }
             None => self.pending_select = Some(session_id.to_string()),
         }
     }
 
-    /// Fold one `EhtApp` push event. Malformed payloads are ignored: the
-    /// backend owns the contract and a bad frame must not take the UI down.
-    /// Replace the workflow snapshot, clamping selections into range.
+    /// Replace a changed workflow snapshot, clamping selections into range.
     pub fn set_workflow_runs(&mut self, runs: Vec<crate::workflow::WorkflowRunView>) {
+        if self.workflows.runs == runs {
+            return;
+        }
+        self.revision += 1;
         self.workflows.runs = runs;
         let panel = &mut self.workflows;
         if panel.run >= panel.runs.len() {
@@ -298,39 +406,102 @@ impl Model {
         }
     }
 
-    /// One-line progress for the footer, while any run is active.
-    #[must_use]
-    pub fn workflow_progress_line(&self) -> Option<String> {
-        let run = self
-            .workflows
+    pub(crate) fn active_workflow_run(&self) -> Option<&crate::workflow::WorkflowRunView> {
+        self.workflows
             .runs
             .iter()
-            .find(|run| run.status == "running" || run.status == "paused")?;
+            .find(|run| run.status == "running" || run.status == "paused")
+    }
+
+    pub(crate) fn watching_workflows(&self) -> bool {
+        self.workflows.open || self.active_workflow_run().is_some()
+    }
+
+    /// One-line progress for the footer, while any run is active.
+    #[must_use]
+    pub fn workflow_progress(&self) -> Option<(String, &str)> {
+        let run = self.active_workflow_run()?;
         let total = run.agents.len();
         let done = run
             .agents
             .iter()
             .filter(|agent| agent.status == "done")
             .count();
-        Some(format!(
-            "workflow {} · {} · {done}/{total} agents",
-            run.name, run.status
-        ))
+        Some((format!("{} · {done}/{total} agents", run.status), &run.name))
     }
 
+    fn invalidate_transcript(&mut self) {
+        self.revision += 1;
+        self.line_counts.get_mut().clear();
+    }
+
+    /// Fold one `EhtApp` push event. Malformed payloads are ignored.
+    #[allow(clippy::too_many_lines)]
     pub fn apply_event(&mut self, event: &str, payload: &Value) {
         match event {
             "sessions" => self.apply_sessions(payload),
             "stream" => self.apply_stream(payload),
+            "runtime.info" => {
+                if let (Some(session_ref), Ok(runtime)) = (
+                    payload["sessionRef"].as_str(),
+                    RuntimeView::deserialize(payload),
+                ) {
+                    let active = self.sessions.iter().any(|session| {
+                        session.native_ref == session_ref
+                            && self.turn_starts.contains_key(&session.id)
+                    });
+                    let first_report = active && self.turn_runtime.insert(session_ref.to_string());
+                    let previous = self.runtime.get(session_ref);
+                    if !first_report && previous == Some(&runtime) {
+                        return;
+                    }
+                    self.revision += 1;
+                    if previous.is_none_or(|previous| {
+                        previous.provider != runtime.provider || previous.model != runtime.model
+                    }) {
+                        self.usage.remove(session_ref);
+                    }
+                    self.runtime.insert(session_ref.to_string(), runtime);
+                }
+            }
+            "tool.hook" => {
+                if let (Some(session_ref), Some(name), Some(reason)) = (
+                    payload["sessionRef"].as_str(),
+                    payload["name"].as_str(),
+                    payload["reason"].as_str(),
+                ) {
+                    self.push(
+                        session_ref,
+                        EntryKind::Failure,
+                        &format!("hook {name}: {reason}"),
+                    );
+                }
+            }
+            "tool.advisor" => {
+                let Some(session_ref) = payload["sessionRef"]
+                    .as_str()
+                    .or_else(|| self.current().map(|s| s.native_ref.as_str()))
+                    .map(str::to_string)
+                else {
+                    return;
+                };
+                if let Some(opinion) = payload["opinion"].as_str() {
+                    let mut advisor = ToolBlock::new(String::new(), "advisor".into());
+                    advisor.append_output(opinion);
+                    advisor.finish(None);
+                    self.update_tool(&session_ref, advisor);
+                }
+            }
             "tool.question" => {
-                self.focus = Focus::Question;
                 if let Ok(question) = QuestionView::deserialize(payload)
                     && !self
                         .questions
                         .iter()
                         .any(|q| q.request_id == question.request_id)
                 {
+                    self.focus = Focus::Question;
                     self.questions.push(question);
+                    self.revision += 1;
                 }
             }
             "tool.question.cancelled" | "tool.question.answered" => {
@@ -389,6 +560,14 @@ impl Model {
                 };
                 let phase = payload.get("phase").and_then(Value::as_str).unwrap_or("");
                 let steps = payload.get("steps").and_then(Value::as_u64).unwrap_or(0);
+                if phase == "active" {
+                    let step = steps.saturating_add(1);
+                    if self.skill_steps.insert(session_ref.to_string(), step) != Some(step) {
+                        self.revision += 1;
+                    }
+                } else if self.skill_steps.remove(session_ref).is_some() {
+                    self.revision += 1;
+                }
                 // Per-step events are progress noise; only terminal states
                 // earn a transcript entry.
                 let text = match phase {
@@ -402,8 +581,9 @@ impl Model {
                 if let (Some(id), Some(active)) = (
                     payload.get("sessionId").and_then(Value::as_str),
                     payload.get("active").and_then(Value::as_bool),
-                ) {
-                    self.plan_modes.insert(id.to_string(), active);
+                ) && self.plan_modes.insert(id.to_string(), active) != Some(active)
+                {
+                    self.revision += 1;
                 }
             }
             _ => {}
@@ -421,23 +601,127 @@ impl Model {
             .pending_select
             .take()
             .or_else(|| self.current().map(|s| s.id.clone()));
-        self.sessions = sessions;
-        self.selected = focused
-            .and_then(|id| self.sessions.iter().position(|s| s.id == id))
+        for session in sessions
+            .iter()
+            .filter(|session| matches!(session.status, SessionStatus::Idle | SessionStatus::Error))
+        {
+            if self.turn_starts.contains_key(&session.id)
+                && let Some(entries) = self.transcripts.get_mut(&session.native_ref)
+            {
+                for tool in entries
+                    .iter_mut()
+                    .filter_map(|entry| entry.tool.as_mut())
+                    .filter(|tool| tool.state == ToolState::Running)
+                {
+                    tool.finish(Some("tool did not finish"));
+                }
+            }
+        }
+        self.turn_starts.retain(|id, _| {
+            sessions.iter().any(|session| {
+                session.id == *id
+                    && matches!(
+                        session.status,
+                        SessionStatus::Running | SessionStatus::WaitingForInput
+                    )
+            })
+        });
+        self.turn_runtime.retain(|native_ref| {
+            sessions.iter().any(|session| {
+                session.native_ref == *native_ref && self.turn_starts.contains_key(&session.id)
+            })
+        });
+        for session in &sessions {
+            if self
+                .sessions
+                .iter()
+                .any(|previous| previous.id == session.id && previous.model != session.model)
+            {
+                self.usage.remove(&session.native_ref);
+            }
+            if matches!(
+                session.status,
+                SessionStatus::Running | SessionStatus::WaitingForInput
+            ) {
+                self.turn_starts
+                    .entry(session.id.clone())
+                    .or_insert_with(Instant::now);
+            }
+        }
+        let selected = focused
+            .and_then(|id| sessions.iter().position(|s| s.id == id))
             .unwrap_or(0);
+        if self.sessions != sessions || self.selected != selected {
+            self.sessions = sessions;
+            self.selected = selected;
+            self.invalidate_transcript();
+        }
     }
 
     fn apply_stream(&mut self, payload: &Value) {
-        let (Some(session_ref), Some(category), Some(text)) = (
-            payload.get("sessionRef").and_then(Value::as_str),
-            payload
-                .get("category")
-                .and_then(|c| VisibilityCategory::deserialize(c).ok()),
-            payload.get("text").and_then(Value::as_str),
-        ) else {
+        let Some(session_ref) = payload["sessionRef"].as_str() else {
             return;
         };
-        self.push(session_ref, EntryKind::Output(category), text);
+        if let Ok(tool) = ToolBlock::deserialize(&payload["tool"]) {
+            self.update_tool(session_ref, tool);
+        } else if let Ok(usage) = TokenUsage::deserialize(&payload["usage"]) {
+            if self.usage.get(session_ref) != Some(&usage) {
+                self.usage.insert(session_ref.to_string(), usage);
+                self.revision += 1;
+            }
+        } else if let Some(text) = payload["text"].as_str() {
+            if payload["error"] == true {
+                self.push(session_ref, EntryKind::Failure, text);
+            } else if let Ok(category) = VisibilityCategory::deserialize(&payload["category"]) {
+                self.push(session_ref, EntryKind::Output(category), text);
+            }
+        }
+    }
+
+    fn update_tool(&mut self, session_ref: &str, mut tool: ToolBlock) {
+        let turn_start = self
+            .sessions
+            .iter()
+            .find(|session| session.native_ref == session_ref)
+            .and_then(|session| self.turn_starts.get(&session.id))
+            .copied();
+        let entries = self.transcripts.entry(session_ref.to_string()).or_default();
+        if let Some(previous) = entries
+            .iter_mut()
+            .rev()
+            .filter_map(|entry| entry.tool.as_mut())
+            .find(|previous| {
+                !tool.call_id.is_empty()
+                    && previous.call_id == tool.call_id
+                    && turn_start.is_none_or(|start| previous.started >= start)
+            })
+        {
+            // Custom tools report their result before the SDK echoes ToolDone.
+            if previous.state != ToolState::Running {
+                return;
+            }
+            if tool.input.is_empty() {
+                tool.input.clone_from(&previous.input);
+                tool.display_argument.clone_from(&previous.display_argument);
+            }
+            if tool.output.is_empty() {
+                tool.output.clone_from(&previous.output);
+                tool.digest.clone_from(&previous.digest);
+            }
+            tool.started = previous.started;
+            if *previous == tool {
+                return;
+            }
+            *previous = tool;
+        } else {
+            entries.push(Entry {
+                kind: EntryKind::Tool,
+                text: String::new(),
+                tool: Some(tool),
+            });
+        }
+        trim_transcript(entries);
+        self.invalidate_transcript();
     }
 
     fn record_card_url(&mut self, session_ref: &str, payload: &Value) {
@@ -449,10 +733,14 @@ impl Model {
 
     fn remove_question(&mut self, request_id: &str) {
         let before = self.questions.first().map(|q| q.request_id.clone());
+        let count = self.questions.len();
         self.questions.retain(|q| q.request_id != request_id);
+        self.revision += u64::from(count != self.questions.len());
         if self.questions.first().map(|q| &q.request_id) != before.as_ref() {
             self.option_cursor = 0;
-            self.input.clear();
+            self.question_scroll = None;
+            self.question_viewport.set((0, 0, 0));
+            self.question_answer.clear();
         }
         if self.questions.is_empty() && self.focus == Focus::Question {
             self.focus = Focus::Input;
@@ -465,6 +753,7 @@ impl Model {
         if text.is_empty() {
             return;
         }
+        self.invalidate_transcript();
         let entries = self.transcripts.entry(session_ref.to_string()).or_default();
         match entries.last_mut() {
             Some(last) if last.kind == kind && matches!(kind, EntryKind::Output(_)) => {
@@ -473,15 +762,43 @@ impl Model {
             _ => entries.push(Entry {
                 kind,
                 text: text.to_string(),
+                tool: None,
             }),
         }
-        let mut total: usize = entries.iter().map(|e| e.text.len()).sum();
-        while total > MAX_TRANSCRIPT_BYTES && entries.len() > 1 {
-            total -= entries.remove(0).text.len();
-        }
+        trim_transcript(entries);
     }
 
     /// Handle one key press; returns the backend call it asks for, if any.
+    pub(crate) fn handle_key(&mut self, key: KeyEvent) -> (Option<Action>, bool) {
+        let before = self.key_state();
+        let action = self.on_key(key);
+        (action, self.key_state() != before)
+    }
+
+    fn key_state(&self) -> impl PartialEq + use<> {
+        let panel = &self.workflows;
+        (
+            self.revision,
+            (self.input.clone(), self.question_answer.clone()),
+            self.notice.clone(),
+            self.focus,
+            self.scroll,
+            self.option_cursor,
+            self.question_scroll,
+            self.quit,
+            (
+                panel.open,
+                panel.run,
+                panel.phase,
+                panel.agent,
+                panel.level,
+                panel.filter,
+                panel.detail_scroll,
+                panel.detail_expanded,
+            ),
+        )
+    }
+
     pub fn on_key(&mut self, key: KeyEvent) -> Option<Action> {
         if key.kind == KeyEventKind::Release {
             return None;
@@ -489,17 +806,34 @@ impl Model {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         match key.code {
             KeyCode::Char('c') if ctrl => return self.interrupt(),
-            KeyCode::Char('d') if ctrl && self.input.is_empty() => {
+            KeyCode::Char('d')
+                if ctrl && self.input.is_empty() && self.question_answer.is_empty() =>
+            {
                 self.quit = true;
                 return None;
             }
             KeyCode::Char('e') if ctrl => {
                 self.expanded = !self.expanded;
+                self.invalidate_transcript();
                 return None;
             }
             _ => {}
         }
-        // Scrolling works in every focus: a modal never blocks inspection.
+        if self.focus == Focus::Question
+            && !self.questions.is_empty()
+            && key.modifiers == KeyModifiers::SHIFT
+            && matches!(key.code, KeyCode::PageUp | KeyCode::PageDown)
+        {
+            let (_, _, height) = self.question_viewport.get();
+            let page = i16::try_from(height.saturating_sub(1).max(1)).unwrap_or(i16::MAX);
+            self.scroll_question(if key.code == KeyCode::PageUp {
+                -page
+            } else {
+                page
+            });
+            return None;
+        }
+        // Unmodified paging scrolls the transcript in every focus.
         match key.code {
             KeyCode::PageUp => {
                 self.scroll = self.scroll.saturating_add(10);
@@ -532,7 +866,7 @@ impl Model {
     }
 
     /// Cycle keyboard focus through the open surfaces: input, the workflows
-    /// panel when open, the question popup while a question waits.
+    /// pane when open, the question pane while a question waits.
     fn cycle_focus(&mut self, backwards: bool) {
         let mut surfaces = vec![Focus::Input];
         if self.workflows.open {
@@ -552,27 +886,57 @@ impl Model {
         self.focus = surfaces[next];
     }
 
+    fn scroll_question(&mut self, delta: i16) {
+        let (visible, max, _) = self.question_viewport.get();
+        let offset = self.question_scroll.unwrap_or(visible).min(max);
+        self.question_scroll = Some(offset.saturating_add_signed(delta).min(max));
+    }
+
     fn on_question_key(&mut self, key: KeyEvent) -> Option<Action> {
-        let options = self.questions[0].options.as_ref().map_or(0, Vec::len);
+        let question = &self.questions[0];
+        let options = question.options.as_ref().map_or(0, Vec::len);
+        if self.question_answer.is_empty()
+            && key.modifiers.is_empty()
+            && let KeyCode::Char(digit @ '1'..='9') = key.code
+            && let Some(answer) = question
+                .options
+                .as_ref()
+                .and_then(|options| options.get((digit as usize) - ('1' as usize)))
+        {
+            let request_id = question.request_id.clone();
+            let answer = answer.clone();
+            self.remove_question(&request_id);
+            return Some(Action::Answer { request_id, answer });
+        }
         match key.code {
-            KeyCode::Up => self.option_cursor = self.option_cursor.saturating_sub(1),
-            KeyCode::Down if self.option_cursor + 1 < options => self.option_cursor += 1,
+            KeyCode::Up if options == 0 => self.scroll_question(-1),
+            KeyCode::Down if options == 0 => self.scroll_question(1),
+            KeyCode::Up if self.option_cursor > 0 => {
+                self.option_cursor -= 1;
+                self.question_scroll = None;
+            }
+            KeyCode::Down if self.option_cursor + 1 < options => {
+                self.option_cursor += 1;
+                self.question_scroll = None;
+            }
             KeyCode::Backspace => {
-                self.input.pop();
+                if self.question_answer.pop().is_some() {
+                    self.question_scroll = None;
+                }
             }
             KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
-                self.input.push(c);
+                self.question_answer.push(c);
+                self.question_scroll = None;
             }
             KeyCode::Enter => {
                 let question = &self.questions[0];
-                let answer = if self.input.trim().is_empty() {
+                let answer = if self.question_answer.trim().is_empty() {
                     question.options.as_ref()?.get(self.option_cursor)?.clone()
                 } else {
-                    self.input.trim().to_string()
+                    self.question_answer.trim().to_string()
                 };
                 let request_id = question.request_id.clone();
                 self.remove_question(&request_id);
-                self.input.clear();
                 return Some(Action::Answer { request_id, answer });
             }
             _ => {}
@@ -708,6 +1072,15 @@ impl Model {
         }
     }
 
+    pub(crate) fn command_diagnostic(&mut self, text: String) {
+        if let Some(session) = self.current() {
+            let native_ref = session.native_ref.clone();
+            self.push(&native_ref, EntryKind::Failure, &text);
+            self.scroll = 0;
+        }
+        self.notice = Some(text);
+    }
+
     fn submit(&mut self) -> Option<Action> {
         let line = std::mem::take(&mut self.input);
         let line = line.trim();
@@ -716,7 +1089,11 @@ impl Model {
         }
         self.notice = None;
         if let Some(command) = line.strip_prefix('/') {
-            return self.command(command);
+            let action = self.command(command);
+            if let Some(diagnostic) = self.notice.take() {
+                self.command_diagnostic(diagnostic);
+            }
+            return action;
         }
         let Some(session) = self.current() else {
             self.notice = Some("No Session yet: /new creates one".to_string());
@@ -749,7 +1126,11 @@ impl Model {
                 None
             }
             ("help", []) => {
-                self.notice = Some(HELP.to_string());
+                let session_ref = self
+                    .current()
+                    .map_or_else(String::new, |session| session.native_ref.clone());
+                self.push(&session_ref, EntryKind::Card, HELP);
+                self.scroll = 0;
                 None
             }
             ("new", []) => Some(Action::CreateSession {
@@ -801,7 +1182,7 @@ impl Model {
             ("effort", [level]) => {
                 let Ok(effort) = ReasoningEffort::deserialize(Value::from(*level)) else {
                     self.notice = Some(format!(
-                        "Unknown effort {level}: none|minimal|low|medium|high|xhigh|max"
+                        "Unknown effort {level}: none | minimal | low | medium | high | xhigh | max"
                     ));
                     return None;
                 };
@@ -829,6 +1210,7 @@ impl Model {
                     return None;
                 };
                 self.visibility.set_mode(category, mode);
+                self.invalidate_transcript();
                 Some(Action::SetVisibility(category, mode))
             }
             _ => {
@@ -884,6 +1266,31 @@ pub fn html_to_text(html: &str) -> String {
         .replace("&amp;", "&")
         .trim()
         .to_string()
+}
+
+fn trim_transcript(entries: &mut Vec<Entry>) {
+    fn bytes(entry: &Entry) -> usize {
+        entry.text.len()
+            + entry.tool.as_ref().map_or(0, |tool| {
+                tool.call_id.len()
+                    + tool.name.len()
+                    + tool.input.len()
+                    + tool.display_argument.len()
+                    + tool.output.len()
+                    + tool.digest.bytes()
+                    + tool.error.as_ref().map_or(0, String::len)
+            })
+    }
+    let mut total: usize = entries.iter().map(bytes).sum();
+    let mut drop_count = 0;
+    for entry in entries.iter().take(entries.len().saturating_sub(1)) {
+        if total <= MAX_TRANSCRIPT_BYTES {
+            break;
+        }
+        total -= bytes(entry);
+        drop_count += 1;
+    }
+    entries.drain(..drop_count);
 }
 
 #[cfg(test)]
@@ -1055,15 +1462,28 @@ mod tests {
     }
 
     #[test]
+    fn refresh_gate_watches_open_pane_or_active_run() {
+        let mut model = with_sessions(&[("a", "idle")]);
+        assert!(!model.watching_workflows());
+        model.workflows.open = true;
+        assert!(model.watching_workflows());
+        model.workflows.open = false;
+        for status in ["running", "paused", "done"] {
+            model.set_workflow_runs(vec![wf_run("r1", "triage", status, 1)]);
+            assert_eq!(model.watching_workflows(), status != "done");
+        }
+    }
+
+    #[test]
     fn progress_line_shows_only_active_runs() {
         let mut model = with_sessions(&[("a", "idle")]);
-        assert!(model.workflow_progress_line().is_none());
+        assert!(model.workflow_progress().is_none());
         model.set_workflow_runs(vec![wf_run("r1", "triage", "done", 1)]);
-        assert!(model.workflow_progress_line().is_none());
+        assert!(model.workflow_progress().is_none());
         model.set_workflow_runs(vec![wf_run("r1", "triage", "running", 2)]);
-        let line = model.workflow_progress_line().unwrap();
-        assert!(line.contains("triage"), "{line}");
-        assert!(line.contains("0/2"), "{line}");
+        let (progress, name) = model.workflow_progress().unwrap();
+        assert_eq!(name, "triage");
+        assert_eq!(progress, "running · 0/2 agents");
     }
 
     #[test]
@@ -1183,6 +1603,27 @@ mod tests {
             Some(Action::Answer {
                 request_id: "q2".into(),
                 answer: "because".into()
+            })
+        );
+    }
+
+    #[test]
+    fn digit_selects_the_corresponding_question_option() {
+        let mut model = with_sessions(&[("a", "waitingForInput")]);
+        model.apply_event(
+            "tool.question",
+            &json!({
+                "requestId": "q1", "sessionRef": "n-a", "question": "Pick", "options": ["x", "y"]
+            }),
+        );
+        let answer = model
+            .on_key(key(KeyCode::Char('2')))
+            .or_else(|| model.on_key(key(KeyCode::Enter)));
+        assert_eq!(
+            answer,
+            Some(Action::Answer {
+                request_id: "q1".into(),
+                answer: "y".into()
             })
         );
     }

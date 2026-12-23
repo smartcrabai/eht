@@ -435,7 +435,7 @@ pub(crate) struct AgentControl {
 const AGENT_RESULT_CAP: usize = 32 * 1024;
 
 /// One tool call of an agent, shown in the agent detail.
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct WorkflowToolCallView {
     /// The tool name.
     pub name: String,
@@ -444,7 +444,7 @@ pub struct WorkflowToolCallView {
 }
 
 /// One agent row of the `/workflows` view.
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct WorkflowAgentView {
     /// Dispatch order within the run.
     pub seq: usize,
@@ -510,7 +510,7 @@ impl WorkflowAgentEntry {
 }
 
 /// One run row of the `/workflows` view.
-#[derive(Clone, Debug, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct WorkflowRunView {
     /// The run id.
     pub id: String,
@@ -2002,17 +2002,19 @@ mod tests {
         // Exact, timing-free ordering: the leader flips a shared flag right
         // before its first output; the follower snapshots the flag when its
         // own turn starts. Without the stagger hold the follower dispatches
-        // immediately, long before the leader's 300ms output.
+        // immediately, long before the leader's 300ms output. The leader is
+        // the agent that arrives first, whichever thread that is.
         use std::sync::atomic::AtomicBool;
         let output_began = Arc::new(AtomicBool::new(false));
         let output_began2 = Arc::clone(&output_began);
+        let started = AtomicUsize::new(0);
         let follower_saw_output = Arc::new(AtomicBool::new(true));
         let follower_saw_output2 = Arc::clone(&follower_saw_output);
         let context = WorkflowContext {
             workspace: PathBuf::from("/tmp"),
             state_dir: tempfile::tempdir().unwrap().keep(),
-            run_agent: Arc::new(move |prompt, _model, _stall, _cancelled, observer| {
-                if prompt.contains("leader") {
+            run_agent: Arc::new(move |_prompt, _model, _stall, _cancelled, observer| {
+                if started.fetch_add(1, Ordering::Relaxed) == 0 {
                     std::thread::sleep(Duration::from_millis(300));
                     output_began2.store(true, Ordering::Relaxed);
                     observer(crate::subagent::ChildObservation::OutputBegan);
@@ -2028,7 +2030,7 @@ mod tests {
             limits: WorkflowLimits::default(),
         };
         let script = format!(
-            "{META}\nconst rs = await parallel([\n  () => agent('leader x', {{ model: 'm1' }}),\n  () => agent('follower x', {{ model: 'm1' }}),\n]);\nreturn rs.length;"
+            "{META}\nconst rs = await parallel([\n  () => agent('one', {{ model: 'm1' }}),\n  () => agent('two', {{ model: 'm1' }}),\n]);\nreturn rs.length;"
         );
         let report = run(&script, context).unwrap();
         assert!(report.outcome.contains('2'), "{}", report.outcome);

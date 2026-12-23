@@ -1,6 +1,11 @@
 //! Projection of SDK API events into EHT's stable UI stream contract.
 
+pub(crate) mod digest;
+
 use std::collections::HashMap;
+use std::time::Instant;
+
+use serde::{Deserialize, Serialize};
 
 use jcode_sdk::ApiEvent;
 use serde_json::Value;
@@ -12,6 +17,167 @@ pub const MAX_TEXT_BYTES: usize = 512 * 1024;
 const MAX_TOOL_DETAIL_BYTES: usize = 2 * 1024;
 const ANONYMOUS_MESSAGE: &str = "";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum ToolState {
+    Running,
+    Done,
+    Failed,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ToolBlock {
+    pub call_id: String,
+    pub name: String,
+    pub input: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub display_argument: String,
+    pub output: String,
+    /// What a collapsed block shows of the whole output.
+    #[serde(default)]
+    pub digest: Box<digest::OutputDigest>,
+    pub error: Option<String>,
+    pub state: ToolState,
+    #[serde(skip, default = "Instant::now")]
+    pub(crate) started: Instant,
+    pub elapsed_ms: Option<u64>,
+}
+
+impl ToolBlock {
+    pub(crate) fn new(call_id: String, name: String) -> Self {
+        Self {
+            call_id,
+            name,
+            input: String::new(),
+            display_argument: String::new(),
+            output: String::new(),
+            digest: Box::default(),
+            error: None,
+            state: ToolState::Running,
+            started: Instant::now(),
+            elapsed_ms: None,
+        }
+    }
+
+    pub(crate) fn finish(&mut self, error: Option<&str>) {
+        self.digest.finish(self.edits_files());
+        self.error = error.map(bounded_detail);
+        self.state = if self.error.is_some() {
+            ToolState::Failed
+        } else {
+            ToolState::Done
+        };
+        self.elapsed_ms = Some(self.millis());
+    }
+
+    pub(crate) fn millis(&self) -> u64 {
+        self.elapsed_ms.unwrap_or_else(|| {
+            u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX)
+        })
+    }
+
+    pub(crate) fn set_custom_input(&mut self, input: &Value) {
+        self.input = bounded_detail(&input.to_string());
+        self.display_argument = TOOL_ARGUMENT_KEYS
+            .iter()
+            .find_map(|key| input[*key].as_str())
+            .map_or_else(String::new, bounded_detail);
+    }
+
+    pub(crate) fn edits_files(&self) -> bool {
+        matches!(
+            self.name.as_str(),
+            "edit" | "multiedit" | "write" | "replace" | "patch" | "apply_patch"
+        )
+    }
+
+    pub(crate) fn append_output(&mut self, text: &str) {
+        self.digest.push(text);
+        append_bounded(&mut self.output, text, MAX_TOOL_DETAIL_BYTES);
+    }
+}
+
+const TOOL_ARGUMENT_KEYS: [&str; 4] = ["command", "path", "file_path", "task"];
+
+/// Finds the argument to display in a tool input that arrives in pieces. Each
+/// byte is looked at once, because inputs can be large and pieces tiny.
+#[derive(Debug, Default)]
+struct ArgumentScanner {
+    depth: usize,
+    in_string: bool,
+    escaped: bool,
+    /// Whether a `:` came since the last `,` of the outer object.
+    after_colon: bool,
+    /// Which of [`TOOL_ARGUMENT_KEYS`] the value belongs to.
+    key: Option<usize>,
+    /// The outer key or wanted value being read, still escaped.
+    raw: String,
+    values: [Option<String>; TOOL_ARGUMENT_KEYS.len()],
+}
+
+impl ArgumentScanner {
+    fn push(&mut self, delta: &str) {
+        for c in delta.chars() {
+            if self.in_string {
+                if c == '"' && !self.escaped {
+                    self.in_string = false;
+                    self.close_string();
+                    continue;
+                }
+                self.escaped = c == '\\' && !self.escaped;
+                let wanted = self.depth == 1 && (!self.after_colon || self.key.is_some());
+                if wanted && self.raw.len() < MAX_TEXT_BYTES {
+                    self.raw.push(c);
+                }
+                continue;
+            }
+            match c {
+                '"' => {
+                    self.in_string = true;
+                    self.raw.clear();
+                }
+                '{' | '[' => self.depth += 1,
+                '}' | ']' => self.depth = self.depth.saturating_sub(1),
+                ':' if self.depth == 1 => self.after_colon = true,
+                ',' if self.depth == 1 => {
+                    self.after_colon = false;
+                    self.key = None;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn close_string(&mut self) {
+        if self.depth != 1 {
+            return;
+        }
+        let text = serde_json::from_str::<String>(&format!("\"{}\"", self.raw)).ok();
+        if !self.after_colon {
+            self.key = TOOL_ARGUMENT_KEYS
+                .iter()
+                .position(|key| text.as_deref() == Some(key));
+        } else if let Some(key) = self.key {
+            self.values[key] = text.as_deref().map(bounded_detail);
+        }
+    }
+
+    fn argument(&self) -> &str {
+        self.values.iter().flatten().next().map_or("", |text| text)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TokenUsage {
+    pub input: u64,
+    pub output: u64,
+    pub cache_read_input: Option<u64>,
+    pub cache_creation_input: Option<u64>,
+    pub effective_budget: Option<usize>,
+}
+
 /// One unit of progress for the UI, in emission order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StreamChunk {
@@ -20,6 +186,8 @@ pub enum StreamChunk {
         category: VisibilityCategory,
         text: String,
     },
+    Tool(ToolBlock),
+    Usage(TokenUsage),
     /// A session-scoped custom tool invocation that EHT must execute.
     ToolCall {
         session_id: String,
@@ -43,10 +211,18 @@ pub struct TurnAccumulator {
     message_indices: HashMap<String, usize>,
     text_bytes: usize,
     terminal: bool,
+    tools: HashMap<String, ToolBlock>,
+    /// Scanners of the running tools' inputs by call id.
+    arguments: HashMap<String, ArgumentScanner>,
+    last_started: Option<String>,
 }
 
 impl TurnAccumulator {
     /// Apply an SDK event and return its UI-facing contribution, if any.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keeps the SDK event projection in one match"
+    )]
     pub fn push(&mut self, event: ApiEvent) -> Option<StreamChunk> {
         if self.terminal {
             return None;
@@ -78,21 +254,65 @@ impl TurnAccumulator {
             ApiEvent::ReasoningDelta { text, .. } => {
                 non_empty(text).map(|text| delta(VisibilityCategory::Thought, text))
             }
-            ApiEvent::ToolStart { name, .. } | ApiEvent::ToolExec { name, .. } => {
-                non_empty(name).map(|text| delta(VisibilityCategory::ToolCall, text))
+            ApiEvent::ToolStart { call_id, name, .. } => {
+                self.last_started = Some(call_id.clone());
+                Some(StreamChunk::Tool(self.tool(call_id, name).clone()))
             }
-            ApiEvent::ToolInputDelta { delta: text, .. } => {
-                non_empty(text).map(|text| delta(VisibilityCategory::ToolCall, text))
+            ApiEvent::ToolExec { call_id, name, .. } => {
+                Some(StreamChunk::Tool(self.tool(call_id, name).clone()))
+            }
+            ApiEvent::ToolInputDelta { call_id, delta, .. } => {
+                let call_id = if call_id.is_empty() {
+                    self.last_started.clone()?
+                } else {
+                    call_id
+                };
+                let scanner = self.arguments.entry(call_id.clone()).or_default();
+                scanner.push(&delta);
+                let argument = scanner.argument().to_string();
+                let tool = self.tool(call_id, String::new());
+                append_bounded(&mut tool.input, &delta, MAX_TOOL_DETAIL_BYTES);
+                // Only the argument is displayed, and most pieces leave it be.
+                let changed = tool.display_argument != argument;
+                tool.display_argument = argument;
+                (changed && !tool.name.is_empty()).then(|| StreamChunk::Tool(tool.clone()))
+            }
+            ApiEvent::ToolOutputDelta { call_id, delta, .. } => {
+                let tool = self.tool(call_id, String::new());
+                tool.append_output(&delta);
+                (!tool.name.is_empty()).then(|| StreamChunk::Tool(tool.clone()))
             }
             ApiEvent::ToolDone {
+                call_id,
                 name,
                 output,
                 error,
                 ..
-            } => Some(delta(
-                VisibilityCategory::ToolCall,
-                render_tool_done(&name, &output, error.as_deref()),
-            )),
+            } => {
+                self.arguments.remove(&call_id);
+                let mut tool = self
+                    .tools
+                    .remove(&call_id)
+                    .unwrap_or_else(|| ToolBlock::new(call_id, name.clone()));
+                tool.name = name;
+                tool.append_output(&output);
+                tool.finish(error.as_deref());
+                Some(StreamChunk::Tool(tool))
+            }
+            ApiEvent::TokenUsage {
+                input,
+                output,
+                cache_read_input,
+                cache_creation_input,
+                effective_budget,
+                ..
+            } => Some(StreamChunk::Usage(TokenUsage {
+                input,
+                output,
+                cache_read_input,
+                cache_creation_input,
+                effective_budget,
+            })),
             ApiEvent::ToolCall {
                 session_id,
                 call_id,
@@ -121,6 +341,17 @@ impl TurnAccumulator {
             }
             _ => None,
         }
+    }
+
+    fn tool(&mut self, call_id: String, name: String) -> &mut ToolBlock {
+        let tool = self
+            .tools
+            .entry(call_id.clone())
+            .or_insert_with(|| ToolBlock::new(call_id, String::new()));
+        if !name.is_empty() {
+            tool.name = name;
+        }
+        tool
     }
 
     fn message_index(&mut self, message_id: Option<&str>) -> usize {
@@ -166,30 +397,23 @@ fn non_empty(text: String) -> Option<String> {
     (!text.is_empty()).then_some(text)
 }
 
-fn render_tool_done(name: &str, output: &str, error: Option<&str>) -> String {
-    let detail = error
-        .filter(|value| !value.is_empty())
-        .or(if output.is_empty() {
-            None
-        } else {
-            Some(output)
-        });
-    match detail {
-        Some(detail) => format!("{name}: {}", one_line(detail)),
-        None => name.to_string(),
-    }
+fn bounded_detail(text: &str) -> String {
+    let mut output = String::new();
+    append_bounded(&mut output, text, MAX_TOOL_DETAIL_BYTES);
+    output
 }
 
-fn one_line(text: &str) -> String {
-    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if flat.len() <= MAX_TOOL_DETAIL_BYTES {
-        return flat;
+fn append_bounded(output: &mut String, text: &str, limit: usize) {
+    if output.len() > limit {
+        return;
     }
-    let mut end = MAX_TOOL_DETAIL_BYTES;
-    while !flat.is_char_boundary(end) {
-        end -= 1;
+    let available = limit - output.len();
+    if text.len() <= available {
+        output.push_str(text);
+    } else {
+        output.push_str(&text[..text.floor_char_boundary(available)]);
+        output.push('…');
     }
-    format!("{}…", &flat[..end])
 }
 
 #[cfg(test)]
@@ -197,6 +421,38 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn tool_arguments_respect_json_boundaries_and_key_precedence() {
+        for (input, expected) in [
+            (
+                r#"{"metadata":{"command":"ignored"},"path":"a\u0020b","task":"unfinished"#,
+                "a b",
+            ),
+            (
+                r#"{"file_path":"other","path":"local","command":"pwd""#,
+                "pwd",
+            ),
+            (
+                r#"{"content":"\"path\":\"no\"\\","n":[1,{"path":"no"}],"path":"say \"日本\"""#,
+                "say \"日本\"",
+            ),
+            (r#"{"task": 1, "path""#, ""),
+        ] {
+            let mut whole = ArgumentScanner::default();
+            whole.push(input);
+            assert_eq!(whole.argument(), expected);
+            let mut pieces = ArgumentScanner::default();
+            for c in input.chars() {
+                pieces.push(c.encode_utf8(&mut [0; 4]));
+            }
+            assert_eq!(pieces.argument(), expected, "one character at a time");
+        }
+        let mut custom = ToolBlock::new("custom".into(), "eht_subagent".into());
+        custom.set_custom_input(&serde_json::json!({"task": "review the plan"}));
+        custom.finish(None);
+        assert_eq!(custom.display_argument, "review the plan");
+    }
 
     #[test]
     fn sdk_text_events_replace_the_accumulated_message_and_finish_once() {
@@ -235,15 +491,40 @@ mod tests {
     }
 
     #[test]
-    fn tool_result_details_are_bounded_single_line_text() {
-        assert_eq!(
-            render_tool_done("bash", "line one\nline two", None),
-            "bash: line one line two"
-        );
+    fn a_large_streamed_input_costs_no_more_than_its_size() {
+        let mut turn = TurnAccumulator::default();
+        turn.push(ApiEvent::ToolStart {
+            session_id: "s".into(),
+            call_id: "write".into(),
+            name: "write".into(),
+        });
+        let content = "some file text\\n".repeat(16 * 1024);
+        let input = format!(r#"{{"path":"notes.txt","content":"{content}"}}"#);
+        let begin = Instant::now();
+        let mut emitted = 0;
+        let mut shown = Vec::new();
+        for delta in input.as_bytes().chunks(16) {
+            let chunk = turn.push(ApiEvent::ToolInputDelta {
+                session_id: "s".into(),
+                call_id: "write".into(),
+                delta: String::from_utf8(delta.to_vec()).unwrap(),
+            });
+            if let Some(StreamChunk::Tool(tool)) = chunk {
+                emitted += serde_json::to_string(&tool).unwrap().len();
+                shown.push(tool.display_argument);
+            }
+            assert!(emitted < input.len(), "emitted {emitted} bytes so far");
+            assert!(begin.elapsed().as_secs() < 5, "took too long");
+        }
+        assert_eq!(shown, ["notes.txt"]);
+    }
+
+    #[test]
+    fn tool_result_details_are_bounded() {
         let long = "x".repeat(MAX_TOOL_DETAIL_BYTES + 1);
         assert_eq!(
-            render_tool_done("bash", &long, None).len(),
-            "bash: ".len() + MAX_TOOL_DETAIL_BYTES + "…".len()
+            bounded_detail(&long).len(),
+            MAX_TOOL_DETAIL_BYTES + "…".len()
         );
     }
 }

@@ -10,6 +10,9 @@ use std::time::Duration;
 use jcode_sdk::{JcodeClient, ToolConfiguration};
 use serde_json::json;
 
+#[cfg(unix)]
+const ALLOY_APPROVAL_CALL: &str = "alloy-approval-call";
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
@@ -45,6 +48,8 @@ pub struct FakeHarnessState {
     pub ignore_cancel_reply: bool,
     /// Skill-run prompts seen.
     pub skill_prompts: usize,
+    /// Optional provider label replacing the default runtime info label.
+    pub runtime_provider: Option<String>,
     /// Models set per session.
     pub models_set: Vec<String>,
 }
@@ -217,7 +222,12 @@ impl FakeHarness {
                                 frame.id,
                                 ApiEvent::RuntimeInfo {
                                     session_id,
-                                    provider: Some("Anthropic API".to_string()),
+                                    provider: Some(
+                                        lock(&server_state)
+                                            .runtime_provider
+                                            .clone()
+                                            .unwrap_or_else(|| "Anthropic API".to_string()),
+                                    ),
                                     model: Some("gpt-4.1-mini".to_string()),
                                     reasoning_effort: None,
                                     auth_method: None,
@@ -252,6 +262,32 @@ impl FakeHarness {
                             } => {
                                 lock(&server_state).sent_sessions.push(session_id.clone());
                                 match content.as_str() {
+                                    "render-compact" | "render-diff" | "render-stop"
+                                    | "render-usage" | "render-no-budget" => {
+                                        for event in rendering_scenario(&session_id, &content) {
+                                            api::write_frame(
+                                                &mut *lock(&writer),
+                                                &ServerFrame::event(event),
+                                            )
+                                            .unwrap();
+                                        }
+                                    }
+                                    "render-tools" => {
+                                        for event in rendering_events(&session_id) {
+                                            api::write_frame(
+                                                &mut *lock(&writer),
+                                                &ServerFrame::event(event),
+                                            )
+                                            .unwrap();
+                                        }
+                                    }
+                                    "render-alloy-approval" => {
+                                        api::write_frame(
+                                            &mut *lock(&writer),
+                                            &ServerFrame::event(alloy_approval_event(&session_id)),
+                                        )
+                                        .unwrap();
+                                    }
                                     "disconnect" => {
                                         reply(&mut *lock(&writer), frame.id, ApiEvent::Ok);
                                         let _ = lock(&writer).shutdown(std::net::Shutdown::Both);
@@ -494,6 +530,23 @@ impl FakeHarness {
                                 output,
                                 error,
                             } => {
+                                let (name, response) = if call_id == ALLOY_APPROVAL_CALL {
+                                    eprintln!("Alloy approval fixture received ToolResult");
+                                    let approved = error.is_none()
+                                        && serde_json::from_str::<serde_json::Value>(&output)
+                                            .is_ok_and(|receipt| receipt["approved"] == true);
+                                    let response = if approved {
+                                        "Alloy approval received".to_string()
+                                    } else {
+                                        format!(
+                                            "Alloy approval failed: {}",
+                                            error.as_deref().unwrap_or(&output)
+                                        )
+                                    };
+                                    ("eht_spec", response)
+                                } else {
+                                    ("eht_question", "answered".to_string())
+                                };
                                 lock(&server_state).tool_results.push((
                                     call_id.clone(),
                                     output.clone(),
@@ -505,7 +558,7 @@ impl FakeHarness {
                                     &ServerFrame::event(ApiEvent::ToolDone {
                                         session_id: session_id.clone(),
                                         call_id,
-                                        name: "eht_question".to_string(),
+                                        name: name.to_string(),
                                         output,
                                         error,
                                     }),
@@ -515,7 +568,7 @@ impl FakeHarness {
                                     &mut *lock(&writer),
                                     &ServerFrame::event(ApiEvent::TextDelta {
                                         session_id: session_id.clone(),
-                                        text: "answered".to_string(),
+                                        text: response,
                                         message_id: Some("message-1".to_string()),
                                     }),
                                 )
@@ -604,4 +657,208 @@ impl Drop for FakeHarness {
             let _ = server.join();
         }
     }
+}
+
+/// Long enough that the source cannot share a single viewport with its controls.
+#[cfg(unix)]
+fn alloy_approval_event(session: &str) -> jcode_sdk::ApiEvent {
+    use std::fmt::Write as _;
+
+    let mut source = String::from("module approval_probe\n\nsig Probe {}\n");
+    for line in 1..=48 {
+        writeln!(source, "// Alloy source row {line:02}").unwrap();
+    }
+    source.push_str("\nrun { some Probe } for 3\n");
+    jcode_sdk::ApiEvent::ToolCall {
+        session_id: session.into(),
+        call_id: ALLOY_APPROVAL_CALL.into(),
+        name: "eht_spec".into(),
+        input: json!({
+            "language": "alloy",
+            "source": source,
+            "summary": "Long Alloy approval probe",
+        }),
+    }
+}
+
+/// Deterministic wire fixture for the rendering regression and the PTY test.
+#[cfg(unix)]
+fn rendering_events(session: &str) -> Vec<jcode_sdk::ApiEvent> {
+    use jcode_sdk::ApiEvent;
+
+    let start = |id: &str| ApiEvent::ToolStart {
+        session_id: session.into(),
+        call_id: id.into(),
+        name: "edit".into(),
+    };
+    let arg = |id: &str, delta: &str| ApiEvent::ToolInputDelta {
+        session_id: session.into(),
+        call_id: id.into(),
+        delta: delta.into(),
+    };
+    let done = |id: &str, output: &str| ApiEvent::ToolDone {
+        session_id: session.into(),
+        call_id: id.into(),
+        name: "edit".into(),
+        output: output.into(),
+        error: None,
+    };
+    vec![
+        start("first"),
+        arg("first", r#"{"path":"alpha"#),
+        start("second"),
+        arg("second", r#"{"path":"beta"#),
+        arg("first", r#".txt"}"#),
+        arg("second", r#".txt"}"#),
+        ApiEvent::ToolExec {
+            session_id: session.into(),
+            call_id: "first".into(),
+            name: "edit".into(),
+        },
+        ApiEvent::TextDelta {
+            session_id: session.into(),
+            text: "applying changes".into(),
+            message_id: Some("render-text".into()),
+        },
+        done("second", "beta-result\nbeta-detail"),
+        done("first", "alpha-result\nalpha-detail"),
+        ApiEvent::TurnDone {
+            session_id: session.into(),
+            success: Some(true),
+            stop_reason: None,
+            pending_soft_interrupts: None,
+        },
+    ]
+}
+
+/// A listing, an edit and a command with the output shapes of jcode's tools.
+/// The turn stays open while the command runs.
+#[cfg(unix)]
+fn compact_events(session: &str) -> Vec<jcode_sdk::ApiEvent> {
+    use jcode_sdk::ApiEvent;
+
+    let start = |id: &str, input: &str| {
+        [
+            ApiEvent::ToolStart {
+                session_id: session.into(),
+                call_id: id.into(),
+                name: id.into(),
+            },
+            ApiEvent::ToolInputDelta {
+                session_id: session.into(),
+                call_id: id.into(),
+                delta: input.into(),
+            },
+        ]
+    };
+    let done = |id: &str, output: &str| ApiEvent::ToolDone {
+        session_id: session.into(),
+        call_id: id.into(),
+        name: id.into(),
+        output: output.into(),
+        error: None,
+    };
+    let text = |text: &str| ApiEvent::TextDelta {
+        session_id: session.into(),
+        text: text.into(),
+        message_id: Some(text.into()),
+    };
+    let mut events = vec![text("I will look at the greeting first.")];
+    events.extend(start("read", r#"{"file_path":"src/greet.rs"}"#));
+    events.push(done(
+        "read",
+        "    1\tfn greet() {\n    2\t    println!(\"hello\");\n    3\t}\n",
+    ));
+    events.extend(start("edit", r#"{"file_path":"src/greet.rs"}"#));
+    events.push(done(
+        "edit",
+        concat!(
+            "Edited src/greet.rs: replaced 1 occurrence(s)\n",
+            "2-     println!(\"hello\");\n2+     println!(\"good morning\");\n\n",
+            "Context after edit (lines 1-3):\n   1│ fn greet() {\n\n",
+            "File diff:\n```diff\n--- a/src/greet.rs\n+++ b/src/greet.rs\n",
+            "@@ -1,3 +1,3 @@\n fn greet() {\n-    println!(\"hello\");\n",
+            "+    println!(\"good morning\");\n }\n```\n"
+        ),
+    ));
+    events.push(text("The greeting is changed. Now the tests."));
+    events.extend(start("bash", r#"{"command":"cargo test"}"#));
+    events.push(ApiEvent::ToolOutputDelta {
+        session_id: session.into(),
+        call_id: "bash".into(),
+        delta: concat!(
+            "test case_1 ... ok\ntest case_2 ... ok\ntest case_3 ... ok\ntest case_4 ... ok\n",
+            "test case_5 ... ok\ntest case_6 ... ok\ntest case_7 ... ok\n"
+        )
+        .into(),
+    });
+    events
+}
+
+#[cfg(unix)]
+fn rendering_scenario(session: &str, prompt: &str) -> Vec<jcode_sdk::ApiEvent> {
+    use jcode_sdk::ApiEvent;
+
+    if prompt == "render-stop" {
+        return vec![ApiEvent::TurnStopped {
+            session_id: session.into(),
+            reason: jcode_sdk::api::TurnStopReason::Failure,
+            message: "provider rejected request".into(),
+            provider_stop_reason: None,
+        }];
+    }
+    if prompt == "render-compact" {
+        return compact_events(session);
+    }
+    let mut events = if prompt == "render-diff" {
+        vec![
+            ApiEvent::ToolStart {
+                session_id: session.into(),
+                call_id: "edit-1".into(),
+                name: "edit".into(),
+            },
+            ApiEvent::ToolInputDelta {
+                session_id: session.into(),
+                call_id: "edit-1".into(),
+                delta: r#"{"path":"probe.txt"}"#.into(),
+            },
+            ApiEvent::ToolDone {
+                session_id: session.into(),
+                call_id: "edit-1".into(),
+                name: "edit".into(),
+                output: concat!(
+                    "Edited probe.txt: replaced 1 occurrence(s)\n",
+                    "1- old sentence\n1+ new sentence\n\n",
+                    "Context after edit (lines 1-1):\n   1│ new sentence\n\n",
+                    "File diff:\n```diff\n--- a/probe.txt\n+++ b/probe.txt\n",
+                    "@@ -1 +1 @@\n-old sentence\n+new sentence\n```\n"
+                )
+                .into(),
+                error: None,
+            },
+        ]
+    } else {
+        vec![
+            ApiEvent::TokenUsage {
+                session_id: session.into(),
+                input: 3_000,
+                output: 0,
+                cache_read_input: Some(1_000),
+                cache_creation_input: Some(500),
+                effective_budget: (prompt == "render-usage").then_some(10_000),
+            },
+            ApiEvent::TextDelta {
+                session_id: session.into(),
+                text: "usage checkpoint".into(),
+                message_id: None,
+            },
+        ]
+    };
+    events.push(ApiEvent::TurnDone {
+        session_id: session.into(),
+        success: Some(true),
+        stop_reason: None,
+        pending_soft_interrupts: None,
+    });
+    events
 }

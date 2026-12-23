@@ -9,7 +9,7 @@ pub mod view;
 
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use ratatui::DefaultTerminal;
@@ -44,7 +44,7 @@ fn is_executable(path: &std::path::Path) -> bool {
 }
 
 /// Open `url` in a split terminal-browser pane; failures are silent because
-/// the TUI popup remains the working fallback.
+/// the bottom dock remains the working fallback.
 fn spawn_browser(url: &str) {
     if !browser_available() {
         return;
@@ -62,6 +62,7 @@ fn spawn_browser(url: &str) {
 type Frame = (String, Value);
 
 const TICK: Duration = Duration::from_millis(50);
+const SPINNER_TICK: Duration = Duration::from_millis(100);
 
 /// Forwards `EhtApp` push events to the UI thread.
 pub struct ChannelSink(Sender<Frame>);
@@ -94,6 +95,18 @@ pub enum Startup {
     ListAndExit,
 }
 
+/// `$HOME` as it is set, and with symbolic links resolved.
+fn home_names() -> Vec<std::path::PathBuf> {
+    let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) else {
+        return Vec::new();
+    };
+    let resolved = home.canonicalize().ok();
+    std::iter::once(home)
+        .chain(resolved)
+        .filter(|home| home.is_absolute() && home.parent().is_some())
+        .collect()
+}
+
 /// Run the UI until the user quits. The terminal is restored on every exit
 /// path, including errors.
 ///
@@ -108,6 +121,10 @@ pub fn run(
     rx: &Receiver<Frame>,
 ) -> Result<()> {
     let mut model = Model::new(workspace.clone(), app.visibility());
+    model.home = home_names();
+    if let Startup::Resume(id) = &startup {
+        model.resumed = Some(id.clone());
+    }
     let mut terminal = ratatui::init();
     match startup {
         Startup::New | Startup::Continue => dispatch(
@@ -137,30 +154,39 @@ fn event_loop(
     let mut last_wf_refresh = std::time::Instant::now()
         .checked_sub(std::time::Duration::from_secs(1))
         .unwrap_or_else(std::time::Instant::now);
+    let mut last_spinner_frame = Instant::now();
     while !model.quit {
         while let Ok((name, payload)) = rx.try_recv() {
-            apply_frame(model, &name, &payload);
-            dirty = true;
+            dirty |= apply_frame(model, &name, &payload);
         }
         // Workflow snapshots refresh on a slow tick while the panel is open
         // or a run is active; the clone is small next to a redraw.
-        let wf_watching = model.workflows.open || model.workflow_progress_line().is_some();
+        let wf_watching = model.watching_workflows();
         if wf_watching && last_wf_refresh.elapsed() > std::time::Duration::from_millis(500) {
+            let revision = model.revision;
             model.set_workflow_runs(app.workflow_views());
-            last_wf_refresh = std::time::Instant::now();
-            dirty = true;
+            last_wf_refresh = Instant::now();
+            dirty |= model.revision != revision;
         }
-        if dirty {
+        let spinning = model.working().is_some();
+        if dirty || (spinning && last_spinner_frame.elapsed() >= SPINNER_TICK) {
             terminal.draw(|frame| view::draw(frame, model))?;
+            last_spinner_frame = Instant::now();
             dirty = false;
         }
-        if event::poll(TICK)? {
+        let poll = if spinning {
+            TICK.min(SPINNER_TICK.saturating_sub(last_spinner_frame.elapsed()))
+        } else {
+            TICK
+        };
+        if event::poll(poll)? {
             match event::read()? {
                 Event::Key(key) => {
-                    if let Some(action) = model.on_key(key) {
+                    let (action, changed) = model.handle_key(key);
+                    if let Some(action) = action {
                         dispatch(app, tx, action);
                     }
-                    dirty = true;
+                    dirty |= changed;
                 }
                 Event::Resize(..) => dirty = true,
                 _ => {}
@@ -170,7 +196,7 @@ fn event_loop(
     Ok(())
 }
 
-fn apply_frame(model: &mut Model, name: &str, payload: &Value) {
+fn apply_frame(model: &mut Model, name: &str, payload: &Value) -> bool {
     if name == "tool.question" {
         let is_new = payload
             .get("requestId")
@@ -183,12 +209,29 @@ fn apply_frame(model: &mut Model, name: &str, payload: &Value) {
             spawn_browser(url);
         }
     }
+    let revision = model.revision;
     match name {
-        "tui.notice" => model.notice = payload.as_str().map(str::to_string),
+        "tui.diagnostic" => {
+            if let Some(text) = payload.as_str() {
+                model.command_diagnostic(text.to_string());
+                return true;
+            }
+        }
+        "tui.notice" => {
+            let notice = payload.as_str();
+            if notice != model.notice.as_deref() {
+                model.notice = notice.map(str::to_string);
+                return true;
+            }
+        }
         "tui.workspace" => {
             if let Some(path) = payload.as_str() {
-                model.workspace = path.to_string();
-                model.notice = Some(format!("Opened {path}"));
+                let notice = format!("Opened {path}");
+                if model.workspace != path || model.notice.as_ref() != Some(&notice) {
+                    model.workspace = path.to_string();
+                    model.notice = Some(notice);
+                    return true;
+                }
             }
         }
         "tui.select" => {
@@ -198,6 +241,7 @@ fn apply_frame(model: &mut Model, name: &str, payload: &Value) {
         }
         _ => model.apply_event(name, payload),
     }
+    revision != model.revision
 }
 
 /// Run one action on a worker thread; failures come back as a notice.
@@ -210,7 +254,7 @@ fn dispatch(app: &Arc<EhtApp>, tx: &Sender<Frame>, action: Action) {
             let frame = match execute(&app, action) {
                 Ok(Some(frame)) => frame,
                 Ok(None) => return,
-                Err(error) => ("tui.notice".to_string(), json!(format!("{error:#}"))),
+                Err(error) => ("tui.diagnostic".to_string(), json!(format!("{error:#}"))),
             };
             let _ = tx.send(frame);
         });

@@ -237,7 +237,9 @@ proc workflows_error {screen composer} {
         if {[row_of $rows $text] < 0} { return "missing: $text" }
     }
     set hint "Tab moves focus between this panel and the message box"
-    if {[lsearch -exact [lmap row $rows {string trimright $row}] $hint] < 0} {
+    set trimmed {}
+    foreach row $rows { lappend trimmed [string trimright $row] }
+    if {[lsearch -exact $trimmed $hint] < 0} {
         return "missing or broken focus hint"
     }
     return ""

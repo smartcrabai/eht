@@ -9,6 +9,13 @@ use std::process::Stdio;
 
 use anyhow::{Context, Result, anyhow};
 use jcode_sdk::{ConnectOptions, JcodeClient, LaunchOptions, ensure_runtime};
+#[cfg(unix)]
+use {
+    jcode_sdk::api::{api_socket_path, legacy_socket_path},
+    std::os::unix::{net::UnixStream, process::CommandExt},
+    std::path::Path,
+    std::time::{Duration, Instant},
+};
 
 /// Override for the `jcode` executable, for tests and non-`PATH` installs.
 const BINARY_ENV: &str = "EHT_JCODE_BINARY";
@@ -32,8 +39,58 @@ pub fn binary() -> String {
         .unwrap_or_else(|| DEFAULT_BINARY.to_string())
 }
 
-/// Connect to the user's shared runtime, starting it with the selected binary
-/// only when its API socket is not already available.
+/// Restart whichever half of an earlier runtime stopped answering.
+///
+/// jcode's daemon exits after five idle minutes while its API bridge stays up,
+/// and `ensure_runtime` takes a socket file for a running server, so neither a
+/// dead daemon nor a dead bridge is ever started again. Both take a lock of
+/// their own, so starting one that is in fact alive does not replace it. A
+/// runtime with no socket files is left to `ensure_runtime`.
+#[cfg(unix)]
+fn revive_runtime(
+    api: &Path,
+    daemon: &Path,
+    mut start: impl FnMut(&'static str, &Path) -> Result<()>,
+) -> Result<()> {
+    let answers = |socket: &Path| UnixStream::connect(socket).is_ok();
+    if (api.exists() || daemon.exists()) && !answers(daemon) {
+        start("serve", daemon)?;
+    }
+    if api.exists() && !answers(api) {
+        start("api-bridge", api)?;
+    }
+    Ok(())
+}
+
+/// Spawn `jcode <command>` and wait until `socket` accepts connections. It gets
+/// its own process group: the runtime is shared, so closing this terminal must
+/// not take it down.
+#[cfg(unix)]
+fn start_runtime_half(command: &str, socket: &Path, timeout: Duration) -> Result<()> {
+    std::process::Command::new(binary())
+        .arg(command)
+        .process_group(0)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("could not run `{} {command}`", binary()))?;
+    let deadline = Instant::now() + timeout;
+    while UnixStream::connect(socket).is_err() {
+        if Instant::now() >= deadline {
+            return Err(anyhow!(
+                "`{} {command}` did not start answering at {}",
+                binary(),
+                socket.display()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    Ok(())
+}
+
+/// Connect to the user's shared runtime, starting whatever part of it is not
+/// answering with the selected binary.
 ///
 /// SDK RPCs retain the default finite deadline; EHT carries human waits across
 /// callback continuations rather than keeping an RPC open.
@@ -43,10 +100,27 @@ pub fn binary() -> String {
 /// Returns an error when the shared daemon/API bridge cannot be started or
 /// the SDK cannot complete its protocol handshake.
 pub fn connect_shared_runtime() -> Result<JcodeClient> {
+    launch_and_connect().context(
+        "the jcode runtime is not answering. Try again; if it keeps failing, start EHT on a \
+         fresh runtime with `JCODE_RUNTIME_DIR=$(mktemp -d /tmp/eht.XXXXXX) eht` (logins and \
+         sessions are kept)",
+    )
+}
+
+fn launch_and_connect() -> Result<JcodeClient> {
     let launch = LaunchOptions {
         binary: Some(PathBuf::from(binary())),
         ..LaunchOptions::default()
     };
+    // A custom API socket may be a forwarded remote endpoint: not ours to start.
+    #[cfg(unix)]
+    if std::env::var_os("JCODE_API_SOCKET").is_none() {
+        revive_runtime(
+            &api_socket_path(),
+            &legacy_socket_path(),
+            |command, socket| start_runtime_half(command, socket, launch.start_timeout),
+        )?;
+    }
     ensure_runtime(&launch, &|_| {})?;
     Ok(JcodeClient::connect(ConnectOptions {
         ensure_runtime: false,
@@ -151,6 +225,52 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn only_the_half_of_the_runtime_that_stopped_answering_is_started() {
+        use std::os::unix::net::UnixListener;
+
+        #[derive(Clone, Copy)]
+        enum Socket {
+            Absent,
+            Stale,
+            Live,
+        }
+        use Socket::{Absent, Live, Stale};
+
+        for (api, daemon, expected) in [
+            (Absent, Absent, &[][..]),
+            (Live, Live, &[][..]),
+            (Absent, Live, &[][..]),
+            (Live, Stale, &["serve"][..]),
+            (Live, Absent, &["serve"][..]),
+            (Stale, Live, &["api-bridge"][..]),
+            (Stale, Stale, &["serve", "api-bridge"][..]),
+            (Stale, Absent, &["serve", "api-bridge"][..]),
+            (Absent, Stale, &["serve"][..]),
+        ] {
+            let dir = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
+            let make = |name: &str, state: Socket| {
+                let path = dir.path().join(name);
+                // Dropping a listener leaves its socket file behind.
+                let listener = match state {
+                    Absent => None,
+                    Stale | Live => Some(UnixListener::bind(&path).unwrap()),
+                };
+                (path, listener.filter(|_| matches!(state, Live)))
+            };
+            let (api_path, _api) = make("api.sock", api);
+            let (daemon_path, _daemon) = make("daemon.sock", daemon);
+            let mut started = Vec::new();
+            revive_runtime(&api_path, &daemon_path, |command, _| {
+                started.push(command);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(started, expected);
+        }
+    }
 
     #[test]
     fn auth_status_maps_providers_and_treats_expired_as_unavailable() {

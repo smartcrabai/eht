@@ -231,15 +231,22 @@ an edit, or the latest output of a running command. Ctrl-E shows the stored
 output of every tool as it is. After a failed turn, Up in the empty composer
 recalls the message.
 
+`/model`, `/effort`, `/mode`, `/plan` and `/show` without an argument open a
+list of their arguments; `/show` asks for the category and then the mode. The
+`/model` list holds the models of the logged-in providers and marks the current
+one. If it cannot be loaded, EHT says why and leaves `/model ` in the composer
+for typing a name. `/new`, `/open` and the other commands work as before.
+
 Questions, approvals and permission requests share a non-modal bottom dock
-with `/workflows`.
+with `/workflows` and these lists.
 The dock sits above the composer without covering the transcript. Switch
 back to the composer to type prompts or commands while the dock stays open.
 
 | Focus | Keys |
 | --- | --- |
 | Anywhere | Tab / Shift-Tab cycle through the composer and open panes (forward / backward). Page Up / Page Down and the mouse wheel scroll the transcript, and End returns to its latest line. Ctrl-C interrupts the active turn (keeping the composer draft) or, when nothing runs, clears the draft; a second Ctrl-C within 2 seconds quits. Ctrl-E toggles folded output, and Ctrl-D quits when both the composer and question-answer buffers are empty. Quitting restores the terminal, then waits up to 2 seconds for jcode to take the cancellation of a running turn. |
-| Composer | Enter submits a prompt or command. `?` in an empty message shows the same help as `/help`; anywhere else it is text. Ctrl-J inserts a newline. Up / Down move between lines, then through earlier inputs. In the open suggestion list of `/` commands or `@` files, Up / Down select, and Tab completes. Enter runs the selected command, or completes it if it still needs an argument. Esc closes that list, or else interrupts the active turn. |
+| Composer | Enter submits a prompt or command. `?` in an empty message shows the same help as `/help`; anywhere else it is text. Ctrl-J inserts a newline. Up / Down move between lines, then through earlier inputs. In the open suggestion list of `/` commands or `@` files, Up / Down select, and Tab completes. Enter runs the selected command, or completes it if it still needs an argument; a command that has a list opens it. Esc closes that list, or else interrupts the active turn. |
+| Argument list | Up / Down select, typing narrows the list, Enter applies the choice, and Esc closes it without interrupting the turn. Ctrl-C closes it and acts as a first press. A question or permission request that arrives leaves the keys on the list; press Tab to answer it. |
 | Question or approval | Up / Down select an option or scroll a question without options. Shift-Page Up / Shift-Page Down scroll the question pane. Enter submits the selection or a typed answer. `1` through `9` send the corresponding option immediately when the question-answer buffer is empty, even with a composer draft. |
 | Permission request | As above, with Allow, Allow always and Deny, and without typed answers. It does not take the focus from a composer draft; press Tab to answer it. |
 | Workflows | Up / Down select or scroll. Enter / Right drill down or expand agent detail. Left / Esc go back, and Esc closes the pane at the run list. `j` / `k` scroll agent detail, `f` cycles the agent filter, `p` pauses or resumes the run, `s` saves its script, `x` stops the run or selected agent, and `r` restarts the selected agent. |

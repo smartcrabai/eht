@@ -11,6 +11,7 @@ use ratatui::{
 };
 
 use super::{Focus, Model};
+use crate::models::Choice;
 
 pub(super) struct Dock<'a> {
     title: Option<Line<'a>>,
@@ -142,6 +143,75 @@ fn hint_lines(hints: &[&str], width: u16) -> Vec<Line<'static>> {
         .collect()
 }
 
+/// One row of the argument list; a long name is cut, not its login or mark.
+fn choice_row(choice: &Choice, selected: bool, width: u16) -> Line<'static> {
+    let mut login = if choice.provider.is_empty() {
+        String::new()
+    } else {
+        format!(" · {}", choice.provider)
+    };
+    let mark = if choice.current { " (current)" } else { "" };
+    let width = usize::from(width).saturating_sub(2 + mark.len());
+    let name_width = super::unicode_width(&choice.name);
+    if name_width + super::unicode_width(&login) > width {
+        // The login takes at most half of a row too short for both.
+        let room = (width / 2).max(width.saturating_sub(name_width));
+        if super::unicode_width(&login) > room {
+            login = format!("{}…", super::clipped(&login, room.saturating_sub(1)));
+        }
+    }
+    let room = width.saturating_sub(super::unicode_width(&login));
+    let name = if name_width > room {
+        format!("{}…", super::clipped(&choice.name, room.saturating_sub(1)))
+    } else {
+        choice.name.clone()
+    };
+    let line = Line::from(vec![
+        if selected { "› ".into() } else { "  ".into() },
+        Span::raw(name),
+        // Uncoloured when selected, so that the highlight is one block.
+        Span::styled(login, if selected { Color::Reset } else { Color::DarkGray }),
+        mark.bold(),
+    ]);
+    if selected { line.reversed() } else { line }
+}
+
+pub(super) fn choices(model: &Model, width: u16) -> Option<Dock<'_>> {
+    let list = model.choices.as_ref()?;
+    let mut title = list.kind.title();
+    if !list.filter.is_empty() {
+        title = format!("{title} · filter: {}", list.filter);
+    }
+    let mut lines: Vec<_> = list
+        .matches()
+        .enumerate()
+        .map(|(index, choice)| choice_row(choice, index == list.cursor, width))
+        .collect();
+    let loading = list.loading.is_some();
+    if loading {
+        lines = vec![Line::from("  Loading models…")];
+    } else if lines.is_empty() {
+        lines.push(Line::from("  No match · Backspace edits the filter").dark_gray());
+    }
+    let hints: &[&str] = if model.focus != Focus::Choices {
+        &["Tab to choose from this list"]
+    } else if loading {
+        &["Esc cancel", "Tab to message box"]
+    } else {
+        &[
+            "↑↓ choose",
+            "type to filter",
+            "Enter select",
+            "Esc close",
+            "Tab to message box",
+        ]
+    };
+    Some(Dock {
+        hints: hint_lines(hints, width),
+        ..Dock::new(title, lines, list.cursor, None)
+    })
+}
+
 pub(super) fn question(model: &Model, width: u16) -> Option<Dock<'_>> {
     /// A longer first line scrolls with the rest of the question.
     const HEADING_ROWS: u16 = 2;
@@ -161,6 +231,7 @@ pub(super) fn question(model: &Model, width: u16) -> Option<Dock<'_>> {
     } else {
         Some(heading)
     };
+    let keys_on_list = model.choices.is_some() && model.focus != Focus::Question;
     let option_start = lines.len();
     lines.extend(
         question
@@ -169,7 +240,10 @@ pub(super) fn question(model: &Model, width: u16) -> Option<Dock<'_>> {
             .flatten()
             .enumerate()
             .map(|(index, option)| {
-                let selected = index == model.option_cursor && model.question_answer.is_empty();
+                // No highlight while the keys are on the argument list.
+                let selected = index == model.option_cursor
+                    && model.question_answer.is_empty()
+                    && !keys_on_list;
                 let line = Line::from(format!(
                     "{} {}. {option}",
                     if selected { '›' } else { ' ' },
@@ -211,7 +285,11 @@ pub(super) fn question(model: &Model, width: u16) -> Option<Dock<'_>> {
     } else {
         "type a free answer · "
     };
-    let hint = format!("{choose}{answer}Enter send · Tab to message box");
+    let hint = if keys_on_list {
+        "Tab to answer".to_string()
+    } else {
+        format!("{choose}{answer}Enter send · Tab to message box")
+    };
     lines.push(Line::from(hint).dark_gray());
     Some(Dock {
         title,

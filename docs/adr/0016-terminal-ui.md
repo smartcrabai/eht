@@ -51,7 +51,7 @@ Questions, workflow confirmations, spec approvals, permission requests, and
 scrollable panes in a non-modal bottom dock (owner e11211: モーダルで他操作を止めない).
 The dock takes at most half the screen height above the composer rather than
 covering the transcript. Tab and Shift-Tab cycle focus forward and backward through the
-composer, workflows, and question panes that are open. Typing is routed to
+composer, workflows, argument list, and question panes that are open. Typing is routed to
 the focused pane, so return to the composer to send prompts or commands.
 Page Up, Page Down, and the wheel scroll the transcript in any focus, and End
 returns to its tail. Ctrl-E toggles folds without revealing hidden categories,
@@ -64,6 +64,15 @@ other key, a paste, or the 2 seconds passing makes the next one a first press
 again. Every way of quitting restores the terminal first and then waits up to 2
 seconds until jcode has taken the cancellation of each running turn
 (`tests/formal/quit_ctrl_c.qnt`).
+
+`/model`, `/effort`, `/mode`, `/plan`, and `/show` without an argument open a
+list of their arguments in the dock (`tests/formal/choice_list.qnt`). The list
+takes the keys and keeps them when a question or permission request arrives, so
+that the Enter meant for the list cannot answer or grant it. Another Session
+closes it, and a model list that arrives after that or after Esc is dropped.
+The models come from the routes of `get_runtime_info`, because `list_models`
+names no provider; a route is kept when it is available and `jcode auth status`
+does not report its login as logged out.
 
 In the composer, Enter submits, Ctrl-J (or Shift-Enter where the terminal
 reports it) inserts a newline, and Up and Down move between lines and then

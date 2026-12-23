@@ -77,7 +77,41 @@ pub struct FakeHarnessState {
     pub permissions: Vec<(String, jcode_sdk::api::PermissionDecision)>,
     /// Test hook: refuse permission answers, as a bridge without support does.
     pub refuse_permissions: bool,
+    /// The model routes that the runtime info lists.
+    pub routes: Vec<jcode_sdk::api::ModelRouteInfo>,
+    /// Test hook: fail `get_runtime_info`, and with it the model list.
+    pub refuse_runtime_info: bool,
     turn: Option<turns::HeldTurn>,
+}
+
+/// Routes for the `eht-fake-harness` binary: two logins' models, a long name,
+/// and a Provider that only `jcode auth status` knows to be logged out.
+#[cfg(unix)]
+fn demo_routes() -> Vec<jcode_sdk::api::ModelRouteInfo> {
+    [
+        ("claude-opus-4-1", "Anthropic", "claude-oauth"),
+        ("claude-sonnet-4-5", "Anthropic", "claude-oauth"),
+        ("gpt-4.1", "OpenAI", "openai-api-key"),
+        ("gpt-4.1-mini", "OpenAI", "openai-api-key"),
+        (
+            "meta-llama/llama-4-maverick-17b-128e-instruct-turbo-preview-long-context",
+            "auto",
+            "openrouter",
+        ),
+        ("gemini-2.5-pro", "Gemini", "code-assist-oauth"),
+    ]
+    .into_iter()
+    .map(
+        |(model, provider, api_method)| jcode_sdk::api::ModelRouteInfo {
+            model: model.into(),
+            provider: provider.into(),
+            api_method: api_method.into(),
+            available: true,
+            detail: String::new(),
+            usage: None,
+        },
+    )
+    .collect()
 }
 
 #[cfg(unix)]
@@ -106,6 +140,8 @@ impl FakeHarness {
             None,
             FakeHarnessState {
                 history: turns::stored_conversation(),
+                routes: demo_routes(),
+                refuse_runtime_info: std::env::var_os("EHT_FAKE_MODELS_FAIL").is_some(),
                 ..FakeHarnessState::default()
             },
         )
@@ -271,24 +307,32 @@ impl FakeHarness {
                             ApiRequest::Ping => {
                                 reply(&mut *lock(&writer), frame.id, ApiEvent::Pong);
                             }
-                            ApiRequest::GetRuntimeInfo { session_id } => reply(
-                                &mut *lock(&writer),
-                                frame.id,
-                                ApiEvent::RuntimeInfo {
-                                    session_id,
-                                    provider: Some(
-                                        lock(&server_state)
-                                            .runtime_provider
-                                            .clone()
-                                            .unwrap_or_else(|| "Anthropic API".to_string()),
-                                    ),
-                                    model: Some("gpt-4.1-mini".to_string()),
-                                    reasoning_effort: None,
-                                    auth_method: None,
-                                    account_label: None,
-                                    routes: Vec::new(),
-                                },
-                            ),
+                            ApiRequest::GetRuntimeInfo { session_id } => {
+                                let state = lock(&server_state);
+                                let answer = if state.refuse_runtime_info {
+                                    ApiEvent::Error {
+                                        code: api::ErrorCode::Internal,
+                                        message: "model catalog unavailable".into(),
+                                    }
+                                } else {
+                                    ApiEvent::RuntimeInfo {
+                                        session_id,
+                                        provider: Some(
+                                            state
+                                                .runtime_provider
+                                                .clone()
+                                                .unwrap_or_else(|| "Anthropic API".to_string()),
+                                        ),
+                                        model: Some("gpt-4.1-mini".to_string()),
+                                        reasoning_effort: None,
+                                        auth_method: None,
+                                        account_label: None,
+                                        routes: state.routes.clone(),
+                                    }
+                                };
+                                drop(state);
+                                reply(&mut *lock(&writer), frame.id, answer);
+                            }
                             ApiRequest::ListTools { session_id } => {
                                 let mut state = lock(&server_state);
                                 let tools = effective_tools(&state);

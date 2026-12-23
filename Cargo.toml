@@ -53,7 +53,6 @@ targets = [
 ]
 # Whether to install an updater program
 install-updater = false
-pr-run-mode = "upload"
 # Include the cruise attribution required by the Apache-2.0 NOTICE.
 include = ["NOTICE"]
 

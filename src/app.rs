@@ -21,8 +21,10 @@ use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use anyhow::{Result, anyhow, bail};
-use jcode_sdk::api::ApiEvent;
-use jcode_sdk::{CreateSessionOptions, JcodeClient, SessionToolDefinition, ToolConfiguration};
+use jcode_sdk::api::{ApiEvent, ErrorCode};
+use jcode_sdk::{
+    CreateSessionOptions, ErrorKind, JcodeClient, SessionToolDefinition, ToolConfiguration,
+};
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::{Counter, Histogram};
 use serde::{Deserialize, Serialize};
@@ -434,6 +436,9 @@ struct ActiveRun {
 struct Inner {
     sink: Arc<dyn EventSink>,
     connect: JcodeConnector,
+    /// By Session id, the connection that keeps a native session alive while it
+    /// has no prompt; jcode drops such a session 30 s after its last client.
+    unsent: Mutex<HashMap<String, JcodeClient>>,
     /// User config directory; `None` in tests and without a home directory.
     config_dir: Option<PathBuf>,
     /// Lazily started terminal-browser page server; `None` when it cannot bind.
@@ -645,8 +650,7 @@ impl Inner {
         if session.native_ref.is_empty() {
             return Ok(());
         }
-        let client = (self.connect)()?;
-        client.attach_session(&session.native_ref)?;
+        let (client, session) = self.attach_native(&session.id)?;
         let messages = match client.get_history(&session.native_ref) {
             Ok(messages) => messages,
             // The Session works without its past.
@@ -658,6 +662,9 @@ impl Inner {
                 return Ok(());
             }
         };
+        if messages.iter().any(|message| message.role == "user") {
+            self.prompt_sent(&session.id);
+        }
         let events = history::events(
             &session.native_ref,
             &messages,
@@ -672,6 +679,68 @@ impl Inner {
             );
         }
         Ok(())
+    }
+
+    /// A connection attached to the Session's native session, and the Session
+    /// with the native ref it then has. A native session that never got a
+    /// prompt and is gone, after a daemon restart or an earlier run of EHT, is
+    /// created anew: there is nothing in it to lose.
+    fn attach_native(&self, session_id: &str) -> Result<(JcodeClient, Session)> {
+        let mut unsent = lock(&self.unsent);
+        let session = self
+            .sessions
+            .get(session_id)
+            .ok_or_else(|| anyhow!("Unknown session: {session_id}"))?;
+        if let Some(client) = unsent.get(session_id) {
+            // Fails when the daemon or the bridge went away meanwhile.
+            if client.ping().is_ok() {
+                return Ok((client.clone(), session));
+            }
+            unsent.remove(session_id);
+        }
+        let client = (self.connect)()?;
+        let Err(error) = client.attach_session(&session.native_ref) else {
+            if session.unsent != Some(false) {
+                unsent.insert(session.id.clone(), client.clone());
+            }
+            return Ok((client, session));
+        };
+        if session.unsent == Some(false)
+            || error.kind != ErrorKind::Harness(ErrorCode::UnknownSession)
+        {
+            return Err(error.into());
+        }
+        let client = (self.connect)()?;
+        // A stored transcript that fails to load is not an empty session.
+        if client
+            .list_sessions()?
+            .iter()
+            .any(|stored| stored.session_id == session.native_ref)
+        {
+            return Err(error.into());
+        }
+        let native =
+            client.create_session(Some(session.workspace.path.to_string_lossy().into_owned()))?;
+        self.sessions
+            .set_native_ref(session_id, &native.session_id)?;
+        let session = self.sessions.set_unsent(session_id, true)?;
+        unsent.insert(session.id.clone(), client.clone());
+        drop(unsent);
+        tracing::info!(session_id, native_ref = %session.native_ref, "lost empty SDK session replaced");
+        self.emit_sessions();
+        Ok((client, session))
+    }
+
+    /// The native session holds a prompt now, so jcode keeps it by itself.
+    fn prompt_sent(&self, session_id: &str) {
+        lock(&self.unsent).remove(session_id);
+        let recorded = self
+            .sessions
+            .get(session_id)
+            .is_some_and(|session| session.unsent == Some(false));
+        if !recorded && let Err(error) = self.sessions.set_unsent(session_id, false) {
+            tracing::warn!(%error, "could not record that the session has a prompt");
+        }
     }
 
     /// Start a turn on a worker thread. With [`TurnPrompt::Inputs`], a turn that
@@ -2453,6 +2522,11 @@ impl EhtApp {
             );
         }
 
+        self.create_native_session(provider, workspace_path)
+    }
+
+    /// [`EhtApp::create_session`] once the Provider is known to be usable.
+    fn create_native_session(&self, provider: &str, workspace_path: &str) -> Result<SessionView> {
         let workspace = self.inner.workspaces.open(workspace_path)?;
         let models = config::load(self.inner.config_dir.as_deref(), Some(&workspace.path))?.models;
         let client = (self.inner.connect)()?;
@@ -2472,6 +2546,8 @@ impl EhtApp {
                     .sessions
                     .set_run_options(&session.id, false, models.reasoning_effort)?;
         }
+        // Kept from here on: the first prompt can be minutes away.
+        lock(&self.inner.unsent).insert(session.id.clone(), client);
         self.inner.emit_sessions();
         SESSIONS_CREATED.add(1, &[KeyValue::new("provider", provider.to_string())]);
         tracing::info!(session_id = %session.id, native_ref = %session.native_ref, "SDK session created");
@@ -2657,9 +2733,8 @@ impl EhtApp {
         let (client, native_ref) = if let Some(connection) = running {
             connection
         } else {
-            let client = (self.inner.connect)()?;
-            client.attach_session(&session.native_ref)?;
-            (client, session.native_ref)
+            let (client, attached) = self.inner.attach_native(&session.id)?;
+            (client, attached.native_ref)
         };
         let runtime = client.get_runtime_info(&native_ref)?;
         let models = models::choices(
@@ -2829,6 +2904,7 @@ impl Inner {
         Self {
             sink,
             connect,
+            unsent: Mutex::new(HashMap::new()),
             config_dir,
             sessions: SessionStore::new(),
             workspaces: WorkspaceStore::new(),
@@ -2957,7 +3033,11 @@ fn drive_turn(
     plan_mode: bool,
     control: &Arc<RunControl>,
 ) -> Result<()> {
-    let client = (inner.connect)()?;
+    let (client, session) = if session.native_ref.is_empty() {
+        ((inner.connect)()?, session.clone())
+    } else {
+        inner.attach_native(session_id)?
+    };
     require_session_tools(&client)?;
 
     let (native_ref, events) = if session.native_ref.is_empty() {
@@ -2975,7 +3055,6 @@ fn drive_turn(
         let native_ref = session.native_ref.clone();
         let events = client.events(Some(&native_ref));
         control.install(client.clone(), native_ref.clone());
-        client.attach_session(&native_ref)?;
         (native_ref, events)
     };
     if control.is_cancelled() {
@@ -3022,6 +3101,7 @@ fn drive_turn(
         inner.finish_turn(session_id, turn, SessionStatus::Idle)?;
         return Ok(());
     }
+    inner.prompt_sent(session_id);
     let started = inner.with_inputs(session_id, |queue| queue.started(turn));
     inner.inputs_delivered(session_id, &started);
     inner.open_steering(session_id, control);
@@ -3458,6 +3538,148 @@ mod tests {
 
     #[cfg(unix)]
     use crate::tui::view::test_support::{rows as screen_rows, snapshot as render_turn};
+
+    /// An app on the fake runtime that opens a connection per use, as EHT
+    /// does, with one new Session that has no prompt yet.
+    #[cfg(unix)]
+    fn new_unprompted_session() -> (FakeHarness, Arc<EhtApp>, SessionView, tempfile::TempDir) {
+        let fake = FakeHarness::start();
+        lock(&fake.state).forgets_unsent = true;
+        let dir = tempfile::tempdir().unwrap();
+        let app = app_on(&fake);
+        let session = app
+            .create_native_session(AUTO_PROVIDER, dir.path().to_str().unwrap())
+            .unwrap();
+        (fake, app, session, dir)
+    }
+
+    #[cfg(unix)]
+    fn app_on(fake: &FakeHarness) -> Arc<EhtApp> {
+        let socket = fake.socket().to_path_buf();
+        let connect: JcodeConnector = Arc::new(move || Ok(crate::testharness::connect_to(&socket)));
+        Arc::new(EhtApp {
+            inner: Arc::new(Inner::new(Arc::new(Recorder::default()), connect, None)),
+        })
+    }
+
+    #[cfg(unix)]
+    fn send_and_settle(fake: &FakeHarness, app: &Arc<EhtApp>, session_id: &str) {
+        let before = lock(&fake.state).sent_sessions.len();
+        app.send_prompt(session_id, "hello").unwrap();
+        wait_until(|| {
+            lock(&fake.state).sent_sessions.len() > before
+                && app.require_session(session_id).unwrap().status != SessionStatus::Running
+        });
+        assert_eq!(
+            app.require_session(session_id).unwrap().status,
+            SessionStatus::Idle
+        );
+    }
+
+    /// The fake harness, unlike jcode, drops an unprompted session as soon as
+    /// its last connection closes, which stands for any wait.
+    #[cfg(unix)]
+    #[test]
+    fn a_new_session_outlives_the_wait_for_its_first_prompt() {
+        let (fake, app, session, _dir) = new_unprompted_session();
+        app.set_model(&session.id, "model-x").unwrap();
+
+        send_and_settle(&fake, &app, &session.id);
+
+        assert_eq!(
+            app.require_session(&session.id).unwrap().native_ref,
+            session.native_ref
+        );
+        assert_eq!(lock(&fake.state).models_set, ["model-x"]);
+        // Stored now, so the connection is not held any longer.
+        assert!(lock(&app.inner.unsent).is_empty());
+        send_and_settle(&fake, &app, &session.id);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_restarted_daemon_gets_a_new_native_session_with_the_same_settings() {
+        let (fake, app, session, _dir) = new_unprompted_session();
+        app.set_model(&session.id, "model-x").unwrap();
+        app.set_run_options(&session.id, false, Some(ReasoningEffort::Low))
+            .unwrap();
+        app.set_plan_mode(&session.id, true).unwrap();
+        fake.restart_daemon();
+
+        send_and_settle(&fake, &app, &session.id);
+
+        let now = app.require_session(&session.id).unwrap();
+        assert_ne!(now.native_ref, session.native_ref);
+        assert_eq!(now.reasoning_effort, Some(ReasoningEffort::Low));
+        let state = lock(&fake.state);
+        assert_eq!(state.models_set, ["model-x"]);
+        let allowed = state.configuration.as_ref().unwrap().enabled.clone();
+        assert!(!allowed.unwrap().iter().any(|tool| tool == "write"));
+    }
+
+    /// `eht --continue` onto a Session that an earlier run left without a
+    /// prompt, from an index that does or does not record that.
+    #[cfg(unix)]
+    #[test]
+    fn resuming_an_unprompted_session_of_an_earlier_run_makes_it_usable() {
+        for recorded in [true, false] {
+            let (fake, first, session, dir) = new_unprompted_session();
+            drop(first);
+            if !recorded {
+                let index = dir.path().join(".eht/sessions.json");
+                let text = std::fs::read_to_string(&index).unwrap();
+                let mut entries: Vec<Value> = serde_json::from_str(&text).unwrap();
+                assert!(
+                    entries[0]
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("unsent")
+                        .is_some()
+                );
+                std::fs::write(&index, serde_json::to_string(&entries).unwrap()).unwrap();
+            }
+            wait_until(|| lock(&fake.state).live.is_empty());
+            // What jcode has stored for other sessions is not this one's.
+            lock(&fake.state).history = vec![jcode_sdk::api::HistoryMessage {
+                response_stats: None,
+                role: "user".into(),
+                content: "earlier".into(),
+                tool: None,
+            }];
+            let app = app_on(&fake);
+            app.open_workspace(dir.path().to_str().unwrap()).unwrap();
+
+            app.resume_session(&session.id).unwrap();
+            // Still without a prompt, so still held for the next wait.
+            assert_eq!(app.require_session(&session.id).unwrap().unsent, Some(true));
+            assert!(lock(&app.inner.unsent).contains_key(&session.id));
+            send_and_settle(&fake, &app, &session.id);
+
+            assert_ne!(
+                app.require_session(&session.id).unwrap().native_ref,
+                session.native_ref,
+                "recorded: {recorded}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_session_that_had_a_prompt_is_never_replaced() {
+        let (fake, app, session, _dir) = new_unprompted_session();
+        send_and_settle(&fake, &app, &session.id);
+        // jcode lost the transcript it had stored.
+        lock(&fake.state).sent_sessions.clear();
+        fake.restart_daemon();
+
+        let error = app.resume_session(&session.id).unwrap_err();
+
+        assert!(error.to_string().contains("unknown_session"), "{error:#}");
+        assert_eq!(
+            app.require_session(&session.id).unwrap().native_ref,
+            session.native_ref
+        );
+    }
 
     #[cfg(unix)]
     #[test]
@@ -3925,6 +4147,24 @@ mod tests {
             error.to_string().contains("model catalog unavailable"),
             "{error:#}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_model_list_of_an_unprompted_session_survives_any_wait() {
+        let (fake, app, session, _dir) = new_unprompted_session();
+        lock(&fake.state).routes = vec![jcode_sdk::api::ModelRouteInfo {
+            model: "claude-a".into(),
+            provider: "Anthropic".into(),
+            api_method: "claude-api".into(),
+            available: true,
+            detail: String::new(),
+            usage: None,
+        }];
+        assert_eq!(app.models_for(&session.id, &[]).unwrap().len(), 1);
+        fake.restart_daemon();
+        assert_eq!(app.models_for(&session.id, &[]).unwrap().len(), 1);
+        send_and_settle(&fake, &app, &session.id);
     }
 
     /// `quickQuitTest` of `tests/formal/quit_ctrl_c.qnt`: the second Ctrl+C

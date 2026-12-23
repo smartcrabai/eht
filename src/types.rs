@@ -146,6 +146,11 @@ pub struct Session {
     /// Explicit per-session reasoning effort; `None` leaves SDK state unchanged.
     #[serde(default)]
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// `Some(true)` until a prompt is in the native session, which therefore
+    /// may be replaced when jcode no longer has it. `None` in an index written
+    /// before this was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unsent: Option<bool>,
 }
 
 /// CONTEXT.md: Visibility Mode per output category.

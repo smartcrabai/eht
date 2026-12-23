@@ -48,6 +48,16 @@ EHT keeps its own OpenTelemetry turn/tool metrics, while jcode daemon update and
 telemetry policy now follows the user's shared runtime rather than an isolated
 EHT child environment.
 
+## Sessions without a prompt
+
+jcode stores a session once it has a message. It drops an unstored one 30 seconds
+after its last client disconnects, so EHT keeps the connection that created a
+Session until its first prompt is sent, and uses it for that Session meanwhile.
+If the native session is gone anyway, after a daemon restart or an earlier EHT
+process, EHT creates a new one. It does so only for a Session that never had a
+prompt (`unsent` in the index; unrecorded in older indexes) and whose native id
+is not among the stored sessions. The Session keeps its id, model, and effort.
+
 ## Consequences
 
 This cutover removes the per-turn CLI/NDJSON driver and app-wide MCP bridge while retaining the user's jcode binary, shared authentication, and session runtime. The deliberate gaps are native-session cross-client compatibility, provider binding, Fast service-tier control, exact Plan allowlist parity, per-turn update/selfdev/telemetry flags, and forceful process-tree cancellation; none should be documented as guaranteed without verification.

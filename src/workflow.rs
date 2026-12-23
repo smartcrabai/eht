@@ -1481,12 +1481,12 @@ mod tests {
             "{META}\nconst rs = await parallel([\n  () => agent('a'),\n  () => agent('b'),\n  () => agent('c'),\n]);\nreturn rs.length;"
         );
         let started = std::time::Instant::now();
-        let report = run(&script, test_context(300)).unwrap();
+        let report = run(&script, test_context(2000)).unwrap();
         let elapsed = started.elapsed();
         assert!(report.outcome.contains('3'), "{}", report.outcome);
         assert!(
-            elapsed < Duration::from_millis(800),
-            "three 300ms agents in parallel must beat 800ms serial time, took {elapsed:?}"
+            elapsed < Duration::from_secs(5),
+            "three 2s agents in parallel must beat the 6s serial time, took {elapsed:?}"
         );
     }
 

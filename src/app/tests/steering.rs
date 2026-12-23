@@ -158,7 +158,11 @@ impl Screen {
 fn text_entered_during_a_turn_is_queued_and_then_delivered() {
     let mut screen = Screen::holding(FakeHarness::start());
     screen.enter("also check the docs");
-    assert!(screen.rows().contains("↳ queued also check the docs"));
+    assert!(
+        screen
+            .rows()
+            .contains("↳ queued for next step: also check the docs")
+    );
     assert!(!screen.rows().contains("› also check the docs"));
     assert_eq!(lock(&screen.fake.state).held.len(), 1);
 
@@ -180,8 +184,8 @@ fn without_the_capability_inputs_wait_and_become_the_next_turn() {
     let mut screen = Screen::holding(FakeHarness::start_without_steering());
     screen.enter("one");
     screen.enter("two");
-    assert!(screen.rows().contains("↳ queued one"));
-    assert!(screen.rows().contains("↳ queued two"));
+    assert!(screen.rows().contains("↳ queued for next step: one"));
+    assert!(screen.rows().contains("↳ queued for next step: two"));
     assert_eq!(screen.delivered(), ["hold"]);
     screen.fake.finish();
     screen.until(|screen| screen.idle() && screen.delivered().len() == 2);

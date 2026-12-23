@@ -505,6 +505,50 @@ fn error_grids() {
     }
 }
 
+/// One row for each queued input, and at most three.
+#[test]
+fn queued_input_grids() {
+    let mut model = session("idle");
+    let send = |model: &mut Model, text: &str| {
+        model.on_paste(text);
+        press(model, KeyCode::Enter);
+    };
+    send(&mut model, "Start");
+    model.deliver_pending();
+    let mut busy = model.current().expect("a session").clone();
+    busy.status = crate::types::SessionStatus::Running;
+    model.apply_event("sessions", &json!({"sessions": [busy]}));
+    let grid = |model: &Model, size: (u16, u16), queued: &[&str]| {
+        let dock = [&["⠋ Working (0s · Esc to interrupt)"], queued].concat();
+        Grid {
+            size,
+            transcript: &["› Start"],
+            blank_rows: usize::from(size.1) - 7 - dock.len(),
+            dock: &dock,
+            composer: COMPOSER_HINT,
+            footer: (SESSION_FOOTER, "running"),
+        }
+        .assert(model);
+    };
+    send(&mut model, "Also check the notes");
+    send(&mut model, "資料を確認\nand more");
+    let first = "↳ queued for next step: Also check the notes";
+    let second = "↳ queued for next step: 資 料 を 確 認 …";
+    for size in [WIDE, NARROW] {
+        grid(&model, size, &[first, second]);
+    }
+    send(&mut model, &"word ".repeat(20));
+    let long = |words: &str| format!("↳ queued for next step: {words}…");
+    let wide = long(&format!("{}{}", "word ".repeat(15), ""));
+    let narrow = long(&format!("{}w", "word ".repeat(10)));
+    grid(&model, WIDE, &[first, second, &wide]);
+    grid(&model, NARROW, &[first, second, &narrow]);
+    send(&mut model, "last");
+    for size in [WIDE, NARROW] {
+        grid(&model, size, &[first, second, "  … 2 more queued"]);
+    }
+}
+
 /// The hint is there only while Up brings the message of the failed turn back.
 #[test]
 fn retry_grids() {

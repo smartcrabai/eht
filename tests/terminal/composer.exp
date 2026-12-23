@@ -113,7 +113,7 @@ proc check_steering {} {
     send -- "hold\r"
     await {waiting} "the reply of the held turn"
     send -- "\u5165\u529b-note\r"
-    await "queued.*[wide 入力]\[^\r\n\]*-note" "the queued input"
+    await "queued.*step.*[wide 入力]\[^\r\n\]*-note" "the queued input"
     send -- "draft"
     await {draft} "the draft"
     send -- "\033"

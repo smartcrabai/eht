@@ -190,27 +190,43 @@ and a status footer. The transcript shows prompts, replies, inline cards, and
 tool calls with their status, elapsed time, and foldable result details. While
 EHT is working, a line above the composer area shows elapsed time, the
 interrupt key and the current SKILL.state step when available. Input entered
-meanwhile follows the transcript as `↳ queued …`. The footer shows the model, reasoning
+meanwhile waits below that line as `↳ queued for next step: …`. The footer shows the model, reasoning
 effort and workspace. For recognized Anthropic and OpenAI providers, it also
 estimates remaining context when token usage and a nonzero effective context
 budget are available.
 
 ```text
-eht 0.1.1 · /work/demo
-/help commands · eht --continue resumes
-› run the tests
-● bash cargo test · done 2.1s
-• All tests pass.
-↳ queued also update the changelog
+eht 0.1.1 · new session in ~/demo
+gpt-4.1-mini · default effort    /help commands · eht --continue resumes
+› make the greeting friendlier and run the tests
+• I will look at the greeting first.
 
+● read src/greet.rs  3 lines · done 0.1s
+● edit src/greet.rs  +1 -1 · done 0.2s
+     1  fn greet() {
+     2 -    println!("hello");
+     2 +    println!("good morning");
+     3  }
+
+• The greeting is changed. Now the tests.
+
+● bash cargo test · running 2.1s
+  └ test case_1 ... ok
+    test case_2 ... ok
 ⠋ Working (4s · Esc to interrupt)
-──────────────────────────────────────────────────────────
+↳ queued for next step: also update the changelog
+────────────────────────────────────────────────────────────────────────
   questions, permission requests and /workflows open here
-──────────────────────────────────────────────────────────
-› Message eht · /help for commands
-──────────────────────────────────────────────────────────
-gpt-4.1-mini · default effort · /work/demo         running
+────────────────────────────────────────────────────────────────────────
+› Message eht  ( / commands · @ files )
+────────────────────────────────────────────────────────────────────────
+gpt-4.1-mini · default effort · 79% context left · ~/demo        running
 ```
+
+A collapsed tool block shows the line count of a listing, the changed lines of
+an edit, or the latest output of a running command. Ctrl-E shows the stored
+output of every tool as it is. After a failed turn, Up in the empty composer
+recalls the message.
 
 Questions, approvals and permission requests share a non-modal bottom dock
 with `/workflows`.
@@ -220,7 +236,7 @@ back to the composer to type prompts or commands while the dock stays open.
 | Focus | Keys |
 | --- | --- |
 | Anywhere | Tab / Shift-Tab cycle through the composer and open panes (forward / backward). Page Up / Page Down and the mouse wheel scroll the transcript, and End returns to its latest line. Ctrl-C interrupts the active turn, Ctrl-E toggles folded output, and Ctrl-D quits when both the composer and question-answer buffers are empty. |
-| Composer | Enter submits a prompt or command. Ctrl-J inserts a newline. Up / Down move between lines, then through earlier inputs. Tab completes the open suggestion list of `/` commands or `@` files. Esc closes that list, or else interrupts the active turn. |
+| Composer | Enter submits a prompt or command. Ctrl-J inserts a newline. Up / Down move between lines, then through earlier inputs. In the open suggestion list of `/` commands or `@` files, Up / Down select, and Tab completes. Enter runs the selected command, or completes it if it still needs an argument. Esc closes that list, or else interrupts the active turn. |
 | Question or approval | Up / Down select an option or scroll a question without options. Shift-Page Up / Shift-Page Down scroll the question pane. Enter submits the selection or a typed answer. `1` through `9` send the corresponding option immediately when the question-answer buffer is empty, even with a composer draft. |
 | Permission request | As above, with Allow, Allow always and Deny, and without typed answers. It does not take the focus from a composer draft; press Tab to answer it. |
 | Workflows | Up / Down select or scroll. Enter / Right drill down or expand agent detail. Left / Esc go back, and Esc closes the pane at the run list. `j` / `k` scroll agent detail, `f` cycles the agent filter, `p` pauses or resumes the run, `s` saves its script, `x` stops the run or selected agent, and `r` restarts the selected agent. |

@@ -31,10 +31,10 @@ pub fn draw(frame: &mut Frame<'_>, model: &Model) {
     let suggestions_height = suggestion_rows(suggestions.len());
     let (composer, cursor) = model.input.layout(area.width.saturating_sub(2), true);
     let composer_height = u16::try_from(composer.len()).unwrap_or(u16::MAX) + 2;
-    let dock_limit = (area.height / 2).min(
-        area.height
-            .saturating_sub(heading_height + suggestions_height + composer_height + 3),
-    );
+    let queued = queued_lines(model, area.width);
+    let queued_height = u16::try_from(queued.len()).unwrap_or(u16::MAX);
+    let fixed_height = heading_height + queued_height + suggestions_height + composer_height + 3;
+    let dock_limit = (area.height / 2).min(area.height.saturating_sub(fixed_height));
     let (workflow_height, question_height) = match (&workflow, &question) {
         (Some(workflow), Some(question)) => {
             let question_height = question.height(area.width).min(dock_limit / 2);
@@ -52,10 +52,11 @@ pub fn draw(frame: &mut Frame<'_>, model: &Model) {
         (None, Some(question)) => (0, question.height(area.width).min(dock_limit)),
         (None, None) => (0, 0),
     };
-    let [heading, body, work, wf, ask, suggest, input, footer] = Layout::vertical([
+    let [heading, body, work, queue, wf, ask, suggest, input, footer] = Layout::vertical([
         Constraint::Length(heading_height),
         Constraint::Min(1),
         Constraint::Length(u16::from(working.is_some())),
+        Constraint::Length(queued_height),
         Constraint::Length(workflow_height),
         Constraint::Length(question_height),
         Constraint::Length(suggestions_height),
@@ -79,6 +80,7 @@ pub fn draw(frame: &mut Frame<'_>, model: &Model) {
             work,
         );
     }
+    frame.render_widget(Paragraph::new(queued), queue);
     if let Some(workflow) = workflow {
         workflow.draw(frame, wf);
     }
@@ -157,9 +159,7 @@ fn transcript_text(model: &Model, width: u16) -> Text<'_> {
         let start = lines.len();
         match entry.kind {
             EntryKind::Prompt => {
-                for line in entry.text.lines() {
-                    lines.push(Line::from(vec!["› ".cyan().bold(), line.bold()]));
-                }
+                lines.extend(prompt_lines(&entry.text));
             }
             EntryKind::Card => lines.extend(
                 entry
@@ -214,18 +214,47 @@ fn transcript_text(model: &Model, width: u16) -> Text<'_> {
     if model.can_retry() {
         lines.push(Line::from("↑ recalls your last message to retry").dark_gray());
     }
-    for input in model.pending() {
-        let marker = if input.queued { "↳ queued " } else { "› " };
-        for (index, line) in input.text.lines().enumerate() {
-            let line = match (input.queued, index) {
-                (false, _) => Line::from(vec![marker.cyan().bold(), line.bold()]),
-                (true, 0) => Line::from(vec![marker.cyan(), line.dark_gray()]),
-                (true, _) => Line::from(vec!["  ".into(), line.dark_gray()]),
-            };
-            lines.push(line);
+    for input in model.pending().filter(|input| !input.queued) {
+        if !lines.is_empty() {
+            lines.push(Line::default());
         }
+        lines.extend(prompt_lines(&input.text));
     }
     Text::from(lines)
+}
+
+fn prompt_lines(text: &str) -> impl Iterator<Item = Line<'_>> {
+    text.lines()
+        .map(|line| Line::from(vec!["› ".cyan().bold(), line.bold()]))
+}
+
+/// One row for each input that waits for the running turn.
+fn queued_lines(model: &Model, width: u16) -> Vec<Line<'_>> {
+    const LABEL: &str = "↳ queued for next step: ";
+    const MAX_ROWS: usize = 3;
+    let width = usize::from(width).saturating_sub(unicode_width(LABEL));
+    let mut lines: Vec<_> = model
+        .pending()
+        .filter(|input| input.queued)
+        .map(|input| {
+            let text = input.text.trim();
+            let first = text.lines().next().unwrap_or_default();
+            let mut row = vec![LABEL.cyan()];
+            if first.len() == text.len() && unicode_width(first) <= width {
+                row.push(first.dark_gray());
+            } else {
+                row.push(clipped(first, width.saturating_sub(1)).dark_gray());
+                row.push("…".dark_gray());
+            }
+            Line::from(row)
+        })
+        .collect();
+    if lines.len() > MAX_ROWS {
+        let more = lines.len() - (MAX_ROWS - 1);
+        lines.truncate(MAX_ROWS - 1);
+        lines.push(Line::from(format!("  … {more} more queued")).dark_gray());
+    }
+    lines
 }
 
 fn tool_lines(lines: &mut Vec<Line<'_>>, tool: &ToolBlock, model: &Model, width: u16) {

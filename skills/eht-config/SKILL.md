@@ -1,0 +1,137 @@
+---
+name: eht-config
+description: Use when creating, editing or debugging an EHT config file (`~/.config/eht/config.yaml` or `<workspace>/.eht/config.yaml`), such as choosing models and reasoning effort, adding hooks or a finish gate, setting the default mode, model routing or output visibility, or fixing an `invalid config` error.
+---
+
+EHT is a terminal UI for the jcode coding agent. It is configured with YAML files. This skill documents their format.
+
+## Files
+
+| File | Scope |
+| --- | --- |
+| `$XDG_CONFIG_HOME/eht/config.yaml`, else `~/.config/eht/config.yaml` | User |
+| `<workspace>/.eht/config.yaml` | One workspace (the directory EHT was opened on; parent directories are not searched) |
+
+- The name is exactly `config.yaml` (not `.yml`). `XDG_CONFIG_HOME` is used only when it is an absolute path.
+- Both files and every field are optional. A missing or empty file changes nothing.
+- A workspace value replaces the user value field by field. Lists are replaced, never concatenated.
+- An omitted field, or one with no value (`default:`), inherits. An empty list (`[]`) is a value: it turns off the user's `hooks.*`, `modes.finish` or `routing.candidates` for that workspace.
+
+## Rules when writing a config
+
+- **Never put secrets in a config file** (API keys, tokens, passwords), including inside hook or finish command lines. EHT has no key for them: it signs in with jcode's credentials, and routing reads `OPENROUTER_API_KEY` from the environment.
+- `hooks` and `modes.finish` run commands on the user's machine, including those in a repository's `.eht/config.yaml`. Open EHT only on repositories you trust, and add these fields only when the user asks.
+- Change only what the user asked for. Put personal preferences in the user file and project rules (finish gate, hooks) in the workspace file.
+
+## Minimal example
+
+```yaml
+models:
+  default: claude-opus-4-5
+```
+
+## Fields
+
+| Field | Type | Default | Meaning |
+| --- | --- | --- | --- |
+| `models.default` | model id | jcode's default | Model of new Sessions. |
+| `models.plan` | model id | `models.default` | Model of PlanGoal planning turns. When this or `models.default` is set, planning turns use it. |
+| `models.subagent` | model id | see meaning | Model of `eht_subagent` children and of workflow agents that name none. Unset: subagents use the Session's model, workflow agents jcode's default. |
+| `models.advisor` | model id | off | Turns on a read-only advisor that reviews the plan before approval and the work before completion. |
+| `models.reasoning_effort` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` | jcode's default | Reasoning effort of new Sessions. Support depends on the model. |
+| `hooks.pre_tool` | command or list | none | Gate run before each of EHT's own `eht_*` tools (not jcode's built-in tools). |
+| `hooks.post_tool` | command or list | none | Observer run after each of those tools. Its result is ignored. |
+| `hooks.pre_tool_timeout_ms` | integer (ms) | `5000` | Time limit of one `pre_tool` command. |
+| `routing.candidates` | list of model ids | off | Models that Jev may pick from when a SKILL.state run starts. Needs `OPENROUTER_API_KEY`; each pick is a paid call. |
+| `routing.jev` | model id | `typesafe/jev-1.13` | OpenRouter model that makes the pick. |
+| `modes.default` | `interactive`, `plangoal` | `interactive` | Mode of a Session until `/mode` changes it. |
+| `modes.grilling` | boolean | `false` | PlanGoal: question the user until the goal is unambiguous before presenting a plan. |
+| `modes.quint` | boolean | `false` | PlanGoal: tell the model to get a Quint spec approved by the user before the plan (an instruction; a plan without one is not blocked). Needs Node and pinned Quint tools (the error prints the install command). |
+| `modes.alloy` | boolean | `false` | Same with Alloy (needs Java 17 or newer). With both on, the model picks one. |
+| `modes.finish` | list of commands | none | Finish gate: each must exit 0 before a SKILL.state run can report done. |
+| `ui.visibility.tool_call` | `hidden`, `rolling`, `full` | `rolling` | Display of tool calls. |
+| `ui.visibility.user_output` | `hidden`, `rolling`, `full` | `rolling` | Display of replies. |
+| `ui.visibility.thought` | `hidden`, `rolling`, `full` | `hidden` | Display of reasoning. |
+| `ui.visibility.rolling_max_lines` | integer, 0 or more | `50` | Line count above which `rolling` output is folded. |
+
+`ui.visibility.*` is read **only from the user file**, once at startup; in a workspace file it is accepted and has no effect. `/show` changes it while EHT runs.
+
+Model ids must be ones the user's jcode providers offer; EHT does not check them when it loads the file.
+
+## Commands in `hooks` and `modes.finish`
+
+- `modes.finish` commands run with `sh -c` in the workspace, in order, each limited to 10 minutes. It takes a list, even for one command. A failure goes back to the model; after repeated failures the run is blocked.
+- Hook commands run in the workspace **without a shell**: quotes work, but pipes, `&&`, `$VAR` and globs do not (call a script for those). `~/` is expanded only in the program path.
+- A hook follows the contract of jcode's hooks (`HOOKS.md`): `JCODE_HOOK_*` environment variables, and for `pre_tool` the tool input as JSON on stdin. A `pre_tool` command blocks the tool by exiting 2 (stderr is the reason) or with a JSON deny. Any other failure, including a timeout, lets the tool run.
+
+## Common setups
+
+Cheaper subagents, a stronger planner and an advisor:
+
+```yaml
+models:
+  default: claude-sonnet-4-5
+  plan: claude-opus-4-5
+  subagent: claude-haiku-4-5
+  advisor: claude-opus-4-5
+  reasoning_effort: medium
+```
+
+Workspace file for a Rust project: plan first, and finish only when checks pass:
+
+```yaml
+modes:
+  default: plangoal
+  grilling: true
+  finish:
+    - cargo fmt --all --check
+    - cargo test
+```
+
+Hooks (one command or a list):
+
+```yaml
+hooks:
+  pre_tool: ~/.config/eht/hooks/check-tool.sh
+  pre_tool_timeout_ms: 10000
+  post_tool:
+    - ~/.config/eht/hooks/log-tool.sh
+```
+
+Model routing:
+
+```yaml
+routing:
+  candidates:
+    - claude-haiku-4-5
+    - claude-opus-4-5
+```
+
+Quieter screen (user file):
+
+```yaml
+ui:
+  visibility:
+    tool_call: hidden
+    thought: rolling
+    rolling_max_lines: 20
+```
+
+## Fixing errors
+
+The message is `invalid config <path>: error: line L column C: ...` and points at the offending text. EHT has no separate check command:
+
+- A bad user file stops EHT at startup.
+- A bad workspace file makes creating a Session fail.
+- After editing, restart `eht` and start a new Session (without `--continue` / `--resume`) to see any error.
+
+| Message contains | Fix |
+| --- | --- |
+| `unknown field` | Fix the spelling or the nesting; the message lists the valid keys. |
+| `unknown variant` | Use one of the listed values, in lowercase (`plangoal`, not `PlanGoal` or `plan_goal`). |
+| `expected mapping start` | A section such as `models:` has no fields under it. Add one or delete the line. |
+| `expected sequence start` | `modes.finish` and `routing.candidates` need a list: `[cargo test]`. |
+| `duplicate mapping key` | Merge the two entries into one. |
+| `did not match any variant of untagged enum HookCommands` | A hook must be a string or a list of strings. |
+| `tabs disallowed` | Indent with spaces. |
+| `invalid u32` | Use a whole number, 0 or more. |

@@ -116,6 +116,10 @@ EHT reads `$XDG_CONFIG_HOME/eht/config.yaml` (default `~/.config/eht/config.yaml
 and then `<workspace>/.eht/config.yaml`; a Workspace value replaces the user
 value field by field. Unknown keys and mistyped values are errors.
 
+Every field is documented for AI agents in the
+[`eht-config` skill](skills/eht-config/SKILL.md); install it with
+`npx skills add smartcrabai/eht --skill eht-config`.
+
 ```yaml
 models:
   default: claude-opus-4-5     # model for new Sessions

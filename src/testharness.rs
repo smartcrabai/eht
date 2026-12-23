@@ -76,6 +76,14 @@ pub struct FakeHarnessState {
     pub refuse_history: bool,
     /// Answers to permission requests: (request id, decision).
     pub permissions: Vec<(String, jcode_sdk::api::PermissionDecision)>,
+    /// Providers whose API key was saved.
+    pub saved_keys: Vec<String>,
+    /// Arguments of the logout commands run.
+    pub logouts: Vec<Vec<String>>,
+    /// Test hook: refuse API keys, repeating the key in the error.
+    pub refuse_api_key: bool,
+    /// Test hook: no runtime commands, as jcode before 1.0.0.
+    pub without_runtime_commands: bool,
     /// Test hook: refuse permission answers, as a bridge without support does.
     pub refuse_permissions: bool,
     /// The model routes that the runtime info lists.
@@ -383,6 +391,46 @@ impl FakeHarness {
                                     frame.id,
                                     ApiEvent::Sessions { sessions },
                                 );
+                            }
+                            ApiRequest::SetApiKey { provider, api_key } => {
+                                let mut state = lock(&server_state);
+                                let event = if state.refuse_api_key {
+                                    ApiEvent::Error {
+                                        code: api::ErrorCode::Internal,
+                                        message: format!("rejected key {api_key}"),
+                                    }
+                                } else {
+                                    state.saved_keys.push(provider.clone());
+                                    ApiEvent::CredentialUpdated {
+                                        provider,
+                                        configured: true,
+                                    }
+                                };
+                                drop(state);
+                                reply(&mut *lock(&writer), frame.id, event);
+                            }
+                            ApiRequest::RuntimeCommand {
+                                session_id,
+                                command,
+                                args,
+                            } => {
+                                let mut state = lock(&server_state);
+                                let event = if state.without_runtime_commands {
+                                    ApiEvent::Error {
+                                        code: api::ErrorCode::UnknownRequest,
+                                        message: "unknown request: runtime_command".into(),
+                                    }
+                                } else {
+                                    state.logouts.push(args);
+                                    ApiEvent::RuntimeCommandResult {
+                                        session_id,
+                                        command,
+                                        data: json!({"errors": []}),
+                                        message: "credential removed".into(),
+                                    }
+                                };
+                                drop(state);
+                                reply(&mut *lock(&writer), frame.id, event);
                             }
                             ApiRequest::Ping => {
                                 reply(&mut *lock(&writer), frame.id, ApiEvent::Pong);

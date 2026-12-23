@@ -1,4 +1,5 @@
-//! `eht [workspace]` — the terminal UI (ADR-0016).
+//! `eht [workspace]` — the terminal UI (ADR-0016) — and the `login`, `logout`
+//! and `auth status` commands (ADR-0026).
 
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -6,26 +7,38 @@ use std::sync::Arc;
 use eht::app::EhtApp;
 use eht::tui::Startup;
 
-fn main() -> ExitCode {
+const USAGE: &str = "usage: eht [workspace] [--continue] [--resume <session-id>]
+       eht login [provider]
+       eht logout <provider>
+       eht auth status
+
+Opens the terminal UI on the workspace (default: the current directory)
+and starts a session right away. --continue resumes the most recent
+session of the workspace, --resume the given one (without an id it
+lists the workspace's sessions and exits).
+
+login, logout and auth status manage jcode's own credential store. For a
+directory with one of those names, use `eht ./login`.";
+
+#[derive(Debug, PartialEq, Eq)]
+enum Command {
+    Version,
+    Help,
+    Login(Option<String>),
+    Logout(String),
+    AuthStatus,
+    Open(std::path::PathBuf, Startup),
+}
+
+/// The error never repeats an argument: one could be a mistyped API key.
+fn parse(args: impl IntoIterator<Item = String>) -> Result<Command, &'static str> {
     let mut workspace = None;
     let mut startup = Startup::New;
-    let mut args = std::env::args().skip(1);
+    let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--version" | "-V" => {
-                println!("eht {}", env!("CARGO_PKG_VERSION"));
-                return ExitCode::SUCCESS;
-            }
-            "--help" | "-h" => {
-                println!(
-                    "usage: eht [workspace] [--continue] [--resume <session-id>]\n\n\
-                     Opens the terminal UI on the workspace (default: the current directory)\n\
-                     and starts a session right away. --continue resumes the most recent\n\
-                     session of the workspace, --resume the given one (without an id it\n\
-                     lists the workspace's sessions and exits)."
-                );
-                return ExitCode::SUCCESS;
-            }
+            "--version" | "-V" => return Ok(Command::Version),
+            "--help" | "-h" => return Ok(Command::Help),
             "--continue" | "-c" => startup = Startup::Continue,
             "--resume" | "-r" => {
                 startup = match args.next() {
@@ -33,13 +46,53 @@ fn main() -> ExitCode {
                     None => Startup::ListAndExit,
                 };
             }
+            "login" | "logout" | "auth" if workspace.is_none() && startup == Startup::New => {
+                return parse_auth(&arg, args.collect());
+            }
             _ => workspace = Some(std::path::PathBuf::from(arg)),
         }
     }
     let workspace = workspace.unwrap_or_else(|| std::path::PathBuf::from("."));
-    let mut telemetry = eht::telemetry::init(open_log());
-    let result = run(&workspace, startup);
-    telemetry.shutdown();
+    Ok(Command::Open(workspace, startup))
+}
+
+fn parse_auth(command: &str, rest: Vec<String>) -> Result<Command, &'static str> {
+    if rest.iter().any(|arg| arg == "--help" || arg == "-h") {
+        return Ok(Command::Help);
+    }
+    if rest.iter().any(|arg| arg.starts_with('-')) || rest.len() > 1 {
+        return Err("unexpected argument (API keys are never passed as arguments)");
+    }
+    match (command, rest.into_iter().next()) {
+        ("login", provider) => Ok(Command::Login(provider)),
+        ("logout", Some(provider)) => Ok(Command::Logout(provider)),
+        ("logout", None) => Err("usage: eht logout <provider>"),
+        (_, Some(word)) if word == "status" => Ok(Command::AuthStatus),
+        _ => Err("usage: eht auth status"),
+    }
+}
+
+fn main() -> ExitCode {
+    let result = match parse(std::env::args().skip(1)) {
+        Ok(Command::Version) => {
+            println!("eht {}", env!("CARGO_PKG_VERSION"));
+            Ok(())
+        }
+        Ok(Command::Help) => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        Ok(Command::Login(provider)) => eht::auth::login(provider.as_deref()),
+        Ok(Command::Logout(provider)) => eht::auth::logout(&provider),
+        Ok(Command::AuthStatus) => eht::auth::status(),
+        Ok(Command::Open(workspace, startup)) => {
+            let mut telemetry = eht::telemetry::init(open_log());
+            let result = run(&workspace, startup);
+            telemetry.shutdown();
+            result
+        }
+        Err(usage) => Err(anyhow::anyhow!(usage)),
+    };
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -115,5 +168,46 @@ fn resolve_startup(app: &EhtApp, workspace: &str, startup: Startup) -> Startup {
             }
         }
         other => other,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Command, Startup, parse};
+
+    fn parsed(line: &str) -> Result<Command, &'static str> {
+        parse(line.split_whitespace().map(str::to_string))
+    }
+
+    #[test]
+    fn auth_commands_take_precedence_over_workspace_names() {
+        assert_eq!(parsed("login"), Ok(Command::Login(None)));
+        assert_eq!(
+            parsed("login claude"),
+            Ok(Command::Login(Some("claude".into())))
+        );
+        assert_eq!(
+            parsed("logout openai"),
+            Ok(Command::Logout("openai".into()))
+        );
+        assert_eq!(parsed("auth status"), Ok(Command::AuthStatus));
+        assert_eq!(parsed("login --help"), Ok(Command::Help));
+        assert_eq!(
+            parsed("./login"),
+            Ok(Command::Open("./login".into(), Startup::New))
+        );
+        assert!(parsed("logout").is_err());
+        assert!(parsed("auth").is_err());
+    }
+
+    #[test]
+    fn a_key_passed_as_an_argument_is_refused_without_repeating_it() {
+        for line in ["login openrouter sk-secret", "login --api-key=sk-secret"] {
+            let error = parsed(line).err().unwrap_or_default();
+            assert!(
+                !error.is_empty() && !error.contains("sk-secret"),
+                "{line}: {error}"
+            );
+        }
     }
 }

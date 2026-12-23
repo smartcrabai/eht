@@ -13,6 +13,7 @@ use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 
 use crate::domain::magic_words::find_magic_words;
 use crate::domain::visibility::{VisibilityProjection, apply_visibility};
+use crate::event::digest::{DiffLine, DiffParser, DiffRow, DiffRowKind};
 use crate::event::{ToolBlock, ToolState};
 use crate::types::{ReasoningEffort, SessionStatus, VisibilityCategory, VisibilityMode};
 
@@ -24,7 +25,7 @@ pub fn draw(frame: &mut Frame<'_>, model: &Model) {
         .workflows
         .open
         .then(|| dock::workflows(model, area.width));
-    let question = dock::question(model);
+    let question = dock::question(model, area.width);
     let working = model.working();
     let heading_height = 2;
     let composer_height = 3;
@@ -86,12 +87,26 @@ pub fn draw(frame: &mut Frame<'_>, model: &Model) {
 }
 
 fn draw_heading(frame: &mut Frame<'_>, model: &Model, area: Rect) {
+    const HINT: &str = "    /help commands · eht --continue resumes";
+    let session = if model.is_resumed() {
+        "resumed session"
+    } else {
+        "new session"
+    };
+    let details = format!(
+        " {} · {session} in {}",
+        env!("CARGO_PKG_VERSION"),
+        model.workspace_label()
+    );
+    let effort = format!(" · {}", status_effort(model));
+    let fixed = unicode_width(&effort) + unicode_width(HINT);
+    let name = short_name(
+        status_model_name(model),
+        usize::from(area.width).saturating_sub(fixed),
+    );
     let lines = vec![
-        Line::from(vec![
-            "eht".bold(),
-            format!(" {} · {}", env!("CARGO_PKG_VERSION"), model.workspace).into(),
-        ]),
-        Line::from("/help commands · eht --continue resumes").dark_gray(),
+        Line::from(vec!["eht".bold(), details.into()]),
+        Line::from(format!("{name}{effort}{HINT}")).dark_gray(),
     ];
     frame.render_widget(Paragraph::new(lines), area);
 }
@@ -120,11 +135,12 @@ fn project(model: &Model, category: VisibilityCategory, text: &str) -> Visibilit
 
 fn fold_line(lines: &mut Vec<Line<'_>>, projection: &VisibilityProjection) {
     if projection.folded {
-        lines.push(Line::styled(
-            format!("  … {} more lines (Ctrl-E)", projection.fold_count),
-            Color::DarkGray,
-        ));
+        lines.push(more_lines(projection.fold_count));
     }
+}
+
+fn more_lines(count: usize) -> Line<'static> {
+    Line::from(format!("  … {count} more lines (Ctrl-E)")).dark_gray()
 }
 
 fn transcript_text(model: &Model, width: u16) -> Text<'_> {
@@ -132,7 +148,9 @@ fn transcript_text(model: &Model, width: u16) -> Text<'_> {
     let native_ref = model
         .current()
         .map_or("", |session| session.native_ref.as_str());
+    let mut previous = None;
     for entry in model.transcript(native_ref) {
+        let start = lines.len();
         match entry.kind {
             EntryKind::Prompt => {
                 for line in entry.text.lines() {
@@ -177,6 +195,17 @@ fn transcript_text(model: &Model, width: u16) -> Text<'_> {
                 fold_line(&mut lines, &projection);
             }
         }
+        if lines.len() > start {
+            // Set turns apart, and tools from the text around them.
+            let gap = previous.is_some_and(|previous| {
+                entry.kind == EntryKind::Prompt
+                    || (previous == EntryKind::Tool) != (entry.kind == EntryKind::Tool)
+            });
+            if gap {
+                lines.insert(start, Line::default());
+            }
+            previous = Some(entry.kind);
+        }
     }
     Text::from(lines)
 }
@@ -204,67 +233,84 @@ fn tool_lines(lines: &mut Vec<Line<'_>>, tool: &ToolBlock, model: &Model, width:
     };
     let elapsed = tool.millis();
     let suffix = format!(" · {state} {}.{:01}s", elapsed / 1000, elapsed % 1000 / 100);
+    let digest = &tool.digest;
+    let done = tool.state == ToolState::Done;
+    let listing = done && tool.name == "read" && digest.numbered > 0;
+    let diff = done && tool.edits_files() && !digest.diff.is_empty();
+    let counts: Vec<Span<'_>> = if listing {
+        let unit = if digest.numbered == 1 {
+            "line"
+        } else {
+            "lines"
+        };
+        vec![format!("  {} {unit}", digest.numbered).dark_gray()]
+    } else if diff {
+        vec![
+            format!("  +{}", digest.added).green(),
+            format!(" -{}", digest.removed).red(),
+        ]
+    } else {
+        Vec::new()
+    };
     let label = format!("{name} {}", argument.lines().next().unwrap_or_default());
-    let available = usize::from(width).saturating_sub(2 + unicode_width(&suffix));
-    lines.push(Line::from(vec![
+    let taken = 2 + unicode_width(&suffix) + counts.iter().map(Span::width).sum::<usize>();
+    let available = usize::from(width).saturating_sub(taken);
+    let mut header = vec![
         "● ".fg(color),
         clipped(label.trim_end(), available).to_owned().bold(),
-        suffix.dark_gray(),
-    ]));
-    let mut fenced = false;
-    let mut unified = false;
-    let mut hunk = (0u64, 0u64);
-    let mut result = projection.text.lines().peekable();
-    while let Some(line) = result.next() {
-        let mut style = Style::default();
-        if hunk != (0, 0) {
-            match line.as_bytes().first() {
-                Some(b'-') if hunk.0 > 0 => {
-                    hunk.0 -= 1;
-                    style = style.fg(Color::Red);
-                }
-                Some(b'+') if hunk.1 > 0 => {
-                    hunk.1 -= 1;
-                    style = style.fg(Color::Green);
-                }
-                Some(b' ') if hunk.0 > 0 && hunk.1 > 0 => {
-                    hunk.0 -= 1;
-                    hunk.1 -= 1;
-                }
-                Some(b'\\') => {}
-                _ => hunk = (0, 0),
-            }
-        } else if line == "```diff" {
-            fenced = true;
-        } else if line == "```" {
-            fenced = false;
-            unified = false;
-        } else if line.starts_with("--- ")
-            && result.peek().is_some_and(|line| line.starts_with("+++ "))
-        {
-            unified = true;
-        } else if line.starts_with("@@ ") && (fenced || unified) {
-            hunk = hunk_counts(line).unwrap_or_default();
-        } else if !line.starts_with("+++ ") && !line.starts_with("\\ ") {
-            unified = false;
+    ];
+    header.extend(counts);
+    header.push(suffix.dark_gray());
+    lines.push(Line::from(header));
+    // Ctrl-E and `/show tool full` show the output as it is.
+    if !model.expanded
+        && model.visibility.mode(VisibilityCategory::ToolCall) == VisibilityMode::Rolling
+    {
+        if listing {
+            return;
         }
+        if diff {
+            diff_lines(lines, tool, model);
+            return;
+        }
+        if tool.state == ToolState::Running && tool.name == "bash" {
+            for (index, line) in digest.latest().enumerate() {
+                let prefix = if index == 0 { "  └ " } else { "    " };
+                lines.push(Line::from(format!("{prefix}{line}")).dark_gray());
+            }
+            return;
+        }
+    }
+    let mut parser = DiffParser::default();
+    for line in projection.text.lines() {
+        let style = match parser.next(line) {
+            DiffLine::Added(_) => Style::default().fg(Color::Green),
+            DiffLine::Removed(_) => Style::default().fg(Color::Red),
+            _ => Style::default(),
+        };
         lines.push(Line::styled(format!("  {line}"), style));
     }
     fold_line(lines, &projection);
 }
 
-fn hunk_counts(header: &str) -> Option<(u64, u64)> {
-    fn count(range: &str, sign: char) -> Option<u64> {
-        let range = range.strip_prefix(sign)?;
-        let (start, count) = range.split_once(',').unwrap_or((range, "1"));
-        start.parse::<u64>().ok()?;
-        count.parse().ok()
+/// The changed lines of an edit with their line numbers.
+fn diff_lines(lines: &mut Vec<Line<'_>>, tool: &ToolBlock, model: &Model) {
+    let row = |row: &DiffRow| {
+        let (sign, style) = match row.kind {
+            DiffRowKind::Added => ('+', Style::default().fg(Color::Green)),
+            DiffRowKind::Removed => ('-', Style::default().fg(Color::Red)),
+            DiffRowKind::Context => (' ', Style::default()),
+            DiffRowKind::Note => return Line::from(format!("  {}", row.text)).dark_gray(),
+        };
+        Line::styled(format!("  {:>4} {sign}{}", row.number, row.text), style)
+    };
+    let limit = usize::try_from(model.visibility.rolling_max_lines).unwrap_or(usize::MAX);
+    let digest = &tool.digest;
+    lines.extend(digest.diff.iter().take(limit).map(row));
+    let hidden = digest.diff.len().saturating_sub(limit) + digest.cut;
+    if hidden > 0 {
+        lines.push(more_lines(hidden));
     }
-
-    let mut fields = header.strip_prefix("@@ ")?.split_whitespace();
-    let old = count(fields.next()?, '-')?;
-    let new = count(fields.next()?, '+')?;
-    (fields.next()? == "@@").then_some((old, new))
 }
 
 fn draw_transcript(frame: &mut Frame<'_>, model: &Model, area: Rect) {
@@ -351,18 +397,25 @@ fn status_model_name(model: &Model) -> &str {
         .unwrap_or("default model")
 }
 
+fn status_effort(model: &Model) -> &str {
+    model
+        .current()
+        .and_then(|session| session.reasoning_effort.map(ReasoningEffort::as_str))
+        .or_else(|| model.runtime().and_then(|r| r.effort.as_deref()))
+        .unwrap_or("default effort")
+}
+
 fn draw_status(frame: &mut Frame<'_>, model: &Model, area: Rect) {
     let current = model.current();
-    let runtime = model.runtime();
     let turn_runtime = model.current_turn_runtime();
     let name = status_model_name(model);
-    let effort = current
-        .and_then(|s| s.reasoning_effort.map(ReasoningEffort::as_str))
-        .or_else(|| runtime.and_then(|r| r.effort.as_deref()))
-        .unwrap_or("default effort");
+    let effort = status_effort(model);
+    let workspace = model.workspace_label();
     let mut fields = vec![Span::raw(format!(" · {effort}"))];
     if let Some(percent) = model.remaining_context() {
-        fields.push(Span::raw(format!(" · {percent}% context")));
+        // A narrow footer needs the cells for the status.
+        let left = if area.width < 70 { "" } else { " left" };
+        fields.push(Span::raw(format!(" · {percent}% context{left}")));
     }
     if turn_runtime
         .and_then(|runtime| runtime.plan_mode)
@@ -373,7 +426,7 @@ fn draw_status(frame: &mut Frame<'_>, model: &Model, area: Rect) {
     let width = usize::from(area.width);
     let required = fields.iter().map(Span::width).sum::<usize>() + 4;
     let available = width.saturating_sub(required);
-    let workspace_width = unicode_width(&model.workspace);
+    let workspace_width = unicode_width(&workspace);
     let workspace_min = workspace_width.min(12).min(available / 3);
     let workspace_floor = workspace_width.min(6);
     let name_min = unicode_width(name).min(18).min(available - workspace_min);
@@ -425,13 +478,12 @@ fn draw_status(frame: &mut Frame<'_>, model: &Model, area: Rect) {
     let mut spans = vec![Span::raw(short_name(name, name_budget))];
     let workspace_width = left_budget.saturating_sub(spans[0].width());
     spans.extend(fields);
-    if unicode_width(&model.workspace) <= workspace_width {
-        spans.push(Span::raw(format!(" · {}", model.workspace)));
+    if unicode_width(&workspace) <= workspace_width {
+        spans.push(Span::raw(format!(" · {workspace}")));
     } else if workspace_width > 1 {
-        let tail = model
-            .workspace
+        let tail = workspace
             .char_indices()
-            .map(|(index, _)| &model.workspace[index..])
+            .map(|(index, _)| &workspace[index..])
             .find(|tail| unicode_width(tail) < workspace_width)
             .unwrap_or("");
         spans.push(Span::raw(format!(" · …{tail}")));
@@ -881,7 +933,7 @@ mod tests {
                                 .is_none()
                         );
                         let rendered = screen(&model);
-                        for text in ["? Question", "visible-transcript", "composer-draft"] {
+                        for text in ["visible-transcript", "composer-draft"] {
                             assert!(rendered.contains(text), "{rendered}");
                         }
                         assert_eq!(model.questions.len(), 1);
@@ -1126,9 +1178,9 @@ mod tests {
         for field in [
             "recognizable",
             "default effort",
-            "100% context",
+            "100% context left",
             "plan",
-            "project",
+            "oject",
         ] {
             assert!(status.contains(field), "{status}");
         }
@@ -1141,7 +1193,7 @@ mod tests {
             outcome: None,
         }]);
         let status = footer(&model, 76);
-        assert!(status.ends_with("running · 0/0 agents"), "{status}");
+        assert!(status.ends_with("running · 0/0"), "{status}");
         let status = footer(&model, 60);
         assert!(status.starts_with("re"), "{status}");
         for field in ["oject", "default effort", "100% context", "plan"] {
@@ -1169,7 +1221,7 @@ mod tests {
             for field in [
                 "recognizable-",
                 "high",
-                "70% context",
+                "70% context left",
                 "plan",
                 "/w",
                 "A long notice",

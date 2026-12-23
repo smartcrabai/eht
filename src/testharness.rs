@@ -262,8 +262,8 @@ impl FakeHarness {
                             } => {
                                 lock(&server_state).sent_sessions.push(session_id.clone());
                                 match content.as_str() {
-                                    "render-diff" | "render-stop" | "render-usage"
-                                    | "render-no-budget" => {
+                                    "render-compact" | "render-diff" | "render-stop"
+                                    | "render-usage" | "render-no-budget" => {
                                         for event in rendering_scenario(&session_id, &content) {
                                             api::write_frame(
                                                 &mut *lock(&writer),
@@ -731,6 +731,70 @@ fn rendering_events(session: &str) -> Vec<jcode_sdk::ApiEvent> {
     ]
 }
 
+/// A listing, an edit and a command with the output shapes of jcode's tools.
+/// The turn stays open while the command runs.
+#[cfg(unix)]
+fn compact_events(session: &str) -> Vec<jcode_sdk::ApiEvent> {
+    use jcode_sdk::ApiEvent;
+
+    let start = |id: &str, input: &str| {
+        [
+            ApiEvent::ToolStart {
+                session_id: session.into(),
+                call_id: id.into(),
+                name: id.into(),
+            },
+            ApiEvent::ToolInputDelta {
+                session_id: session.into(),
+                call_id: id.into(),
+                delta: input.into(),
+            },
+        ]
+    };
+    let done = |id: &str, output: &str| ApiEvent::ToolDone {
+        session_id: session.into(),
+        call_id: id.into(),
+        name: id.into(),
+        output: output.into(),
+        error: None,
+    };
+    let text = |text: &str| ApiEvent::TextDelta {
+        session_id: session.into(),
+        text: text.into(),
+        message_id: Some(text.into()),
+    };
+    let mut events = vec![text("I will look at the greeting first.")];
+    events.extend(start("read", r#"{"file_path":"src/greet.rs"}"#));
+    events.push(done(
+        "read",
+        "    1\tfn greet() {\n    2\t    println!(\"hello\");\n    3\t}\n",
+    ));
+    events.extend(start("edit", r#"{"file_path":"src/greet.rs"}"#));
+    events.push(done(
+        "edit",
+        concat!(
+            "Edited src/greet.rs: replaced 1 occurrence(s)\n",
+            "2-     println!(\"hello\");\n2+     println!(\"good morning\");\n\n",
+            "Context after edit (lines 1-3):\n   1│ fn greet() {\n\n",
+            "File diff:\n```diff\n--- a/src/greet.rs\n+++ b/src/greet.rs\n",
+            "@@ -1,3 +1,3 @@\n fn greet() {\n-    println!(\"hello\");\n",
+            "+    println!(\"good morning\");\n }\n```\n"
+        ),
+    ));
+    events.push(text("The greeting is changed. Now the tests."));
+    events.extend(start("bash", r#"{"command":"cargo test"}"#));
+    events.push(ApiEvent::ToolOutputDelta {
+        session_id: session.into(),
+        call_id: "bash".into(),
+        delta: concat!(
+            "test case_1 ... ok\ntest case_2 ... ok\ntest case_3 ... ok\ntest case_4 ... ok\n",
+            "test case_5 ... ok\ntest case_6 ... ok\ntest case_7 ... ok\n"
+        )
+        .into(),
+    });
+    events
+}
+
 #[cfg(unix)]
 fn rendering_scenario(session: &str, prompt: &str) -> Vec<jcode_sdk::ApiEvent> {
     use jcode_sdk::ApiEvent;
@@ -742,6 +806,9 @@ fn rendering_scenario(session: &str, prompt: &str) -> Vec<jcode_sdk::ApiEvent> {
             message: "provider rejected request".into(),
             provider_stop_reason: None,
         }];
+    }
+    if prompt == "render-compact" {
+        return compact_events(session);
     }
     let mut events = if prompt == "render-diff" {
         vec![

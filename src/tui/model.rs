@@ -3,8 +3,10 @@
 //!
 //! Pure: no terminal and no jcode, so every rule here is unit-testable.
 
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
@@ -227,6 +229,10 @@ pub(crate) struct RuntimeView {
 #[derive(Debug, Default)]
 pub struct Model {
     pub workspace: String,
+    /// The home directory, by every name it has; shown as `~`.
+    pub(crate) home: Vec<PathBuf>,
+    /// Id of the Session this process resumed at startup.
+    pub(crate) resumed: Option<String>,
     pub sessions: Vec<SessionView>,
     /// Index into `sessions` of the focused Session.
     pub selected: usize,
@@ -286,6 +292,27 @@ impl Model {
     #[must_use]
     pub fn transcript(&self, native_ref: &str) -> &[Entry] {
         self.transcripts.get(native_ref).map_or(&[], Vec::as_slice)
+    }
+
+    /// The workspace path, with `~` for the home directory.
+    pub(crate) fn workspace_label(&self) -> Cow<'_, str> {
+        let path = Path::new(&self.workspace);
+        match self
+            .home
+            .iter()
+            .find_map(|home| path.strip_prefix(home).ok())
+        {
+            None => Cow::Borrowed(&self.workspace),
+            Some(rest) if rest.as_os_str().is_empty() => Cow::Borrowed("~"),
+            Some(rest) => Cow::Owned(format!("~/{}", rest.display())),
+        }
+    }
+
+    /// Whether the shown Session was resumed at startup.
+    pub(crate) fn is_resumed(&self) -> bool {
+        self.resumed
+            .as_ref()
+            .is_some_and(|id| self.current().is_none_or(|session| session.id == *id))
     }
 
     pub(crate) fn runtime(&self) -> Option<&RuntimeView> {
@@ -679,6 +706,7 @@ impl Model {
             }
             if tool.output.is_empty() {
                 tool.output.clone_from(&previous.output);
+                tool.digest.clone_from(&previous.digest);
             }
             tool.started = previous.started;
             if *previous == tool {
@@ -1249,6 +1277,7 @@ fn trim_transcript(entries: &mut Vec<Entry>) {
                     + tool.input.len()
                     + tool.display_argument.len()
                     + tool.output.len()
+                    + tool.digest.bytes()
                     + tool.error.as_ref().map_or(0, String::len)
             })
     }

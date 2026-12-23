@@ -170,7 +170,14 @@ fn choice_row(choice: &Choice, selected: bool, width: u16) -> Line<'static> {
         if selected { "› ".into() } else { "  ".into() },
         Span::raw(name),
         // Uncoloured when selected, so that the highlight is one block.
-        Span::styled(login, if selected { Color::Reset } else { Color::DarkGray }),
+        Span::styled(
+            login,
+            if selected {
+                Color::Reset
+            } else {
+                Color::DarkGray
+            },
+        ),
         mark.bold(),
     ]);
     if selected { line.reversed() } else { line }

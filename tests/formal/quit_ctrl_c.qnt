@@ -1,7 +1,8 @@
-// Quitting with two Ctrl+C presses in the terminal UI: the first press clears
-// the draft and interrupts a live turn, a second one within 2 s quits. Quitting
-// restores the terminal and waits a bounded time until the daemon has been asked
-// to stop the turn (src/tui/model.rs, src/tui/mod.rs, src/app.rs).
+// Quitting with two Ctrl+C presses in the terminal UI: the first press
+// interrupts a turn that runs or is being sent and keeps the draft, or clears
+// the draft when there is none; a second one within 2 s quits. Quitting restores
+// the terminal and waits a bounded time until the daemon has been asked to stop
+// the turn (src/tui/model.rs, src/tui/mod.rs, src/app.rs).
 module quit_ctrl_c {
   // `Sending`: the prompt has not reached the daemon yet, so it cannot be
   // cancelled yet. `Stopping`: interrupted, the cancel is still to be sent.

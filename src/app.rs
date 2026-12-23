@@ -2365,13 +2365,16 @@ impl EhtApp {
             bail!("createSession: unknown provider \"{provider}\"");
         };
         if !view.available {
-            let fix = if view.login_command.is_empty() {
-                String::new()
-            } else {
-                format!(" Run: {}", view.login_command)
-            };
+            // The footer clips long notices, so the command to run comes first.
+            if view.login_command.is_empty() {
+                bail!(
+                    "createSession: provider \"{provider}\" is not authenticated ({})",
+                    view.status
+                );
+            }
             bail!(
-                "createSession: provider \"{provider}\" is not authenticated ({}).{fix}",
+                "Run `{}`: provider \"{provider}\" is not authenticated ({})",
+                view.login_command,
                 view.status
             );
         }

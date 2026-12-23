@@ -24,6 +24,86 @@ pub struct Choice {
     pub current: bool,
 }
 
+/// The prefixes with which a `/model` argument names a connection: jcode's
+/// routes and its built-in OpenAI-compatible profiles.
+const CONNECTIONS: &[&str] = &[
+    "302ai",
+    "alibaba-coding-plan",
+    "anthropic-api",
+    "antigravity",
+    "azure",
+    "baseten",
+    "bedrock",
+    "belvedir",
+    "celeris",
+    "cerebras",
+    "chutes",
+    "claude",
+    "claude-api",
+    "claude-oauth",
+    "comtegra",
+    "conifer",
+    "copilot",
+    "cortecs",
+    "cursor",
+    "deepinfra",
+    "deepseek",
+    "fireworks",
+    "firmware",
+    "fpt",
+    "gemini",
+    "gemini-api",
+    "google",
+    "grok-build",
+    "groq",
+    "huggingface",
+    "jcode",
+    "kimi",
+    "lmstudio",
+    "meta-muse",
+    "minimax",
+    "mistral",
+    "moonshotai",
+    "muse-subscription",
+    "nebius",
+    "novita",
+    "nvidia-nim",
+    "ollama",
+    "openai",
+    "openai-api",
+    "openai-compatible",
+    "openai-oauth",
+    "opencode",
+    "opencode-go",
+    "openrouter",
+    "orcarouter",
+    "perplexity",
+    "scaleway",
+    "stackit",
+    "togetherai",
+    "venice",
+    "xai",
+    "xiaomi-mimo",
+    "yolo-auto",
+    "zai",
+];
+
+/// The model id of a `/model` argument, to show it. A `:` that belongs to the
+/// id, as in `vendor/model:free`, stays.
+#[must_use]
+pub fn model_name(spec: &str) -> &str {
+    let Some((prefix, model)) = spec.split_once(':') else {
+        return spec;
+    };
+    // `claude-oauth@account` names one of several logins.
+    let connection = prefix.split_once('@').map_or(prefix, |(method, _)| method);
+    if CONNECTIONS.contains(&connection) {
+        model
+    } else {
+        spec
+    }
+}
+
 /// The id `jcode auth status` uses for a route's login, if it has one.
 fn login_id(route: &ModelRouteInfo) -> Option<&str> {
     let method = route.api_method.as_str();
@@ -226,6 +306,25 @@ mod tests {
             ("gemini-a", "Gemini", "code-assist-oauth", "gemini-a"),
         ] {
             assert_eq!(spec(&route(model, provider, method)), expected);
+        }
+    }
+
+    #[test]
+    fn the_shown_name_is_the_model_id_alone() {
+        for (spec, shown) in [
+            (
+                "claude-oauth@claude-jdoe:claude-haiku-5-5",
+                "claude-haiku-5-5",
+            ),
+            ("claude-api:claude-a", "claude-a"),
+            ("openrouter:vendor/model:free", "vendor/model:free"),
+            ("vendor/model:free", "vendor/model:free"),
+            ("ollama:llama3:8b", "llama3:8b"),
+            ("llama3:8b", "llama3:8b"),
+            ("us.anthropic.claude-a-v1:0", "us.anthropic.claude-a-v1:0"),
+            ("gpt-a", "gpt-a"),
+        ] {
+            assert_eq!(model_name(spec), shown);
         }
     }
 

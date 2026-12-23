@@ -513,7 +513,7 @@ fn status_model_name(model: &Model) -> &str {
     model
         .current_turn_runtime()
         .and_then(|r| r.model.as_deref())
-        .or_else(|| current.and_then(|s| s.model.as_deref()))
+        .or_else(|| current.and_then(|s| s.model.as_deref().map(|spec| model.model_name(spec))))
         .or_else(|| {
             (!current.is_some_and(|s| {
                 matches!(
@@ -1081,6 +1081,41 @@ mod tests {
         assert!(!screen.contains("l3-tail"));
         model.expanded = true;
         assert!(rendered(&model).contains("l3-tail"));
+    }
+
+    #[test]
+    fn a_chosen_model_is_shown_without_its_connection() {
+        for (spec, shown) in [
+            (
+                "claude-oauth@claude-jdoe:claude-haiku-5-5",
+                "claude-haiku-5-5",
+            ),
+            ("openrouter:vendor/model:free", "vendor/model:free"),
+            // A profile of the user's own, known from the loaded list.
+            ("my-server:local-model", "local-model"),
+        ] {
+            let mut model = model_with_session();
+            for c in "/model".chars() {
+                press(&mut model, ratatui::crossterm::event::KeyCode::Char(c));
+            }
+            press(&mut model, ratatui::crossterm::event::KeyCode::Enter);
+            model.apply_event(
+                "tui.models",
+                &json!({"request": 1, "models": [
+                    {"value": "my-server:local-model", "name": "local-model"},
+                ]}),
+            );
+            press(&mut model, ratatui::crossterm::event::KeyCode::Esc);
+            model.sessions[0].model = Some(spec.to_string());
+            let screen = rows(&snapshot(&model, 80, 24));
+            let footer = screen.last().unwrap();
+            assert!(
+                screen[1].starts_with(&format!("{shown} ·")),
+                "{}",
+                screen[1]
+            );
+            assert!(footer.starts_with(&format!("{shown} ·")), "{footer}");
+        }
     }
 
     #[test]

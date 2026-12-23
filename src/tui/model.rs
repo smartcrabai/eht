@@ -310,6 +310,9 @@ pub struct Model {
     pub focus: Focus,
     /// The open list of a command's arguments.
     pub(crate) choices: Option<ChoiceList>,
+    /// Model ids by the `/model` argument that reaches them, from the lists
+    /// loaded so far; a profile the user named is not otherwise recognised.
+    shown_names: HashMap<String, String>,
     /// Numbers the `/model` loads, to drop a reply nothing waits for.
     last_request: u64,
     /// Set by Ctrl+C: another one before this instant quits.
@@ -418,6 +421,13 @@ impl Model {
         self.resumed
             .as_ref()
             .is_some_and(|id| self.current().is_none_or(|session| session.id == *id))
+    }
+
+    /// The name to show for a `/model` argument.
+    pub(crate) fn model_name<'a>(&'a self, spec: &'a str) -> &'a str {
+        self.shown_names
+            .get(spec)
+            .map_or_else(|| crate::models::model_name(spec), String::as_str)
     }
 
     pub(crate) fn runtime(&self) -> Option<&RuntimeView> {
@@ -1312,6 +1322,10 @@ impl Model {
             return;
         };
         if let Ok(models) = Vec::<Choice>::deserialize(&payload["models"]) {
+            let names = models
+                .iter()
+                .map(|choice| (choice.value.clone(), choice.name.clone()));
+            self.shown_names.extend(names);
             list.fill(models);
             self.revision += 1;
             return;

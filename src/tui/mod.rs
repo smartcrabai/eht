@@ -413,7 +413,8 @@ pub(crate) fn execute(app: &EhtApp, action: Action) -> Result<Option<Frame>> {
         }
         Action::SetModel { session_id, model } => {
             app.set_model(&session_id, &model)?;
-            notice(format!("Model {model} applies from the next turn"))
+            let name = crate::models::model_name(&model);
+            notice(format!("Model {name} applies from the next turn"))
         }
         Action::SetEffort { session_id, effort } => {
             app.set_run_options(&session_id, false, Some(effort))?;

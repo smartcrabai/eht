@@ -211,6 +211,9 @@ fn transcript_text(model: &Model, width: u16) -> Text<'_> {
             previous = Some(entry.kind);
         }
     }
+    if model.can_retry() {
+        lines.push(Line::from("↑ recalls your last message to retry").dark_gray());
+    }
     Text::from(lines)
 }
 
@@ -335,15 +338,19 @@ fn draw_transcript(frame: &mut Frame<'_>, model: &Model, area: Rect) {
     let below = total - top - rows.height;
     frame.render_widget(paragraph.scroll((top, 0)), rows);
     frame.render_widget(
-        Line::from(format!("↓ {below} lines below")).dark_gray(),
+        Line::from(format!("↓ {below} lines below · PgDn / End"))
+            .dark_gray()
+            .right_aligned(),
         marker,
     );
 }
 
-/// Rows of the suggestion list; longer lists scroll with the selection.
+/// Rows of the suggestion list with its hint; longer lists scroll with the
+/// selection.
 fn suggestion_rows(count: usize) -> u16 {
     const MAX_ROWS: u16 = 6;
-    u16::try_from(count).unwrap_or(u16::MAX).min(MAX_ROWS)
+    let rows = u16::try_from(count).unwrap_or(u16::MAX).min(MAX_ROWS);
+    rows + u16::from(rows > 0)
 }
 
 fn draw_suggestions(
@@ -352,9 +359,17 @@ fn draw_suggestions(
     selected: usize,
     area: Rect,
 ) {
-    if suggestions.is_empty() {
+    let Some(suggestion) = suggestions.first() else {
         return;
-    }
+    };
+    let hint = if suggestion.prefix == '/' {
+        "↑↓ select · Tab complete · Enter run · Esc close"
+    } else {
+        "↑↓ select · Tab insert · Esc close"
+    };
+    let [area, hint_area] =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);
+    frame.render_widget(Line::from(hint).dark_gray(), hint_area);
     let selected = selected.min(suggestions.len() - 1);
     let first = (selected + 1).saturating_sub(usize::from(area.height));
     let rows: Vec<_> = suggestions
@@ -399,7 +414,7 @@ fn draw_input(
     let editing = model.focus == Focus::Input;
     if model.input.is_empty() {
         lines[0].spans.push(if editing {
-            "Message eht · /help for commands".dark_gray()
+            "Message eht  ( / commands · @ files )".dark_gray()
         } else {
             "Tab to message eht".dark_gray()
         });
@@ -748,9 +763,8 @@ mod tests {
             let render = |model: &Model| rows(&snapshot(model, width, height)).join("\n");
             let screen = render(&model);
             let suggestion = screen.lines().skip(2).position(|row| {
-                row.split_once("/help").is_some_and(|(_, description)| {
-                    description.chars().any(char::is_alphabetic) && !row.contains("for commands")
-                })
+                row.split_once("/help")
+                    .is_some_and(|(_, description)| description.chars().any(char::is_alphabetic))
             });
             let draft = screen
                 .lines()
@@ -862,7 +876,10 @@ mod tests {
                 .unwrap();
             assert!(last < 60, "{screen}");
             assert!(
-                screen.contains(&format!("↓ {} lines below", 60 - last)),
+                screen.lines().any(|row| {
+                    let marker = format!(" ↓ {} lines below · PgDn / End", 60 - last);
+                    row.ends_with(&marker)
+                }),
                 "{screen}"
             );
             press(&mut model, return_key);

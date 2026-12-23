@@ -12,7 +12,7 @@ use crate::event::{ToolBlock, ToolState};
 use crate::tui::files::FileIndex;
 use crate::types::{VisibilityMode, VisibilitySettings};
 
-const COMPOSER_HINT: &str = "› Message eht · /help for commands";
+const COMPOSER_HINT: &str = "› Message eht  ( / commands · @ files )";
 const SESSION_FOOTER: &str = "m-1 · high · /w";
 
 #[test]
@@ -105,14 +105,16 @@ fn multiline_composer_grids() {
 
 #[test]
 fn suggestion_grids() {
+    const COMMAND_HINT: &str = "↑↓ select · Tab complete · Enter run · Esc close";
     let mut model = session("idle");
     model.files = FileIndex::listed(
         "/w",
         &["docs/notes.md", "notes.txt", "src/note.rs", "readme"],
     );
-    for (draft, dock) in [
+    for (draft, hint, mut dock) in [
         (
             "/mo",
+            COMMAND_HINT,
             vec![
                 "› /mode interactive|plangoal  set the session mode",
                 "  /model <id>                 set the model",
@@ -120,6 +122,7 @@ fn suggestion_grids() {
         ),
         (
             "/",
+            COMMAND_HINT,
             vec![
                 "› /browse                     open the latest card in terminal-browser",
                 "  /copy                       copy the latest response",
@@ -131,9 +134,11 @@ fn suggestion_grids() {
         ),
         (
             "read @note",
+            "↑↓ select · Tab insert · Esc close",
             vec!["› @docs/notes.md", "  @notes.txt", "  @src/note.rs"],
         ),
     ] {
+        dock.push(hint);
         model.input = draft.into();
         for (size, rows) in [(WIDE, 24), (NARROW, 18)] {
             Grid {
@@ -496,6 +501,47 @@ fn error_grids() {
         }
         .assert(&model);
     }
+}
+
+/// The hint is there only while Up brings the message of the failed turn back.
+#[test]
+fn retry_grids() {
+    let mut model = session("idle");
+    model.input = "Try this".into();
+    press(&mut model, KeyCode::Enter);
+    stream(
+        &mut model,
+        json!({"error": true, "text": "Provider rejected request"}),
+    );
+    let grid = |model: &Model, hint: &[&str], composer: &str, status: &str| {
+        let turn = ["› Try this", "✗ Provider rejected request"];
+        let transcript = [&turn, hint].concat();
+        for (size, rows) in [(WIDE, 24), (NARROW, 18)] {
+            Grid {
+                size,
+                transcript: &transcript,
+                blank_rows: rows - transcript.len(),
+                dock: &[],
+                composer,
+                footer: (SESSION_FOOTER, status),
+            }
+            .assert(model);
+        }
+    };
+    grid(&model, &[], COMPOSER_HINT, "Ctrl-D quit");
+    let mut failed = model.current().expect("a session").clone();
+    failed.status = crate::types::SessionStatus::Error;
+    model.apply_event("sessions", &json!({"sessions": [failed]}));
+    let hint = ["↑ recalls your last message to retry"];
+    grid(&model, &hint, COMPOSER_HINT, "error");
+    press(&mut model, KeyCode::Up);
+    grid(&model, &[], "› Try this", "error");
+    press(&mut model, KeyCode::Down);
+    grid(&model, &hint, COMPOSER_HINT, "error");
+    // Now Up would bring the command back.
+    model.input = "/show tool rolling".into();
+    press(&mut model, KeyCode::Enter);
+    grid(&model, &[], COMPOSER_HINT, "error");
 }
 
 #[test]

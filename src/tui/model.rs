@@ -399,6 +399,26 @@ impl Model {
         ))
     }
 
+    /// Whether the transcript ends with a failed turn and Up recalls the
+    /// message that started it.
+    pub(crate) fn can_retry(&self) -> bool {
+        let Some(session) = self.current() else {
+            return false;
+        };
+        let transcript = self.transcript(&session.native_ref);
+        let last = transcript
+            .iter()
+            .rfind(|entry| entry.kind == EntryKind::Prompt);
+        let failed = transcript
+            .last()
+            .is_some_and(|entry| entry.kind == EntryKind::Failure);
+        failed
+            && session.status == SessionStatus::Error
+            && self.focus == Focus::Input
+            && self.input.is_empty()
+            && last.is_some_and(|entry| self.input.last_entry() == Some(&entry.text))
+    }
+
     pub(crate) fn line_count(&self, width: u16, measure: impl FnOnce() -> u16) -> u16 {
         *self
             .line_counts
@@ -889,6 +909,29 @@ impl Model {
     }
 
     /// Keys of the open suggestion list; false leaves the key to the composer.
+    /// On Enter, put the highlighted command into the field. True when it still
+    /// needs an argument, so that there is nothing to run yet.
+    fn complete_command(&mut self) -> bool {
+        let suggestions = self.suggestions();
+        let Some(command) = suggestions
+            .get(self.input.selected.min(suggestions.len().saturating_sub(1)))
+            .filter(|suggestion| suggestion.prefix == '/')
+        else {
+            return false;
+        };
+        let word = format!("/{}", command.word);
+        let needs_argument = !command.arguments.is_empty() && !command.arguments.starts_with('[');
+        let Some((range, _)) = self.input.query() else {
+            return false;
+        };
+        // With arguments behind the word, run what was typed.
+        if !self.input.text()[range.end..].trim().is_empty() {
+            return false;
+        }
+        self.input.complete(range, &word);
+        needs_argument
+    }
+
     fn on_suggestion_key(&mut self, key: KeyEvent) -> bool {
         if !matches!(
             key.code,
@@ -1006,6 +1049,9 @@ impl Model {
             _ => {}
         }
         if key.code == KeyCode::Enter && !key.modifiers.contains(KeyModifiers::SHIFT) {
+            if self.complete_command() {
+                return None;
+            }
             return self.submit();
         }
         self.input.on_key(key);
@@ -1999,6 +2045,59 @@ mod tests {
         idle.input = "draft".into();
         assert_eq!(idle.on_key(ctrl('c')), None);
         assert_eq!(idle.input, "");
+    }
+
+    #[test]
+    fn enter_runs_the_highlighted_command_or_completes_it() {
+        let run = |typed: &str, downs: usize| {
+            let mut model = with_sessions(&[("a", "idle")]);
+            model.on_paste(typed);
+            for _ in 0..downs {
+                model.on_key(key(KeyCode::Down));
+            }
+            let action = model.on_key(key(KeyCode::Enter));
+            (action, model)
+        };
+        let (action, model) = run("/wor", 0);
+        assert_eq!(action, None);
+        assert!(model.workflows.open);
+        assert_eq!(model.input, "");
+        // `/quit` follows `/plan on|off` in the list.
+        assert!(run("/", 9).1.quit);
+        // An optional argument does not keep a command from running.
+        assert!(matches!(
+            run("/ne", 0).0,
+            Some(Action::CreateSession { .. })
+        ));
+        for (typed, downs, completed) in [
+            ("/mo", 1, "/model "),
+            ("/model", 0, "/model "),
+            ("/effort", 0, "/effort "),
+        ] {
+            let (action, mut model) = run(typed, downs);
+            assert_eq!(action, None);
+            assert_eq!(model.input, completed);
+            assert_eq!(model.notice, None);
+            assert_eq!(model.suggestions().len(), 0);
+            model.on_paste("x");
+            assert_eq!(model.input, format!("{completed}x").as_str());
+        }
+        // The typed argument counts, wherever the cursor is.
+        let mut model = with_sessions(&[("a", "idle")]);
+        model.on_paste("/model m");
+        for _ in 0..3 {
+            model.on_key(key(KeyCode::Left));
+        }
+        assert!(matches!(
+            model.on_key(key(KeyCode::Enter)),
+            Some(Action::SetModel { .. })
+        ));
+        // A closed list leaves the text as it is.
+        let mut model = with_sessions(&[("a", "idle")]);
+        model.on_paste("/wor");
+        model.on_key(key(KeyCode::Esc));
+        model.on_key(key(KeyCode::Enter));
+        assert!(!model.workflows.open);
     }
 
     #[test]

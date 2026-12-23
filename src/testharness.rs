@@ -29,6 +29,7 @@ pub struct FakeHarness {
     /// Canned behavior knobs and recorded interactions.
     pub state: Arc<Mutex<FakeHarnessState>>,
     client: Option<JcodeClient>,
+    socket: std::path::PathBuf,
     stop: Arc<AtomicBool>,
     server: Option<std::thread::JoinHandle<()>>,
     _temp: Option<tempfile::TempDir>,
@@ -75,6 +76,46 @@ pub struct FakeHarnessState {
     /// Test hook: refuse permission answers, as a bridge without support does.
     pub refuse_permissions: bool,
     turn: Option<turns::HeldTurn>,
+    /// Like jcode, forget a session without a message once no connection is
+    /// attached to it. jcode waits 30 s first; this harness does not.
+    pub forgets_unsent: bool,
+    /// Connections attached per session that jcode would hold in memory.
+    pub(crate) live: std::collections::HashMap<String, usize>,
+    /// Sessions created while forgetting, to number them.
+    created: usize,
+    /// The accepted connections, to cut them in a restart.
+    connections: Vec<std::os::unix::net::UnixStream>,
+}
+
+#[cfg(unix)]
+pub(crate) fn connect_to(socket: &std::path::Path) -> JcodeClient {
+    use jcode_sdk::{ConnectOptions, UnixTransport};
+    JcodeClient::connect_with(
+        Box::new(UnixTransport::connect(socket).unwrap()),
+        ConnectOptions {
+            socket_path: Some(socket.to_path_buf()),
+            client_name: "eht-test".to_string(),
+            request_timeout: Some(Duration::from_secs(2)),
+            ensure_runtime: false,
+            supports_user_response: false,
+            supports_inline_html: false,
+        },
+    )
+    .unwrap()
+}
+
+#[cfg(unix)]
+impl FakeHarnessState {
+    fn detach(&mut self, attached: &mut Option<String>) {
+        if let Some(id) = attached.take()
+            && let Some(count) = self.live.get_mut(&id)
+        {
+            *count -= 1;
+            if *count == 0 {
+                self.live.remove(&id);
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -103,6 +144,7 @@ impl FakeHarness {
             None,
             FakeHarnessState {
                 history: turns::stored_conversation(),
+                forgets_unsent: true,
                 ..FakeHarnessState::default()
             },
         )
@@ -127,7 +169,6 @@ impl FakeHarness {
             self, ApiEvent, ApiRequest, ClientFrame, ServerFrame, SessionInfo,
             SessionToolDefinition,
         };
-        use jcode_sdk::{ConnectOptions, JcodeClient, UnixTransport};
         use std::io::BufReader;
         use std::os::unix::net::UnixListener;
 
@@ -217,7 +258,11 @@ impl FakeHarness {
                     stream.set_nonblocking(false).unwrap();
                     let reader = stream.try_clone().unwrap();
                     let mut reader = BufReader::new(reader);
+                    lock(&server_state)
+                        .connections
+                        .push(stream.try_clone().unwrap());
                     let writer = Arc::new(Mutex::new(stream));
+                    let mut attached: Option<String> = None;
                     while let Ok(frame) = api::read_frame::<_, ClientFrame>(&mut reader) {
                         match frame.request {
                             ApiRequest::Hello { .. } => reply(
@@ -241,13 +286,22 @@ impl FakeHarness {
                                 },
                             ),
                             ApiRequest::CreateSession { .. } => {
-                                let count = lock(&server_state).sent_sessions.len();
+                                let mut state = lock(&server_state);
+                                let id = if state.forgets_unsent {
+                                    state.created += 1;
+                                    let id = format!("fresh-{}", state.created);
+                                    state.detach(&mut attached);
+                                    state.live.insert(id.clone(), 1);
+                                    attached = Some(id.clone());
+                                    id
+                                } else {
+                                    format!("child-{}", state.sent_sessions.len())
+                                };
+                                drop(state);
                                 reply(
                                     &mut *lock(&writer),
                                     frame.id,
-                                    ApiEvent::Attached {
-                                        session: info(&format!("child-{count}")),
-                                    },
+                                    ApiEvent::Attached { session: info(&id) },
                                 );
                             }
                             ApiRequest::ArchiveSession { .. }
@@ -256,13 +310,39 @@ impl FakeHarness {
                                 reply(&mut *lock(&writer), frame.id, ApiEvent::Ok);
                             }
                             ApiRequest::AttachSession { session_id } => {
-                                lock(&server_state).attach_count += 1;
+                                let mut state = lock(&server_state);
+                                state.attach_count += 1;
+                                let lost = state.forgets_unsent
+                                    && !state.live.contains_key(&session_id)
+                                    && !state.sent_sessions.contains(&session_id);
+                                let answer = if lost {
+                                    ApiEvent::Error {
+                                        code: api::ErrorCode::UnknownSession,
+                                        message: format!(
+                                            "Unknown session '{session_id}' or session could not be loaded for attachment"
+                                        ),
+                                    }
+                                } else {
+                                    state.detach(&mut attached);
+                                    *state.live.entry(session_id.clone()).or_default() += 1;
+                                    attached = Some(session_id.clone());
+                                    ApiEvent::Attached {
+                                        session: info(&session_id),
+                                    }
+                                };
+                                drop(state);
+                                reply(&mut *lock(&writer), frame.id, answer);
+                            }
+                            ApiRequest::ListSessions { .. } => {
+                                let sessions = lock(&server_state)
+                                    .sent_sessions
+                                    .iter()
+                                    .map(|id| info(id))
+                                    .collect();
                                 reply(
                                     &mut *lock(&writer),
                                     frame.id,
-                                    ApiEvent::Attached {
-                                        session: info(&session_id),
-                                    },
+                                    ApiEvent::Sessions { sessions },
                                 );
                             }
                             ApiRequest::Ping => {
@@ -692,9 +772,19 @@ impl FakeHarness {
                                         message: "history unavailable".into(),
                                     }
                                 } else {
+                                    // A session made here has nothing before
+                                    // its first message.
+                                    let unprompted = state.forgets_unsent
+                                        && session_id.starts_with("fresh-")
+                                        && !state.sent_sessions.contains(&session_id);
+                                    let messages = if unprompted {
+                                        Vec::new()
+                                    } else {
+                                        state.history.clone()
+                                    };
                                     ApiEvent::History {
                                         session_id,
-                                        messages: state.history.clone(),
+                                        messages,
                                         images: Vec::new(),
                                     }
                                 };
@@ -725,29 +815,35 @@ impl FakeHarness {
                             _ => reply(&mut *lock(&writer), frame.id, ApiEvent::Ok),
                         }
                     }
+                    lock(&server_state).detach(&mut attached);
                 });
             }
         });
 
-        let client = JcodeClient::connect_with(
-            Box::new(UnixTransport::connect(&socket).unwrap()),
-            ConnectOptions {
-                socket_path: Some(socket),
-                client_name: "eht-test".to_string(),
-                request_timeout: Some(Duration::from_secs(2)),
-                ensure_runtime: false,
-                supports_user_response: false,
-                supports_inline_html: false,
-            },
-        )
-        .unwrap();
+        let client = connect_to(&socket);
         Self {
             state,
             client: Some(client),
+            socket,
             server: Some(server),
             stop,
             _temp: temp,
         }
+    }
+
+    /// Where the runtime listens.
+    #[must_use]
+    pub fn socket(&self) -> &std::path::Path {
+        &self.socket
+    }
+
+    /// Cut every connection and forget what no prompt made jcode store.
+    pub fn restart_daemon(&self) {
+        let mut state = lock(&self.state);
+        for connection in state.connections.drain(..) {
+            let _ = connection.shutdown(std::net::Shutdown::Both);
+        }
+        state.live.clear();
     }
 
     #[must_use]

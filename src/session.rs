@@ -170,6 +170,7 @@ impl SessionStore {
             model: None,
             fast_mode: false,
             reasoning_effort: None,
+            unsent: Some(true),
         };
         {
             let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
@@ -217,6 +218,15 @@ impl SessionStore {
     pub fn set_native_ref(&self, session_id: &str, native_ref: &str) -> Result<Session> {
         let native_ref = native_ref.to_owned();
         self.mutate(session_id, move |session| session.native_ref = native_ref)
+    }
+
+    /// Record whether the native session still lacks a prompt.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unknown id, or when the index cannot be written.
+    pub fn set_unsent(&self, session_id: &str, unsent: bool) -> Result<Session> {
+        self.mutate(session_id, move |session| session.unsent = Some(unsent))
     }
 
     /// Set the model id for the next turn; `None` leaves SDK session defaults.

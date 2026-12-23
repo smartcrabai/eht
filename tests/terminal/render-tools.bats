@@ -98,6 +98,10 @@ run_at_both_sizes() {
   run_at_both_sizes render-tools
 }
 
+@test "footer, ? help, workflow hint and compact reads match the screens at two PTY sizes" {
+  run_at_both_sizes render-compact
+}
+
 @test "terminal-only Alloy approval keeps controls visible at two PTY sizes" {
   [[ -n ${EHT_ALLOY_JAR:-} ]] || skip 'Set EHT_ALLOY_JAR to an absolute path to the Alloy 6.2.0 distribution JAR'
   if [[ $EHT_ALLOY_JAR != /* || ! -r $EHT_ALLOY_JAR ]]; then

@@ -472,8 +472,13 @@ pub(super) fn workflows(model: &Model, width: u16) -> Dock<'_> {
         "s save",
         "f filter",
     ];
+    let mut hints = hint_lines(&hints, width);
+    if matches!(panel.level, WfLevel::Runs) {
+        let hint = "Tab moves focus between this panel and the message box";
+        hints.push(Line::from(hint).dark_gray());
+    }
     Dock {
-        hints: hint_lines(&hints, width),
+        hints,
         ..Dock::new("Workflows", lines, selected, scroll)
     }
 }
@@ -532,7 +537,12 @@ mod tests {
         // Hints stay whole at every width, below the rows.
         let hints = |m: &Model, width| {
             let hints = workflows(m, width).hints;
-            hints.iter().map(ToString::to_string).collect::<Vec<_>>()
+            let mut hints: Vec<_> = hints.iter().map(ToString::to_string).collect();
+            if m.workflows.level == WfLevel::Runs {
+                let focus = hints.pop().unwrap_or_default();
+                assert!(focus.starts_with("Tab moves focus"), "{focus}");
+            }
+            hints
         };
         for (esc, enter) in [("Esc hide", true), ("Esc back", false)] {
             assert_eq!(

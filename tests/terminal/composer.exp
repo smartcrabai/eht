@@ -34,6 +34,15 @@ if {!$ready} { fail "the probe never completed a turn" }
 
 proc check_paste {} {
     global spawn_id timeout
+    # Typed, this would open the help.
+    send -- "\033\[200~?\033\[201~"
+    expect {
+        -timeout 1
+        -exact {/new} { fail "a pasted ? opened the help" }
+        eof { fail "eht exited during bracketed paste" }
+        timeout {}
+    }
+    send -- "\177"
     send -- "\033\[200~日本語-paste-first\nsecond-paste-line\033\[201~"
     expect {
         -exact {planned} { fail "paste submitted a turn before Enter" }
@@ -124,7 +133,8 @@ proc check_steering {} {
     send -- "hold\r"
     await {waiting} "the reply of the second held turn"
     send -- "inject\r"
-    await {noted} "the reply to the injected input"
+    # At 76x24 it replaces "Working", whose "o" is in the same cell and stays.
+    await {n(o|\x1b\[[0-9;]*H)ted} "the reply to the injected input"
     send -- "\033"
     # "Interrupted" replaces "running", with which it shares cells.
     await {Inte} "the end of the interrupted turn"

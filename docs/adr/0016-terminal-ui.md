@@ -21,25 +21,30 @@ tool durations and marks a failed tool only by its `Error: ` text.
 The screen stacks a two-line heading, a borderless scrolling transcript, an
 optional working line, the bottom dock, a prompt composer, and a one-line
 footer. The heading names the version, whether the Session is new or resumed,
-the workspace, the model and the effort. The home directory is `~`. The transcript uses `›` for prompts, `•` for replies,
-`●` for tools, and `✗` for failures, so color is not the only cue. Each call
-has one tool block with a short label, state, elapsed time, and result details
-subject to `/show` and output folding. While collapsed, a read shows only its
-line count, an edit its counts and numbered changed lines, and a running
-command its latest output lines. These come from a digest of the whole output,
-because a block stores only its first 2 KiB; Ctrl-E and `/show tool full` show
-that stored output as it is. Failed calls show their error. Unified diff
-additions and deletions use green and red foregrounds only. Blank lines
-separate turns, and tool blocks from the text around them. Plan and purple HTML cards stay inline.
-The working line shows a spinner, elapsed time, `Esc to interrupt`, and
-SKILL.state progress when available. Input the model has not received yet
-is directly below it as `↳ queued for next step: …`, one row each and at most
-three rows. After a failed turn, a hint says that Up recalls the message.
-The footer keeps model, reasoning effort, plan mode when active, and workspace
-on the left, with short status on the right. It estimates remaining context
-for recognized Anthropic and OpenAI providers when token usage and a nonzero
-effective context budget are available, as `N% context left`; below 70 columns
-the word `left` gives way to the status.
+the workspace, the model and the effort. The home directory is `~`. The
+transcript uses `›` for prompts, `•` for replies, `●` for tools, and `✗` for
+failures, so color is not the only cue. Each call has one tool block with a
+short label, state, elapsed time, and result details subject to `/show` and
+output folding. While collapsed, a read shows only its header with the line
+count, an edit its counts and numbered changed lines, and a running command its
+latest output lines. These come from a digest of the whole output, because a
+block stores only its first 2 KiB; Ctrl-E and `/show tool full` show that
+stored output as it is. Failed calls show their error. Unified diff additions
+and deletions use green and red foregrounds only. Blank lines separate turns, a
+message from its answer, and tool blocks from the text around them. Plan and
+purple HTML cards stay inline. The working line shows a spinner, elapsed time,
+`Esc to interrupt`, and SKILL.state progress when available. Input the model
+has not received yet is directly below it as `↳ queued for next step: …`, one
+row each and at most three rows. After a failed turn, a hint says that Up
+recalls the message. The footer keeps model, reasoning effort, plan mode when
+active, and workspace on the left, with short status on the right. Key hints
+follow the status, or stand alone when idle: `Ctrl-E expand` during a turn, and
+`? help` while the message box has the focus and is empty, because only then
+`?` opens the help. If the hints would shorten the left side, the status stays
+alone. It estimates remaining context for recognized Anthropic and OpenAI
+providers when token usage and a nonzero effective context budget are
+available, as `N% context left`; below 70 columns the word `left` gives way to
+the status.
 
 Questions, workflow confirmations, spec approvals, permission requests, and
 `/workflows` use

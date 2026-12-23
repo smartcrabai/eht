@@ -331,7 +331,7 @@ const COMMANDS: [(&str, &str, &str); 13] = [
     ("workflows", "", "show workflow runs"),
 ];
 
-const HELP: &str = "/new [provider]  /open <dir>  /workflows  /browse  /copy  /model <id>  /effort <level>  /plan on|off  /show tool|output|thought hidden|rolling|full  /quit · Enter: send · Ctrl-J: newline · Up/Down: history · Tab: complete / or @, else focus input/panel/question · Esc or Ctrl-C: interrupt · Ctrl-E: expand · wheel/PgUp/PgDn: scroll · End: latest";
+const HELP: &str = "/new [provider]  /open <dir>  /workflows  /browse  /copy  /model <id>  /effort <level>  /plan on|off  /show tool|output|thought hidden|rolling|full  /quit · Enter: send · Ctrl-J: newline · Up/Down: history · Tab: complete / or @, else focus input/panel/question · Esc or Ctrl-C: interrupt · Ctrl-E: expand · wheel/PgUp/PgDn: scroll · End: latest · Ctrl-D: quit · ? in an empty message: this help";
 
 impl Model {
     #[must_use]
@@ -443,6 +443,16 @@ impl Model {
             self.turn_starts.get(&session.id)?.elapsed(),
             self.skill_steps.get(&session.native_ref).copied(),
         ))
+    }
+
+    /// Whether `?` opens the help. Everywhere else it is text.
+    pub(crate) fn can_open_help(&self) -> bool {
+        let elsewhere = match self.focus {
+            Focus::Input => false,
+            Focus::Question => !self.questions.is_empty(),
+            Focus::Workflows => self.workflows.open,
+        };
+        !elsewhere && self.input.is_empty()
     }
 
     /// Whether the transcript ends with a failed turn and Up recalls the
@@ -1145,6 +1155,13 @@ impl Model {
         }
         if key.code == KeyCode::Esc {
             return self.interrupt_turn();
+        }
+        if key.code == KeyCode::Char('?')
+            && (key.modifiers - KeyModifiers::SHIFT).is_empty()
+            && self.can_open_help()
+        {
+            self.notice = None;
+            return self.command("help");
         }
         if key.code == KeyCode::Enter && !key.modifiers.contains(KeyModifiers::SHIFT) {
             if self.complete_command() {
@@ -2243,6 +2260,66 @@ mod tests {
         idle.input = "draft".into();
         assert_eq!(idle.on_key(ctrl('c')), None);
         assert_eq!(idle.input, "");
+    }
+
+    #[test]
+    fn a_question_mark_opens_the_help_only_in_an_empty_message() {
+        let mark = KeyCode::Char('?');
+        let cards = |model: &Model| {
+            let entries = model.transcript(model.current().map_or("", |s| &s.native_ref));
+            assert!(entries.iter().all(|entry| entry.text == HELP));
+            entries.len()
+        };
+        for shift in [KeyModifiers::NONE, KeyModifiers::SHIFT] {
+            let mut model = with_sessions(&[("a", "running")]);
+            model.scroll = Some(1);
+            assert_eq!(model.on_key(KeyEvent::new(mark, shift)), None);
+            assert_eq!((cards(&model), model.scroll), (1, None));
+            assert_eq!(model.input, "");
+            // Unlike `/help`, it was never typed, so Up does not recall it.
+            model.on_key(key(KeyCode::Up));
+            assert_eq!(model.input, "");
+            let mut typed = with_sessions(&[("a", "running")]);
+            typed.on_paste("/help");
+            typed.on_key(key(KeyCode::Enter));
+            assert_eq!(cards(&typed), 1);
+        }
+        // Before the first Session, and next to an open panel.
+        let mut model = Model::new("/w".into(), VisibilitySettings::default());
+        model.on_key(key(mark));
+        assert_eq!(cards(&model), 1);
+        let mut model = with_sessions(&[("a", "idle")]);
+        model.workflows.open = true;
+        model.focus = Focus::Workflows;
+        assert!(!model.can_open_help());
+        model.on_key(key(mark));
+        assert_eq!(cards(&model), 0);
+        model.on_key(key(KeyCode::Tab));
+        model.on_key(key(mark));
+        assert_eq!(cards(&model), 1);
+
+        // Text stays text.
+        let mut model = with_sessions(&[("a", "idle")]);
+        model.on_paste("?");
+        model.on_key(key(mark));
+        assert_eq!(model.input, "??");
+        model.input = "why".into();
+        model.on_key(key(mark));
+        assert_eq!(model.input, "why?");
+        model.input = " ".into();
+        model.on_key(key(mark));
+        assert_eq!(model.input, " ?");
+        model.input.clear();
+        model.apply_event(
+            "tool.question",
+            &json!({"requestId": "q", "sessionRef": "n-a", "question": "Why?"}),
+        );
+        assert_eq!(model.focus, Focus::Question);
+        assert!(!model.can_open_help());
+        model.on_key(key(mark));
+        model.on_key(key(mark));
+        assert_eq!(model.question_answer, "??");
+        assert_eq!(cards(&model), 0);
     }
 
     #[test]

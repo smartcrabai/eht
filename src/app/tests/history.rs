@@ -66,14 +66,14 @@ fn resuming_restores_the_transcript() {
     for expected in [
         "› check the notes",
         "• Reading them.",
-        "● read notes.txt · done",
-        "first note",
+        "● read notes.txt  1 line · done",
         "• All good.",
     ] {
         let at = rows[from..].find(expected);
         from += at.unwrap_or_else(|| panic!("missing or misplaced {expected}:\n{rows}"));
     }
     assert_eq!(rows.matches("check the notes").count(), 1, "{rows}");
+    assert!(!rows.contains("first note"), "{rows}");
 }
 
 #[test]

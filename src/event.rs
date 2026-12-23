@@ -108,6 +108,16 @@ impl ToolBlock {
         )
     }
 
+    /// Lines of the file that a finished `read` returned. Results without line
+    /// numbers, such as a PDF, count as they are.
+    pub(crate) fn lines_read(&self) -> usize {
+        match self.digest.numbered {
+            0 if self.output.trim() == "(empty file)" => 0,
+            0 => self.digest.total,
+            numbered => numbered,
+        }
+    }
+
     pub(crate) fn append_output(&mut self, text: &str) {
         self.digest.push(text);
         append_bounded(&mut self.output, text, MAX_TOOL_DETAIL_BYTES);

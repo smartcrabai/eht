@@ -11,6 +11,7 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span, Text};
 use ratatui::widgets::{Block, Borders, Paragraph, Wrap};
 
+use crate::app::SessionView;
 use crate::domain::visibility::{VisibilityProjection, apply_visibility};
 use crate::event::digest::{DiffLine, DiffParser, DiffRow, DiffRowKind};
 use crate::event::{ToolBlock, ToolState};
@@ -200,9 +201,11 @@ fn transcript_text(model: &Model, width: u16) -> Text<'_> {
             }
         }
         if lines.len() > start {
-            // Set turns apart, and tools from the text around them.
+            // Set turns apart, a message from its answer, and tools from the
+            // text around them.
             let gap = previous.is_some_and(|previous| {
                 entry.kind == EntryKind::Prompt
+                    || previous == EntryKind::Prompt
                     || (previous == EntryKind::Tool) != (entry.kind == EntryKind::Tool)
             });
             if gap {
@@ -286,15 +289,12 @@ fn tool_lines(lines: &mut Vec<Line<'_>>, tool: &ToolBlock, model: &Model, width:
     };
     let digest = &tool.digest;
     let done = tool.state == ToolState::Done;
-    let listing = done && tool.name == "read" && digest.numbered > 0;
+    let read = tool.name == "read" && tool.state != ToolState::Failed;
     let diff = done && tool.edits_files() && !digest.diff.is_empty();
-    let counts: Vec<Span<'_>> = if listing {
-        let unit = if digest.numbered == 1 {
-            "line"
-        } else {
-            "lines"
-        };
-        vec![format!("  {} {unit}", digest.numbered).dark_gray()]
+    let counts: Vec<Span<'_>> = if read && done {
+        let count = tool.lines_read();
+        let unit = if count == 1 { "line" } else { "lines" };
+        vec![format!("  {count} {unit}").dark_gray()]
     } else if diff {
         vec![
             format!("  +{}", digest.added).green(),
@@ -317,7 +317,7 @@ fn tool_lines(lines: &mut Vec<Line<'_>>, tool: &ToolBlock, model: &Model, width:
     if !model.expanded
         && model.visibility.mode(VisibilityCategory::ToolCall) == VisibilityMode::Rolling
     {
-        if listing {
+        if read {
             return;
         }
         if diff {
@@ -513,6 +513,21 @@ fn status_effort(model: &Model) -> &str {
         .unwrap_or("default effort")
 }
 
+const HELP: &str = "? help";
+
+/// The keys that work now, as they follow a status word.
+fn status_hints(model: &Model) -> String {
+    let mut hints = String::new();
+    if model.current().is_some_and(SessionView::is_busy) {
+        hints.push_str(" · Ctrl-E expand");
+    }
+    if model.can_open_help() {
+        hints.push_str(" · ");
+        hints.push_str(HELP);
+    }
+    hints
+}
+
 fn draw_status(frame: &mut Frame<'_>, model: &Model, area: Rect) {
     let current = model.current();
     let turn_runtime = model.current_turn_runtime();
@@ -562,7 +577,7 @@ fn draw_status(frame: &mut Frame<'_>, model: &Model, area: Rect) {
             Some(SessionStatus::Running) => "running",
             Some(SessionStatus::WaitingForInput) => "waiting",
             Some(SessionStatus::Error) => "error",
-            _ if model.input.is_empty() && model.question_answer.is_empty() => "Ctrl-D quit",
+            _ if model.can_open_help() => HELP,
             _ => "ready",
         };
         (clipped(status, available).to_owned(), "")
@@ -573,6 +588,14 @@ fn draw_status(frame: &mut Frame<'_>, model: &Model, area: Rect) {
         if fitted != "…" || workflow_name == "…" {
             right.push_str(" · ");
             right.push_str(&fitted);
+        }
+    }
+    // Key hints join the status only where nothing has to be shortened for them.
+    if right != HELP {
+        let hints = status_hints(model);
+        let taken = [name, &workspace, &right, &hints].map(unicode_width);
+        if taken.iter().sum::<usize>() < available {
+            right.push_str(&hints);
         }
     }
     let right_width = u16::try_from(unicode_width(&right)).unwrap_or(u16::MAX);
@@ -961,7 +984,8 @@ mod tests {
             &json!({"sessionRef": "n-1", "category": "userOutput", "text": "a\nb"}),
         );
         assert_eq!(first(&model), held, "new output moved the page");
-        assert_eq!(below(&model), before + 2);
+        // Two lines, and the blank one between message and answer.
+        assert_eq!(below(&model), before + 3);
         for _ in 0..20 {
             press(&mut model, KeyCode::PageUp);
         }
@@ -1462,14 +1486,15 @@ mod tests {
     }
 
     #[test]
-    fn quit_hint_and_ctrl_d_both_require_empty_buffers() {
+    fn ctrl_d_requires_empty_buffers_and_the_help_hint_an_empty_message() {
         use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
         let mut model = model_with_session();
         set_status(&mut model, SessionStatus::Idle);
         let ctrl_d = KeyEvent::new(KeyCode::Char('d'), KeyModifiers::CONTROL);
+        assert!(rendered(&model).contains("? help"));
         model.input = "composer draft".into();
-        assert!(!rendered(&model).contains("Ctrl-D quit"));
+        assert!(!rendered(&model).contains("? help"));
         assert!(model.on_key(ctrl_d).is_none());
         assert!(!model.quit);
         model.input.clear();
@@ -1478,11 +1503,12 @@ mod tests {
             &json!({"requestId": "q", "sessionRef": "n-1", "question": "Why?"}),
         );
         press(&mut model, KeyCode::Char('x'));
-        assert!(!rendered(&model).contains("Ctrl-D quit"));
+        assert!(!rendered(&model).contains("? help"));
         assert!(model.on_key(ctrl_d).is_none());
         assert!(!model.quit);
         press(&mut model, KeyCode::Backspace);
-        assert!(rendered(&model).contains("Ctrl-D quit"));
+        // `?` would go to the answer.
+        assert!(!rendered(&model).contains("? help"));
         assert!(model.on_key(ctrl_d).is_none());
         assert!(model.quit);
     }

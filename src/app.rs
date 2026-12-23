@@ -107,7 +107,8 @@ pub struct ProviderView {
     pub status: String,
     pub available: bool,
     pub capabilities: CapabilityFlags,
-    /// Copyable `jcode login` line for this Provider; empty for `auto`.
+    /// Copyable `eht login` line for this Provider; for `auto`, set only when
+    /// no Provider is logged in.
     pub login_command: String,
 }
 
@@ -2308,42 +2309,7 @@ impl EhtApp {
             }
         };
 
-        let any_available = statuses.iter().any(|p| p.available);
-        let mut views = vec![ProviderView {
-            id: AUTO_PROVIDER.to_string(),
-            display_name: "Auto".to_string(),
-            status: if any_available {
-                "jcode picks an authenticated provider".to_string()
-            } else {
-                "no authenticated provider".to_string()
-            },
-            available: any_available,
-            capabilities: JCODE_CAPABILITIES,
-            login_command: String::new(),
-        }];
-        for wanted in [true, false] {
-            views.extend(
-                statuses
-                    .iter()
-                    .filter(|p| p.available == wanted && p.id != AUTO_PROVIDER)
-                    .map(|p| ProviderView {
-                        id: p.id.clone(),
-                        display_name: p.display_name.clone(),
-                        status: if p.available {
-                            format!(
-                                "{}; jcode-sdk cannot bind a new session to this Provider",
-                                p.status
-                            )
-                        } else {
-                            p.status.clone()
-                        },
-                        available: p.available,
-                        capabilities: JCODE_CAPABILITIES,
-                        login_command: format!("{} login {}", jcode::binary(), p.id),
-                    }),
-            );
-        }
-        views
+        provider_views(&statuses)
     }
 
     /// Opens a Workspace folder and rehydrates its Session index (ADR-0001),
@@ -2756,6 +2722,50 @@ const SDK_MINIMAL_TOOLS: &[&str] = &[
     "agentgrep",
     "ls",
 ];
+
+/// The picker rows for the Providers jcode reports.
+fn provider_views(statuses: &[jcode::ProviderStatus]) -> Vec<ProviderView> {
+    let any_available = statuses.iter().any(|p| p.available);
+    let mut views = vec![ProviderView {
+        id: AUTO_PROVIDER.to_string(),
+        display_name: "Auto".to_string(),
+        status: if any_available {
+            "jcode picks an authenticated provider".to_string()
+        } else {
+            "no authenticated provider".to_string()
+        },
+        available: any_available,
+        capabilities: JCODE_CAPABILITIES,
+        login_command: if any_available {
+            String::new()
+        } else {
+            "eht login".to_string()
+        },
+    }];
+    for wanted in [true, false] {
+        views.extend(
+            statuses
+                .iter()
+                .filter(|p| p.available == wanted && p.id != AUTO_PROVIDER)
+                .map(|p| ProviderView {
+                    id: p.id.clone(),
+                    display_name: p.display_name.clone(),
+                    status: if p.available {
+                        format!(
+                            "{}; jcode-sdk cannot bind a new session to this Provider",
+                            p.status
+                        )
+                    } else {
+                        p.status.clone()
+                    },
+                    available: p.available,
+                    capabilities: JCODE_CAPABILITIES,
+                    login_command: format!("eht login {}", p.id),
+                }),
+        );
+    }
+    views
+}
 
 fn provider_matches_runtime(provider_id: &str, runtime_provider: &str) -> bool {
     provider_id
@@ -3770,6 +3780,18 @@ mod tests {
         wait_until(|| app.list_sessions()[0].status == SessionStatus::Error);
 
         app.shutdown();
+    }
+
+    #[test]
+    fn a_signed_out_user_is_sent_to_eht_login() {
+        let views = provider_views(&[jcode::ProviderStatus {
+            id: "openai".into(),
+            display_name: "OpenAI".into(),
+            status: "not_configured".into(),
+            available: false,
+        }]);
+        let commands: Vec<&str> = views.iter().map(|v| v.login_command.as_str()).collect();
+        assert_eq!(commands, ["eht login", "eht login openai"]);
     }
 
     #[cfg(unix)]

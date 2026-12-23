@@ -34,7 +34,8 @@ cargo install --git https://github.com/smartcrabai/eht --locked --bin eht
 
 EHT requires a jcode runtime whose API advertises `session_tools` (`jcode >=
 0.88.0`). The SDK still needs the `jcode` executable, available on `PATH` or
-selected with `EHT_JCODE_BINARY`; EHT does not bundle it.
+selected with `EHT_JCODE_BINARY`; EHT does not bundle it. `eht logout` needs
+`jcode >= 1.0.0`. Sign in with `eht login` ([Authentication](#authentication)).
 
 Rust stable (selected by `rust-toolchain.toml`) is required only when building
 from source.
@@ -77,12 +78,42 @@ follows the user's runtime. EHT retains its own OTLP turn/tool metrics.
 
 ## Authentication
 
-EHT uses jcode's own credentials, so there is nothing EHT-specific to sign into
-(ADR-0014). The same login the jcode TUI uses is all that is needed:
-
 ```sh
-jcode login <provider>
+eht login [provider]     # without a provider, pick one by number
+eht logout <provider>
+eht auth status
 ```
+
+EHT stores nothing of its own: these commands use jcode's credential store
+(ADR-0014, ADR-0026), so existing `jcode login` sign-ins keep working, and
+other tools that use your jcode logins are affected by a change made here. EHT
+asks before replacing or removing a login. A workspace directory named
+`login`, `logout` or `auth` is opened as `eht ./login`.
+
+- **Claude, Gemini**: open the printed URL, then paste the code it shows.
+- **OpenAI**: the browser redirects back to EHT by itself. If it cannot reach
+  this machine, paste the URL it was sent to instead.
+- **GitHub Copilot**: open the URL and enter the printed device code.
+- **API keys** (Anthropic API, OpenAI API, OpenRouter, Gemini API, Cursor,
+  Jcode Subscription): type or paste the key; it is not shown. From a script,
+  pipe it in: `eht login openrouter < key-file`. Keys are never taken as
+  arguments. When a login already exists the first line answers the
+  confirmation, so send `y` before the key.
+
+`eht login` leaves out Antigravity (jcode has no scriptable login for it) and
+`google` (jcode's Gmail integration, not a model provider). For these and any
+other provider, use `jcode login <provider>`.
+
+`eht logout` needs jcode 1.0.0 or later. jcode cannot remove the Gemini,
+Antigravity, Google, GitHub Copilot or Jcode Subscription credentials this way.
+Logging out of `claude` or `openai` removes all of its accounts and the saved
+API key. Environment variables and other tools' logins are left alone.
+
+### Over SSH
+
+Run `eht login` on the remote machine, open the printed URL in your local
+browser and paste the code, or for OpenAI the address of the page the browser
+failed to load (`http://localhost:...`), back into the terminal.
 
 EHT retains the `jcode --no-update auth status --json` probe to display
 authenticated providers; the SDK's provider catalog does not report which

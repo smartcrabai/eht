@@ -1,4 +1,7 @@
-//! Localhost page server for terminal-browser (ADR-0016, owner answer 4).
+//! Localhost page server for terminal-browser (ADR-0016, owner answer 4), and
+//! opening a URL in the desktop's browser (ADR-0026).
+//!
+//! # Page server
 //!
 //! Questions, HTML blocks, and plan cards are served on an ephemeral
 //! loopback-only port behind a per-process token in the path; the TUI opens
@@ -12,7 +15,31 @@
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
+
+/// Open `url` in the desktop's browser, if there is one to open. Failures are
+/// silent: the caller has printed the URL.
+pub fn open(url: &str) {
+    let set = |name| std::env::var_os(name).is_some_and(|value| !value.is_empty());
+    // Without a display, `xdg-open` can start a text browser in this terminal.
+    let program = if cfg!(target_os = "macos") && !set("SSH_CONNECTION") {
+        "open"
+    } else if cfg!(target_os = "linux") && (set("DISPLAY") || set("WAYLAND_DISPLAY")) {
+        "xdg-open"
+    } else {
+        return;
+    };
+    let child = std::process::Command::new(program)
+        .arg(url)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn();
+    if let Ok(mut child) = child {
+        std::thread::spawn(move || child.wait());
+    }
+}
 
 /// Largest accepted request (line + headers + form body).
 const MAX_REQUEST: usize = 64 * 1024;

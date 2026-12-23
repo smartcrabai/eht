@@ -16,7 +16,7 @@ mod steering;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -47,6 +47,8 @@ type JcodeConnector = Arc<dyn Fn() -> Result<JcodeClient> + Send + Sync>;
 
 const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(100);
 const CANCEL_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long quitting waits for the daemon to be asked to stop the turns.
+const QUIT_CANCEL_TIMEOUT: Duration = Duration::from_secs(2);
 const QUESTION_CONTINUATION_TIMEOUT: Duration = Duration::from_secs(110);
 const QUESTION_CONTINUATION_RESULT: &str = "The user has not answered yet. Call eht_question again with exactly the same arguments to keep waiting; do not ask again or proceed without the answer.";
 
@@ -238,6 +240,8 @@ struct RunControlState {
     completed: bool,
     client: Option<JcodeClient>,
     native_ref: Option<String>,
+    /// Set once the cancel request is through, whatever the daemon replied.
+    cancel_returned: Arc<AtomicBool>,
 }
 
 impl RunControl {
@@ -254,6 +258,18 @@ impl RunControl {
     fn connection(&self) -> Option<(JcodeClient, String)> {
         let state = lock(&self.state);
         Some((state.client.clone()?, state.native_ref.clone()?))
+    }
+
+    /// Whether quitting now would leave the daemon without a cancel request it
+    /// still needs. A prompt that was never sent needs none.
+    fn owes_cancel(&self) -> bool {
+        let state = lock(&self.state);
+        !state.completed
+            && match state.message {
+                MessageState::NotSent => false,
+                MessageState::Sending => true,
+                MessageState::Sent => !state.cancel_returned.load(Ordering::Acquire),
+            }
     }
 
     fn send_message(&self, prompt: &str) -> Result<bool> {
@@ -346,7 +362,7 @@ impl RunControl {
         self.completed.notify_all();
     }
 
-    fn take_cancel_request(state: &mut RunControlState) -> Option<(JcodeClient, String)> {
+    fn take_cancel_request(state: &mut RunControlState) -> Option<CancelRequest> {
         if state.message != MessageState::Sent {
             return None;
         }
@@ -354,7 +370,7 @@ impl RunControl {
             CancellationState::Requested { deadline } => *deadline,
             CancellationState::NotRequested | CancellationState::Sent { .. } => return None,
         };
-        let request = Some((state.client.clone()?, state.native_ref.clone()?));
+        let request = Some(Self::cancel_request(state)?);
         state.cancellation = CancellationState::Sent { deadline };
         request
     }
@@ -363,13 +379,27 @@ impl RunControl {
     /// late input. After an interrupt that turn must stop as well.
     fn follows(&self, running_again: bool) -> bool {
         if running_again && self.is_cancelled() {
-            Self::request_cancel(self.connection());
+            let request = Self::cancel_request(&lock(&self.state));
+            Self::request_cancel(request);
         }
         running_again
     }
 
-    fn request_cancel(request: Option<(JcodeClient, String)>) {
-        let Some((client, native_ref)) = request else {
+    fn cancel_request(state: &RunControlState) -> Option<CancelRequest> {
+        Some(CancelRequest {
+            client: state.client.clone()?,
+            native_ref: state.native_ref.clone()?,
+            returned: Arc::clone(&state.cancel_returned),
+        })
+    }
+
+    fn request_cancel(request: Option<CancelRequest>) {
+        let Some(CancelRequest {
+            client,
+            native_ref,
+            returned,
+        }) = request
+        else {
             return;
         };
         if let Err(error) = std::thread::Builder::new()
@@ -378,11 +408,18 @@ impl RunControl {
                 if let Err(error) = client.cancel(&native_ref) {
                     tracing::warn!(%error, session_ref = %native_ref, "jcode SDK cancellation failed");
                 }
+                returned.store(true, Ordering::Release);
             })
         {
             tracing::warn!(%error, "could not start jcode SDK cancellation request");
         }
     }
+}
+
+struct CancelRequest {
+    client: JcodeClient,
+    native_ref: String,
+    returned: Arc<AtomicBool>,
 }
 
 /// One active turn, keyed by its EHT Session id.
@@ -422,6 +459,8 @@ struct Inner {
     plan_modes: Mutex<HashMap<String, bool>>,
     visibility: Mutex<VisibilitySettings>,
     turn_seq: AtomicU64,
+    /// Set by `shutdown`, under the `runs` lock: no turn starts after it.
+    closing: AtomicBool,
 }
 
 /// Where the prompt of a new turn comes from.
@@ -658,6 +697,9 @@ impl Inner {
         span.record("model", session.model.as_deref().unwrap_or(""));
 
         let mut runs = lock(&self.runs);
+        if self.closing.load(Ordering::Relaxed) {
+            return Ok(());
+        }
         if runs.contains_key(&session.id) {
             drop(runs);
             if matches!(prompt, TurnPrompt::Inputs) {
@@ -2528,12 +2570,16 @@ impl EhtApp {
     pub fn interrupt(&self, session_id: &str) -> Result<()> {
         let session_id = require_arg("interrupt", session_id)?;
         let session = self.require_session(session_id)?;
-        let control = lock(&self.inner.runs)
-            .get(&session.id)
-            .map(|run| Arc::clone(&run.control));
-        let Some(control) = control else {
+        // Held until the waiting inputs are back, so that a turn on its way to
+        // start cannot claim them in between.
+        let runs = lock(&self.inner.runs);
+        let control = runs.get(&session.id).map(|run| Arc::clone(&run.control));
+        if control.is_none() {
             self.inner
                 .return_inputs(&session.id, InputQueue::take_waiting);
+        }
+        drop(runs);
+        let Some(control) = control else {
             self.inner
                 .cancel_questions_for_session(&session.id, SessionStatus::Idle);
             return Ok(());
@@ -2679,8 +2725,10 @@ impl EhtApp {
             .map_err(|message| anyhow!(message))
     }
 
-    /// Stops every live SDK turn and rejects pending questions.
+    /// Stops every live SDK turn and rejects pending questions. Returns once
+    /// the daemon has been asked to stop, or after [`QUIT_CANCEL_TIMEOUT`].
     pub fn shutdown(&self) {
+        let deadline = Instant::now() + QUIT_CANCEL_TIMEOUT;
         let pending: Vec<PendingQuestion> = lock(&self.inner.pending)
             .drain()
             .map(|(_, pending)| pending)
@@ -2690,14 +2738,27 @@ impl EhtApp {
                 .answer
                 .complete(Err("app shutting down".to_string()));
         }
-        let runs: Vec<_> = lock(&self.inner.runs).drain().collect();
+        let runs: Vec<_> = {
+            let mut runs = lock(&self.inner.runs);
+            self.inner.closing.store(true, Ordering::Relaxed);
+            runs.drain().collect()
+        };
         for (_, run) in &runs {
             run.control.mark_cancelled();
         }
         self.inner.take_back_inputs(&runs);
-        for (_, run) in runs {
+        for (_, run) in &runs {
             run.control.cancel();
             record_turn_metrics(run.started_at);
+        }
+        while runs.iter().any(|(_, run)| run.control.owes_cancel()) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        // The next `eht` must not find these Sessions still running.
+        for (session_id, _) in &runs {
+            if let Err(error) = self.inner.set_status(session_id, SessionStatus::Idle) {
+                tracing::warn!(%error, session_id, "could not persist the Session status");
+            }
         }
     }
 
@@ -2742,6 +2803,7 @@ impl Inner {
             plan_approvals: Mutex::new(HashMap::new()),
             visibility: Mutex::new(VisibilitySettings::default()),
             turn_seq: AtomicU64::new(0),
+            closing: AtomicBool::new(false),
         }
     }
 }
@@ -3727,7 +3789,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn shutdown_does_not_wait_for_an_unanswered_cancel_request() {
+    fn shutdown_gives_up_on_an_unanswered_cancel_request_after_the_bound() {
         let fake = FakeHarness::start();
         lock(&fake.state).ignore_cancel_reply = true;
         let sink = Arc::new(Recorder::default());
@@ -3746,12 +3808,82 @@ mod tests {
 
         let started = Instant::now();
         app.shutdown();
+        let elapsed = started.elapsed();
         assert!(
-            started.elapsed() < Duration::from_millis(500),
-            "window shutdown waited for the SDK cancellation reply"
+            (QUIT_CANCEL_TIMEOUT..QUIT_CANCEL_TIMEOUT + Duration::from_secs(1)).contains(&elapsed),
+            "{elapsed:?}"
         );
-        wait_until(|| lock(&fake.state).cancel_count == 1);
-        drop(app);
+        assert_eq!(lock(&fake.state).cancel_count, 1);
+        assert_eq!(app.list_sessions()[0].status, SessionStatus::Idle);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quitting_while_the_prompt_is_on_its_way_still_asks_the_daemon_to_stop() {
+        let fake = FakeHarness::start();
+        lock(&fake.state).stall_before_send = Some(Duration::from_millis(300));
+        let sink = Arc::new(Recorder::default());
+        let app = EhtApp::new_for_tests_with_client(
+            Arc::clone(&sink) as Arc<dyn EventSink>,
+            fake.client(),
+        );
+        let workspace = tempfile::tempdir().unwrap();
+        let session = app.seed_session(workspace.path(), "sdk-session", SessionStatus::Idle);
+        // More than the socket buffers hold, so the write itself takes a while.
+        app.send_prompt(&session.id, &"x".repeat(2 * 1024 * 1024))
+            .unwrap();
+        wait_until(|| !sink.payloads("runtime.info").is_empty());
+        std::thread::sleep(Duration::from_millis(50));
+        assert_eq!(lock(&fake.state).sent_sessions.len(), 0);
+
+        app.shutdown();
+        assert_eq!(lock(&fake.state).cancel_count, 1);
+    }
+
+    /// `quickQuitTest` of `tests/formal/quit_ctrl_c.qnt`: the second Ctrl+C
+    /// comes while the thread of the first one still interrupts.
+    #[cfg(unix)]
+    #[test]
+    fn quitting_during_an_interrupt_leaves_no_turn_running() {
+        let fake = FakeHarness::start();
+        let sink = Arc::new(Recorder::default());
+        let app = Arc::new(EhtApp::new_for_tests_with_client(
+            Arc::clone(&sink) as Arc<dyn EventSink>,
+            fake.client(),
+        ));
+        let workspace = tempfile::tempdir().unwrap();
+        let session = app.seed_session(workspace.path(), "sdk-session", SessionStatus::Idle);
+        app.send_prompt(&session.id, "hold").unwrap();
+        wait_until(|| {
+            sink.payloads("stream")
+                .iter()
+                .any(|event| event["text"] == "waiting")
+        });
+
+        let (interrupted, id) = (Arc::clone(&app), session.id.clone());
+        let interrupt = std::thread::spawn(move || interrupted.interrupt(&id));
+        app.shutdown();
+        assert_eq!(lock(&fake.state).cancel_count, 1);
+        assert_eq!(app.list_sessions()[0].status, SessionStatus::Idle);
+        let _ = interrupt.join();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_turn_starts_after_quitting() {
+        let fake = FakeHarness::start();
+        let sink = Arc::new(Recorder::default());
+        let app = EhtApp::new_for_tests_with_client(
+            Arc::clone(&sink) as Arc<dyn EventSink>,
+            fake.client(),
+        );
+        let workspace = tempfile::tempdir().unwrap();
+        let session = app.seed_session(workspace.path(), "sdk-session", SessionStatus::Idle);
+        app.shutdown();
+        // A worker thread that lost the race with the quit.
+        app.send_prompt(&session.id, "late").unwrap();
+        assert!(lock(&app.inner.runs).is_empty());
+        assert_eq!(app.list_sessions()[0].status, SessionStatus::Idle);
     }
 
     #[cfg(unix)]

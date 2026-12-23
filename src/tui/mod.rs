@@ -217,6 +217,7 @@ fn event_loop(
             dirty |= apply_frame(model, &name, &payload);
         }
         dirty |= model.files.arrived();
+        dirty |= model.expire_quit(Instant::now());
         // Workflow snapshots refresh on a slow tick while the panel is open
         // or a run is active; the clone is small next to a redraw.
         let wf_watching = model.watching_workflows();

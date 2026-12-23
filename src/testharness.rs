@@ -52,6 +52,9 @@ pub struct FakeHarnessState {
     pub cancel_count: usize,
     /// Test hook: swallow cancel replies.
     pub ignore_cancel_reply: bool,
+    /// Test hook: stop reading for this long before the next prompt arrives, so
+    /// that a large one stays on its way.
+    pub stall_before_send: Option<Duration>,
     /// Skill-run prompts seen.
     pub skill_prompts: usize,
     /// Optional provider label replacing the default runtime info label.
@@ -297,6 +300,16 @@ impl FakeHarness {
                                     frame.id,
                                     ApiEvent::Tools { session_id, tools },
                                 );
+                                // The last request before the prompt.
+                                let stall = {
+                                    let state = lock(&server_state);
+                                    state
+                                        .stall_before_send
+                                        .filter(|_| state.configuration.is_some())
+                                };
+                                if let Some(stall) = stall {
+                                    std::thread::sleep(stall);
+                                }
                             }
                             ApiRequest::ConfigureTools { tools, .. } => {
                                 lock(&server_state).configuration = Some(tools);
@@ -646,6 +659,8 @@ impl FakeHarness {
                                 .unwrap();
                             }
                             ApiRequest::Cancel { session_id } => {
+                                // Lets a terminal check see that a cancel arrived.
+                                eprintln!("fake harness: cancel");
                                 let ignore_reply = {
                                     let mut state = lock(&server_state);
                                     state.cancel_count += 1;

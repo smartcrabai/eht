@@ -56,6 +56,10 @@ install-updater = false
 # Include the cruise attribution required by the Apache-2.0 NOTICE.
 include = ["NOTICE"]
 
+# GitHub's arm64 macOS runners are often never assigned; cross-build on the Intel one (same SDK)
+[workspace.metadata.dist.github-custom-runners]
+aarch64-apple-darwin = "macos-15-intel"
+
 [workspace.metadata.dist.github-action-commits]
 "actions/checkout" = "3d3c42e5aac5ba805825da76410c181273ba90b1" # v7
 "actions/upload-artifact" = "cf430e030ddbb5b0abf93d22962f4752f3646cd9" # v7

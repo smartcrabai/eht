@@ -14,7 +14,7 @@ use crate::types::VisibilityCategory;
 
 /// EHT's accumulated turn text limit, retained from the former NDJSON adapter.
 pub const MAX_TEXT_BYTES: usize = 512 * 1024;
-const MAX_TOOL_DETAIL_BYTES: usize = 2 * 1024;
+pub(crate) const MAX_TOOL_DETAIL_BYTES: usize = 2 * 1024;
 const ANONYMOUS_MESSAGE: &str = "";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -60,6 +60,22 @@ impl ToolBlock {
         }
     }
 
+    /// A finished call of an earlier run, whose duration is not known.
+    pub(crate) fn restored(
+        call_id: String,
+        name: &str,
+        input: &Value,
+        output: &str,
+        error: Option<&str>,
+    ) -> Self {
+        let mut block = Self::new(call_id, name.to_string());
+        block.set_custom_input(input);
+        block.append_output(output);
+        block.finish(error);
+        block.elapsed_ms = None;
+        block
+    }
+
     pub(crate) fn finish(&mut self, error: Option<&str>) {
         self.digest.finish(self.edits_files());
         self.error = error.map(bounded_detail);
@@ -90,6 +106,16 @@ impl ToolBlock {
             self.name.as_str(),
             "edit" | "multiedit" | "write" | "replace" | "patch" | "apply_patch"
         )
+    }
+
+    /// Lines of the file that a finished `read` returned. Results without line
+    /// numbers, such as a PDF, count as they are.
+    pub(crate) fn lines_read(&self) -> usize {
+        match self.digest.numbered {
+            0 if self.output.trim() == "(empty file)" => 0,
+            0 => self.digest.total,
+            numbered => numbered,
+        }
     }
 
     pub(crate) fn append_output(&mut self, text: &str) {

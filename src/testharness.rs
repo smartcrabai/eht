@@ -3,6 +3,11 @@
 //! surface: no SDK costs, no real model calls, deterministic canned replies.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::missing_panics_doc)]
 
+#[cfg(unix)]
+mod turns;
+#[cfg(unix)]
+pub use turns::Race;
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -31,6 +36,7 @@ pub struct FakeHarness {
 
 #[cfg(unix)]
 #[derive(Default)]
+#[expect(clippy::struct_excessive_bools, reason = "independent test knobs")]
 pub struct FakeHarnessState {
     /// Recorded tool configuration.
     pub configuration: Option<ToolConfiguration>,
@@ -52,13 +58,39 @@ pub struct FakeHarnessState {
     pub runtime_provider: Option<String>,
     /// Models set per session.
     pub models_set: Vec<String>,
+    /// User text the model received, by message or soft interrupt, in order.
+    pub delivered: Vec<String>,
+    /// Soft interrupts queued on the open turn: (client id, content).
+    pub held: Vec<(String, String)>,
+    /// Do not advertise the soft interrupt capability.
+    pub without_steering: bool,
+    /// Test hook: an adverse interleaving to force.
+    pub race: Option<Race>,
+    /// The stored conversation that `get_history` returns.
+    pub history: Vec<jcode_sdk::api::HistoryMessage>,
+    /// Test hook: refuse `get_history`.
+    pub refuse_history: bool,
+    /// Answers to permission requests: (request id, decision).
+    pub permissions: Vec<(String, jcode_sdk::api::PermissionDecision)>,
+    /// Test hook: refuse permission answers, as a bridge without support does.
+    pub refuse_permissions: bool,
+    turn: Option<turns::HeldTurn>,
 }
 
 #[cfg(unix)]
 impl FakeHarness {
     #[must_use]
     pub fn start() -> Self {
-        Self::start_in_tempdir()
+        Self::start_in_tempdir(FakeHarnessState::default())
+    }
+
+    /// Like an older bridge: no soft interrupt ids.
+    #[must_use]
+    pub fn start_without_steering() -> Self {
+        Self::start_in_tempdir(FakeHarnessState {
+            without_steering: true,
+            ..FakeHarnessState::default()
+        })
     }
 
     /// Serve on an explicit socket path instead of a temporary directory;
@@ -66,20 +98,31 @@ impl FakeHarness {
     /// it at `$TMPDIR/jcode-api.sock`.
     #[must_use]
     pub fn start_at(socket: &std::path::Path) -> Self {
-        Self::start_with(socket.to_path_buf(), None)
+        Self::start_with(
+            socket.to_path_buf(),
+            None,
+            FakeHarnessState {
+                history: turns::stored_conversation(),
+                ..FakeHarnessState::default()
+            },
+        )
     }
 
-    fn start_in_tempdir() -> Self {
+    fn start_in_tempdir(state: FakeHarnessState) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let socket = temp.path().join("harness.sock");
-        Self::start_with(socket, Some(temp))
+        Self::start_with(socket, Some(temp), state)
     }
 
     #[expect(
         clippy::too_many_lines,
         reason = "one in-process harness fixture drives the adapter's state transitions"
     )]
-    fn start_with(socket: std::path::PathBuf, temp: Option<tempfile::TempDir>) -> Self {
+    fn start_with(
+        socket: std::path::PathBuf,
+        temp: Option<tempfile::TempDir>,
+        state: FakeHarnessState,
+    ) -> Self {
         use jcode_sdk::api::{
             self, ApiEvent, ApiRequest, ClientFrame, ServerFrame, SessionInfo,
             SessionToolDefinition,
@@ -149,7 +192,7 @@ impl FakeHarness {
             .ok()
             .and_then(|value| value.parse::<u64>().ok())
             .map_or(Duration::ZERO, Duration::from_millis);
-        let state = Arc::new(Mutex::new(FakeHarnessState::default()));
+        let state = Arc::new(Mutex::new(state));
         let server_state = Arc::clone(&state);
         let stop = Arc::new(AtomicBool::new(false));
         let server_stop = Arc::clone(&stop);
@@ -183,10 +226,18 @@ impl FakeHarness {
                                 ApiEvent::HelloOk {
                                     version: api::API_VERSION_MAJOR,
                                     server: "jcode-sdk-test-harness".to_string(),
-                                    capabilities: vec![
-                                        "session_tools".to_string(),
-                                        "session_tool_policy".to_string(),
-                                    ],
+                                    capabilities: [
+                                        "session_tools",
+                                        "session_tool_policy",
+                                        "soft_interrupt_ids",
+                                    ]
+                                    .into_iter()
+                                    .filter(|name| {
+                                        *name != "soft_interrupt_ids"
+                                            || !lock(&server_state).without_steering
+                                    })
+                                    .map(str::to_string)
+                                    .collect(),
                                 },
                             ),
                             ApiRequest::CreateSession { .. } => {
@@ -260,7 +311,14 @@ impl FakeHarness {
                                 content,
                                 ..
                             } => {
-                                lock(&server_state).sent_sessions.push(session_id.clone());
+                                {
+                                    let mut state = lock(&server_state);
+                                    state.sent_sessions.push(session_id.clone());
+                                    state.delivered.push(content.clone());
+                                    if matches!(content.as_str(), "hold" | "permission") {
+                                        state.hold(&session_id, &writer);
+                                    }
+                                }
                                 match content.as_str() {
                                     "render-compact" | "render-diff" | "render-stop"
                                     | "render-usage" | "render-no-budget" => {
@@ -316,6 +374,9 @@ impl FakeHarness {
                                             }),
                                         )
                                         .unwrap();
+                                    }
+                                    "permission" => {
+                                        lock(&server_state).ask_permission("permission-1");
                                     }
                                     "hold" => {
                                         api::write_frame(
@@ -588,6 +649,7 @@ impl FakeHarness {
                                 let ignore_reply = {
                                     let mut state = lock(&server_state);
                                     state.cancel_count += 1;
+                                    state.turn = None;
                                     state.ignore_cancel_reply
                                 };
                                 if !ignore_reply {
@@ -613,6 +675,52 @@ impl FakeHarness {
                                     )
                                     .unwrap();
                                 }
+                            }
+                            ApiRequest::PermissionResponse {
+                                request_id,
+                                decision,
+                                ..
+                            } => {
+                                let answer = lock(&server_state).permit(request_id, decision);
+                                reply(&mut *lock(&writer), frame.id, answer);
+                            }
+                            ApiRequest::GetHistory { session_id } => {
+                                let state = lock(&server_state);
+                                let answer = if state.refuse_history {
+                                    ApiEvent::Error {
+                                        code: api::ErrorCode::Internal,
+                                        message: "history unavailable".into(),
+                                    }
+                                } else {
+                                    ApiEvent::History {
+                                        session_id,
+                                        messages: state.history.clone(),
+                                        images: Vec::new(),
+                                    }
+                                };
+                                drop(state);
+                                reply(&mut *lock(&writer), frame.id, answer);
+                            }
+                            ApiRequest::SoftInterrupt {
+                                session_id,
+                                content,
+                                client_id,
+                                ..
+                            } => {
+                                let answer = lock(&server_state).soft_interrupt(
+                                    &session_id,
+                                    &writer,
+                                    client_id.unwrap_or_default(),
+                                    content,
+                                );
+                                reply(&mut *lock(&writer), frame.id, answer);
+                            }
+                            ApiRequest::CancelSoftInterrupts {
+                                client_ids: Some(ids),
+                                ..
+                            } => {
+                                let answer = lock(&server_state).take_back(&ids);
+                                reply(&mut *lock(&writer), frame.id, answer);
                             }
                             _ => reply(&mut *lock(&writer), frame.id, ApiEvent::Ok),
                         }

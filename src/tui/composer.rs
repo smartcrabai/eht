@@ -82,6 +82,18 @@ impl Composer {
         self.recalled = None;
     }
 
+    /// Put `text` before the draft, which keeps its cursor.
+    pub(crate) fn put_back(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let cursor = self.cursor;
+        let separator = if self.text.is_empty() { "" } else { "\n" };
+        let text = format!("{text}{separator}");
+        self.splice(0..0, &text);
+        self.move_to(text.len() + cursor);
+    }
+
     /// The text that Up brings back into an empty field.
     pub(crate) fn last_entry(&self) -> Option<&str> {
         self.history.back().map(String::as_str)
@@ -527,6 +539,18 @@ mod tests {
         assert_eq!(shown(&composer), "draft|");
         press(&mut composer, &[KeyCode::Down]);
         assert_eq!(shown(&composer), "old!|");
+    }
+
+    #[test]
+    fn returned_text_goes_before_the_draft_and_its_cursor_stays() {
+        let mut composer = Composer::from("draft");
+        press(&mut composer, &[KeyCode::Left, KeyCode::Left]);
+        composer.put_back("返す\nsecond");
+        assert_eq!(shown(&composer), "返す\nsecond\ndra|ft");
+        let mut composer = Composer::default();
+        composer.put_back("only");
+        composer.put_back("");
+        assert_eq!(shown(&composer), "only|");
     }
 
     #[test]

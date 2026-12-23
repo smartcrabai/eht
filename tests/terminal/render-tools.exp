@@ -194,6 +194,84 @@ proc alloy_receipt_error {screen} {
     return ""
 }
 
+# The row that starts with `text`, or -1.
+proc row_of {rows text} {
+    for {set row 0} {$row < [llength $rows]} {incr row} {
+        if {[string first $text [lindex $rows $row]] == 0} { return $row }
+    }
+    return -1
+}
+
+# `hints` where the footer has room for them, or else only the status.
+proc footer_error {rows status hints} {
+    set footer [string trimright [lindex $rows end]]
+    if {[string first "画面" $footer] < 0} { return "workspace name not intact: $footer" }
+    set right [string range $footer [expr {[string first "画面" $footer] + 2}] end]
+    set expected $status
+    if {$status eq ""} {
+        set expected [join $hints " · "]
+    } elseif {$::width >= 100} {
+        set expected [join [list $status {*}$hints] " · "]
+    }
+    if {[string trim $right] ne $expected} { return "expected \"$expected\" at the end of: $footer" }
+    return ""
+}
+
+proc idle_error {screen} {
+    footer_error [split [string trimright $screen \n] \n] "" {{? help}}
+}
+
+proc help_error {screen expected} {
+    set rows [split [string trimright $screen \n] \n]
+    if {([string first "/new \[provider\]" $screen] >= 0) != $expected} {
+        return "expected help on screen: $expected"
+    }
+    if {$expected && [row_of $rows "› Message eht"] < 0} { return "message box not empty" }
+    if {!$expected && [row_of $rows "› why?"] < 0} { return "? is not literal in a message" }
+    return ""
+}
+
+proc workflows_error {screen composer} {
+    set rows [split [string trimright $screen \n] \n]
+    foreach text [list "Workflows" $composer] {
+        if {[row_of $rows $text] < 0} { return "missing: $text" }
+    }
+    set hint "Tab moves focus between this panel and the message box"
+    set trimmed {}
+    foreach row $rows { lappend trimmed [string trimright $row] }
+    if {[lsearch -exact $trimmed $hint] < 0} {
+        return "missing or broken focus hint"
+    }
+    return ""
+}
+
+proc compact_error {screen} {
+    set rows [split [string trimright $screen \n] \n]
+    set row [row_of $rows "› render-compact"]
+    if {$row >= 0} {
+        set answer [lindex $rows [expr {$row + 2}]]
+        if {[string trim [lindex $rows [expr {$row + 1}]]] ne "" || [string first "• I will look" $answer] != 0} {
+            return "expected one blank row between the message and its answer"
+        }
+    } elseif {$::height >= 30} {
+        return "submitted prompt not visible"
+    }
+    set row [row_of $rows "● read src/greet.rs  3 lines"]
+    if {$row < 0} { return "missing the header of the read" }
+    if {[string first "● edit" [lindex $rows [expr {$row + 1}]]] != 0} {
+        return "the read is more than its header"
+    }
+    footer_error $rows "running" {{Ctrl-E expand} {? help}}
+}
+
+proc expanded_error {screen} {
+    set rows [split [string trimright $screen \n] \n]
+    set row [row_of $rows "● read src/greet.rs  3 lines"]
+    if {$row < 0} { return "missing the header of the read" }
+    if {![regexp {^ +1 *fn greet} [lindex $rows [expr {$row + 1}]]]} { return "Ctrl-E did not show the read" }
+    return ""
+}
+
 proc await_layout {timeout_ms assertion args} {
     set deadline [expr {[clock milliseconds] + $timeout_ms}]
     while {1} {
@@ -205,6 +283,15 @@ proc await_layout {timeout_ms assertion args} {
     }
 }
 
+if {$scenario eq "render-compact"} {
+    await_layout 5000 idle_error
+    send -- "why?"
+    await_layout 5000 help_error 0
+    send -- [string repeat "\177" 4]
+    await_layout 5000 idle_error
+    send -- "?"
+    await_layout 5000 help_error 1
+}
 send -- "$scenario\r"
 if {$scenario eq "render-alloy-approval"} {
     await_layout 20000 alloy_layout_error $height 48 1 0
@@ -227,6 +314,16 @@ if {$scenario eq "render-alloy-approval"} {
     }
     set screen [await_layout 8000 alloy_receipt_error]
     send -- [string repeat "\177" [string length "composer-draft"]]
+} elseif {$scenario eq "render-compact"} {
+    await_layout 5000 compact_error
+    send -- "\005"
+    # The expanded edit pushes the read out of the smaller viewport.
+    send -- "\033\[5~"
+    await_layout 5000 expanded_error
+    send -- "/workflows\r"
+    await_layout 5000 workflows_error "› Tab to message eht"
+    send -- "\t"
+    set screen [await_layout 5000 workflows_error "› Message eht"]
 } else {
     set screen [await_layout 5000 layout_error $height]
 }

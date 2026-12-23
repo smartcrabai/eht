@@ -206,7 +206,12 @@ pub(super) fn question(model: &Model, width: u16) -> Option<Dock<'_>> {
         1 => "↑↓ or 1 choose · ".to_string(),
         count => format!("↑↓ or 1–{count} choose · "),
     };
-    let hint = format!("{choose}type a free answer · Enter send · Tab to message box");
+    let answer = if question.permission {
+        ""
+    } else {
+        "type a free answer · "
+    };
+    let hint = format!("{choose}{answer}Enter send · Tab to message box");
     lines.push(Line::from(hint).dark_gray());
     Some(Dock {
         title,
@@ -467,8 +472,13 @@ pub(super) fn workflows(model: &Model, width: u16) -> Dock<'_> {
         "s save",
         "f filter",
     ];
+    let mut hints = hint_lines(&hints, width);
+    if matches!(panel.level, WfLevel::Runs) {
+        let hint = "Tab moves focus between this panel and the message box";
+        hints.push(Line::from(hint).dark_gray());
+    }
     Dock {
-        hints: hint_lines(&hints, width),
+        hints,
         ..Dock::new("Workflows", lines, selected, scroll)
     }
 }
@@ -527,7 +537,12 @@ mod tests {
         // Hints stay whole at every width, below the rows.
         let hints = |m: &Model, width| {
             let hints = workflows(m, width).hints;
-            hints.iter().map(ToString::to_string).collect::<Vec<_>>()
+            let mut hints: Vec<_> = hints.iter().map(ToString::to_string).collect();
+            if m.workflows.level == WfLevel::Runs {
+                let focus = hints.pop().unwrap_or_default();
+                assert!(focus.starts_with("Tab moves focus"), "{focus}");
+            }
+            hints
         };
         for (esc, enter) in [("Esc hide", true), ("Esc back", false)] {
             assert_eq!(

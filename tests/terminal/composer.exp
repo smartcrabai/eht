@@ -34,6 +34,15 @@ if {!$ready} { fail "the probe never completed a turn" }
 
 proc check_paste {} {
     global spawn_id timeout
+    # Typed, this would open the help.
+    send -- "\033\[200~?\033\[201~"
+    expect {
+        -timeout 1
+        -exact {/new} { fail "a pasted ? opened the help" }
+        eof { fail "eht exited during bracketed paste" }
+        timeout {}
+    }
+    send -- "\177"
     send -- "\033\[200~日本語-paste-first\nsecond-paste-line\033\[201~"
     expect {
         -exact {planned} { fail "paste submitted a turn before Enter" }
@@ -97,7 +106,52 @@ proc check_wheel {} {
     }
 }
 
+proc await {pattern what} {
+    global spawn_id timeout
+    expect {
+        -re $pattern {}
+        eof { fail "eht exited before $what" }
+        timeout { fail "missing: $what" }
+    }
+}
+
+# The fake daemon keeps the turn `hold` open, and gives the model what it holds
+# when it gets `inject`.
+proc check_steering {} {
+    global spawn_id timeout
+    send -- "hold\r"
+    await {waiting} "the reply of the held turn"
+    send -- "\u5165\u529b-note\r"
+    await "queued.*step.*[wide 入力]\[^\r\n\]*-note" "the queued input"
+    send -- "draft"
+    await {draft} "the draft"
+    send -- "\033"
+    # Back in the composer, on the row of its prompt marker.
+    await "›\[^↳\]*[wide 入力]\[^\r\n\]*-note" "the returned input"
+    send -- "\r"
+    await {planned} "the turn with the returned input and the draft"
+    send -- "hold\r"
+    await {waiting} "the reply of the second held turn"
+    send -- "inject\r"
+    # At 76x24 it replaces "Working", whose "o" is in the same cell and stays.
+    await {n(o|\x1b\[[0-9;]*H)ted} "the reply to the injected input"
+    send -- "\033"
+    # "Interrupted" replaces "running", with which it shares cells.
+    await {Inte} "the end of the interrupted turn"
+}
+
+proc check_permission {} {
+    global spawn_id timeout
+    send -- "permission\r"
+    # Blank cells are skipped, so no spaces arrive.
+    await {Allow.*cargo.*always.*Deny} "the permission request"
+    send -- "3"
+    await {Deny} "the daemon's reply to the decision"
+}
+
 switch -- $scenario {
+    permission { check_permission }
+    steering { check_steering }
     paste { check_paste }
     wheel { check_wheel }
     copy { check_copy }

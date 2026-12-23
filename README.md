@@ -154,7 +154,7 @@ cargo run
 
 ```sh
 eht [workspace]            # default: the current directory
-eht --continue [workspace] # reopen the most recent Session of that workspace
+eht --continue [workspace] # reopen the most recent Session of that workspace, with its transcript
 eht --resume <id> [workspace]  # reopen one Session by id (no id: lists ids and exits)
 ```
 
@@ -188,22 +188,75 @@ resumable after restarts. `deep-research` is built in.
 The screen has a startup heading, a borderless transcript, a prompt composer,
 and a status footer. The transcript shows prompts, replies, inline cards, and
 tool calls with their status, elapsed time, and foldable result details. While
-EHT is working, a line above the composer area shows elapsed time and the
-current SKILL.state step when available. The footer shows the model, reasoning
-effort and workspace. For recognized Anthropic and OpenAI providers, it also
-estimates remaining context when token usage and a nonzero effective context
-budget are available.
+EHT is working, a line above the composer area shows elapsed time, the
+interrupt key and the current SKILL.state step when available. Input entered
+meanwhile waits below that line as `↳ queued for next step: …`. The footer shows
+the model, reasoning effort and workspace. For recognized Anthropic and OpenAI
+providers, it also estimates remaining context when token usage and a nonzero
+effective context budget are available. On the right it shows the status and the
+keys `Ctrl-E expand` during a turn and `? help` while the message box is empty.
+If they do not all fit, only the status stays.
 
-Questions and approvals share a non-modal bottom dock with `/workflows`.
+```text
+eht 0.1.1 · new session in ~/demo
+gpt-4.1-mini · default effort    /help commands · eht --continue resumes
+› make the greeting friendlier and run the tests
+
+• I will look at the greeting first.
+
+● read src/greet.rs  3 lines · done 0.1s
+● edit src/greet.rs  +1 -1 · done 0.2s
+     1  fn greet() {
+     2 -    println!("hello");
+     2 +    println!("good morning");
+     3  }
+
+• The greeting is changed. Now the tests.
+
+● bash cargo test · running 2.1s
+  └ test case_1 ... ok
+    test case_2 ... ok
+⠋ Working (4s · Esc to interrupt)
+↳ queued for next step: also update the changelog
+────────────────────────────────────────────────────────────────────────
+  questions, permission requests and /workflows open here
+────────────────────────────────────────────────────────────────────────
+› Message eht  ( / commands · @ files )
+────────────────────────────────────────────────────────────────────────
+gpt-4.1-mini · default effort · ~/demo  running · Ctrl-E expand · ? help
+```
+
+A collapsed tool block shows the line count of a read, the changed lines of
+an edit, or the latest output of a running command. Ctrl-E shows the stored
+output of every tool as it is. After a failed turn, Up in the empty composer
+recalls the message.
+
+Questions, approvals and permission requests share a non-modal bottom dock
+with `/workflows`.
 The dock sits above the composer without covering the transcript. Switch
 back to the composer to type prompts or commands while the dock stays open.
 
 | Focus | Keys |
 | --- | --- |
-| Anywhere | Tab / Shift-Tab cycle through the composer and open panes (forward / backward). Page Up / Page Down scroll the transcript. Ctrl-C interrupts the active turn, Ctrl-E toggles folded output, and Ctrl-D quits when both the composer and question-answer buffers are empty. |
-| Composer | Enter submits a prompt or command. |
+| Anywhere | Tab / Shift-Tab cycle through the composer and open panes (forward / backward). Page Up / Page Down and the mouse wheel scroll the transcript, and End returns to its latest line. Ctrl-C interrupts the active turn, Ctrl-E toggles folded output, and Ctrl-D quits when both the composer and question-answer buffers are empty. |
+| Composer | Enter submits a prompt or command. `?` in an empty message shows the same help as `/help`; anywhere else it is text. Ctrl-J inserts a newline. Up / Down move between lines, then through earlier inputs. In the open suggestion list of `/` commands or `@` files, Up / Down select, and Tab completes. Enter runs the selected command, or completes it if it still needs an argument. Esc closes that list, or else interrupts the active turn. |
 | Question or approval | Up / Down select an option or scroll a question without options. Shift-Page Up / Shift-Page Down scroll the question pane. Enter submits the selection or a typed answer. `1` through `9` send the corresponding option immediately when the question-answer buffer is empty, even with a composer draft. |
+| Permission request | As above, with Allow, Allow always and Deny, and without typed answers. It does not take the focus from a composer draft; press Tab to answer it. |
 | Workflows | Up / Down select or scroll. Enter / Right drill down or expand agent detail. Left / Esc go back, and Esc closes the pane at the run list. `j` / `k` scroll agent detail, `f` cycles the agent filter, `p` pauses or resumes the run, `s` saves its script, `x` stops the run or selected agent, and `r` restarts the selected agent. |
+
+Input entered while a turn runs goes to the model at its next opportunity. If
+the installed jcode cannot report that, EHT keeps the input and sends it after
+the turn. An interrupt or an error puts input the model has not received back
+into the composer, before the current draft.
+
+Notes on terminals:
+
+- Ctrl-J is the reliable newline key. Shift-Enter works only in terminals that
+  report it separately from Enter.
+- EHT captures the mouse for the wheel. To select text by dragging, hold Shift,
+  or Option in some macOS terminals. `/copy` copies the latest response.
+- `/copy` uses OSC 52, so the terminal must allow it. In tmux it depends on the
+  `set-clipboard` option.
 
 ## terminal-browser
 

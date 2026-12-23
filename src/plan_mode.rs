@@ -86,7 +86,7 @@ pub fn plan_tool(
 
 /// Validate an `eht_plan` payload. Error wording is part of the tool contract:
 /// the model reads it and retries, so it must not drift.
-fn as_proposal(input: &Value) -> Result<PlanProposal, String> {
+pub(crate) fn as_proposal(input: &Value) -> Result<PlanProposal, String> {
     let fields = input
         .as_object()
         .ok_or_else(|| "eht_plan: title and html must be strings".to_string())?;

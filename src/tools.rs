@@ -74,7 +74,7 @@ fn as_content_type(name: &str) -> Option<ContentType> {
 /// `block <i>: <message>` prefix `validate_grid` uses, then reported together.
 /// Overlap and empty-content checks stay in the domain validator, and only run
 /// once every block parsed — overlap is meaningless with unusable coordinates.
-fn as_blocks(input: &Value) -> Result<Vec<GridBlock>, String> {
+pub(crate) fn as_blocks(input: &Value) -> Result<Vec<GridBlock>, String> {
     let raw_blocks = input
         .as_object()
         .and_then(|object| object.get("blocks"))

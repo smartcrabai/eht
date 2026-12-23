@@ -25,7 +25,7 @@ fn startup_grids() {
             blank_rows,
             dock: &[],
             composer: COMPOSER_HINT,
-            footer: ("default model · default effort · /w", "Ctrl-D quit"),
+            footer: ("default model · default effort · /w", "? help"),
         }
         .assert(&model);
     }
@@ -36,6 +36,7 @@ fn running_tool_grids() {
     let mut model = session("running");
     model.input = "Inspect the file".into();
     press(&mut model, KeyCode::Enter);
+    model.deliver_pending();
     stream(
         &mut model,
         json!({"category": "userOutput", "text": "Checking the file."}),
@@ -55,19 +56,20 @@ fn running_tool_grids() {
         "skill.state",
         &json!({"sessionRef": "grid-ref", "phase": "active", "steps": 1}),
     );
-    for (size, blank_rows) in [(WIDE, 19), (NARROW, 13)] {
+    for (size, blank_rows) in [(WIDE, 18), (NARROW, 12)] {
         Grid {
             size,
             transcript: &[
                 "› Inspect the file",
+                "",
                 "• Checking the file.",
                 "",
                 "● read notes.txt · running 0.2s",
             ],
             blank_rows,
-            dock: &["⠋ Working (0s · Ctrl-C to interrupt) · SKILL.state step 2"],
+            dock: &["⠋ Working (0s · Esc to interrupt) · SKILL.state step 2"],
             composer: COMPOSER_HINT,
-            footer: (SESSION_FOOTER, "running"),
+            footer: (SESSION_FOOTER, "running · Ctrl-E expand · ? help"),
         }
         .assert(&model);
     }
@@ -172,7 +174,7 @@ fn multiline_answer_grids() {
                 "type a free answer · Enter send · Tab to message box",
             ],
             composer: "› Tab to message eht",
-            footer: (SESSION_FOOTER, "waiting"),
+            footer: (SESSION_FOOTER, "waiting · Ctrl-E expand"),
         }
         .assert(&model);
     }
@@ -211,7 +213,7 @@ fn question_grids() {
                 QUESTION_HINT,
             ],
             composer: "› Preserved draft",
-            footer: (SESSION_FOOTER, "waiting"),
+            footer: (SESSION_FOOTER, "waiting · Ctrl-E expand"),
         }
         .assert(&model);
     }
@@ -240,6 +242,7 @@ fn tool_grids() {
     for text in ["first", "second"] {
         model.input = text.into();
         press(&mut model, KeyCode::Enter);
+        model.deliver_pending();
         if text == "first" {
             stream(
                 &mut model,
@@ -264,6 +267,7 @@ fn tool_grids() {
     }
     let transcript = [
         "› first",
+        "",
         "• Looking.",
         "",
         "● read notes.txt  3 lines · done 0.2s",
@@ -285,11 +289,11 @@ fn tool_grids() {
         "    row 6",
         "    row",
     ];
-    let footer = (SESSION_FOOTER, "Ctrl-D quit");
+    let footer = (SESSION_FOOTER, "? help");
     Grid {
         size: WIDE,
         transcript: &transcript,
-        blank_rows: 3,
+        blank_rows: 2,
         dock: &[],
         composer: COMPOSER_HINT,
         footer,
@@ -297,7 +301,7 @@ fn tool_grids() {
     .assert(&model);
     Grid {
         size: NARROW,
-        transcript: &transcript[3..],
+        transcript: &transcript[4..],
         blank_rows: 0,
         dock: &[],
         composer: COMPOSER_HINT,
@@ -332,7 +336,7 @@ fn raw_tool_output_grids() {
                 blank_rows: rows - transcript.len(),
                 dock: &[],
                 composer: COMPOSER_HINT,
-                footer: (SESSION_FOOTER, "Ctrl-D quit"),
+                footer: (SESSION_FOOTER, "? help"),
             }
             .assert(model);
         }
@@ -367,11 +371,6 @@ fn raw_tool_output_grids() {
             "Not found",
         ),
         (
-            tool("read", "a", "Image: a.png", ToolState::Done),
-            "● read a · done 0.2s",
-            "Image: a.png",
-        ),
-        (
             tool("bash", "a", listing, ToolState::Done),
             "● bash a · done 0.2s",
             listing,
@@ -390,6 +389,95 @@ fn raw_tool_output_grids() {
             continue;
         }
         raw(&model, header, output);
+    }
+}
+
+/// A read shows its text only while expanded, whatever it returned.
+#[test]
+fn read_grids() {
+    use ToolState::{Done, Running};
+
+    for (output, state, header) in [
+        (
+            "    1\tone\n    2\ttwo\n    3\tthree\n",
+            Done,
+            "  3 lines · done",
+        ),
+        (
+            "    7\tone\n\n... 9 more lines (use offset=7 to continue)\n",
+            Done,
+            "  1 line · done",
+        ),
+        ("one\ntwo\nthree", Done, "  3 lines · done"),
+        ("(empty file)", Done, "  0 lines · done"),
+        ("    1\tone\n", Running, " · running"),
+    ] {
+        let mut model = session("idle");
+        stream(
+            &mut model,
+            json!({"tool": tool("read", "a.txt", output, state)}),
+        );
+        let header = format!("● read a.txt{header} 0.2s");
+        for (size, blank_rows) in [(WIDE, 23), (NARROW, 17)] {
+            Grid {
+                size,
+                transcript: &[&header],
+                blank_rows,
+                dock: &[],
+                composer: COMPOSER_HINT,
+                footer: (SESSION_FOOTER, "? help"),
+            }
+            .assert(&model);
+        }
+        let _ = model.on_key(KeyEvent::new(KeyCode::Char('e'), KeyModifiers::CONTROL));
+        for (width, height) in [WIDE, NARROW] {
+            let screen = rows(&snapshot(&model, width, height));
+            assert_eq!(screen[2].trim_end(), header);
+            let first = output
+                .lines()
+                .next()
+                .and_then(|line| line.split('\t').next_back());
+            assert!(screen[3].contains(first.expect("a line")), "{screen:?}");
+        }
+    }
+}
+
+/// The status stays when the hints next to it do not fit.
+#[test]
+fn footer_hint_grids() {
+    let footer = |model: &Model, width| rows(&snapshot(model, width, 24)).swap_remove(23);
+    for (status, word, hints) in [
+        ("idle", "", "? help"),
+        ("running", "running", " · Ctrl-E expand · ? help"),
+        ("waitingForInput", "waiting", " · Ctrl-E expand · ? help"),
+        ("error", "error", " · ? help"),
+    ] {
+        let mut model = session(status);
+        let full = format!("{word}{hints}");
+        // Two cells stay between the left side and the hints.
+        let fits = 76 - "m-1 · high · ".chars().count() - full.chars().count() - 2;
+        for (length, right) in [(fits, &*full), (fits + 1, word)] {
+            model.workspace = format!("/{}", "w".repeat(length - 1));
+            let right = if word.is_empty() { &full } else { right };
+            let row = footer(&model, 76);
+            assert!(row.ends_with(&format!(" {right}")), "{row}");
+            if length == fits || !word.is_empty() {
+                assert!(
+                    row.starts_with(&format!("m-1 · high · {} ", model.workspace)),
+                    "{row}"
+                );
+            }
+            let row = footer(&model, 100);
+            assert!(row.ends_with(&format!(" {full}")), "{row}");
+        }
+        // `?` is text here, so the footer does not offer it.
+        model.workspace = "/w".into();
+        model.input = "draft".into();
+        let right = match status {
+            "idle" => "ready".to_string(),
+            _ => full.replace(" · ? help", ""),
+        };
+        assert!(footer(&model, 76).ends_with(&format!(" {right}")));
     }
 }
 
@@ -435,6 +523,7 @@ fn heading_names_the_session_and_shortens_the_home_directory() {
 
 #[test]
 fn workflows_grids() {
+    const FOCUS_HINT: &str = "Tab moves focus between this panel and the message box";
     let mut model = session("idle");
     stream(
         &mut model,
@@ -453,17 +542,19 @@ fn workflows_grids() {
     for (size, blank_rows, hints) in [
         (
             WIDE,
-            19,
+            18,
             &[
                 "↑↓ select · Enter drill · Esc hide · p pause/resume · x stop · r restart · s save · f filter",
+                FOCUS_HINT,
             ] as &[&str],
         ),
         (
             NARROW,
-            12,
+            11,
             &[
                 "↑↓ select · Enter drill · Esc hide · p pause/resume · x stop · r restart",
                 "s save · f filter",
+                FOCUS_HINT,
             ],
         ),
     ] {
@@ -497,9 +588,53 @@ fn error_grids() {
             blank_rows,
             dock: &[],
             composer: COMPOSER_HINT,
-            footer: (SESSION_FOOTER, "error"),
+            footer: (SESSION_FOOTER, "error · ? help"),
         }
         .assert(&model);
+    }
+}
+
+/// One row for each queued input, and at most three.
+#[test]
+fn queued_input_grids() {
+    let mut model = session("idle");
+    let send = |model: &mut Model, text: &str| {
+        model.on_paste(text);
+        press(model, KeyCode::Enter);
+    };
+    send(&mut model, "Start");
+    model.deliver_pending();
+    let mut busy = model.current().expect("a session").clone();
+    busy.status = crate::types::SessionStatus::Running;
+    model.apply_event("sessions", &json!({"sessions": [busy]}));
+    let grid = |model: &Model, size: (u16, u16), queued: &[&str]| {
+        let dock = [&["⠋ Working (0s · Esc to interrupt)"], queued].concat();
+        Grid {
+            size,
+            transcript: &["› Start"],
+            blank_rows: usize::from(size.1) - 7 - dock.len(),
+            dock: &dock,
+            composer: COMPOSER_HINT,
+            footer: (SESSION_FOOTER, "running · Ctrl-E expand · ? help"),
+        }
+        .assert(model);
+    };
+    send(&mut model, "Also check the notes");
+    send(&mut model, "資料を確認\nand more");
+    let first = "↳ queued for next step: Also check the notes";
+    let second = "↳ queued for next step: 資 料 を 確 認 …";
+    for size in [WIDE, NARROW] {
+        grid(&model, size, &[first, second]);
+    }
+    send(&mut model, &"word ".repeat(20));
+    let long = |words: &str| format!("↳ queued for next step: {words}…");
+    let wide = long(&format!("{}{}", "word ".repeat(15), ""));
+    let narrow = long(&format!("{}w", "word ".repeat(10)));
+    grid(&model, WIDE, &[first, second, &wide]);
+    grid(&model, NARROW, &[first, second, &narrow]);
+    send(&mut model, "last");
+    for size in [WIDE, NARROW] {
+        grid(&model, size, &[first, second, "  … 2 more queued"]);
     }
 }
 
@@ -509,12 +644,13 @@ fn retry_grids() {
     let mut model = session("idle");
     model.input = "Try this".into();
     press(&mut model, KeyCode::Enter);
+    model.deliver_pending();
     stream(
         &mut model,
         json!({"error": true, "text": "Provider rejected request"}),
     );
     let grid = |model: &Model, hint: &[&str], composer: &str, status: &str| {
-        let turn = ["› Try this", "✗ Provider rejected request"];
+        let turn = ["› Try this", "", "✗ Provider rejected request"];
         let transcript = [&turn, hint].concat();
         for (size, rows) in [(WIDE, 24), (NARROW, 18)] {
             Grid {
@@ -528,20 +664,20 @@ fn retry_grids() {
             .assert(model);
         }
     };
-    grid(&model, &[], COMPOSER_HINT, "Ctrl-D quit");
+    grid(&model, &[], COMPOSER_HINT, "? help");
     let mut failed = model.current().expect("a session").clone();
     failed.status = crate::types::SessionStatus::Error;
     model.apply_event("sessions", &json!({"sessions": [failed]}));
     let hint = ["↑ recalls your last message to retry"];
-    grid(&model, &hint, COMPOSER_HINT, "error");
+    grid(&model, &hint, COMPOSER_HINT, "error · ? help");
     press(&mut model, KeyCode::Up);
     grid(&model, &[], "› Try this", "error");
     press(&mut model, KeyCode::Down);
-    grid(&model, &hint, COMPOSER_HINT, "error");
+    grid(&model, &hint, COMPOSER_HINT, "error · ? help");
     // Now Up would bring the command back.
     model.input = "/show tool rolling".into();
     press(&mut model, KeyCode::Enter);
-    grid(&model, &[], COMPOSER_HINT, "error");
+    grid(&model, &[], COMPOSER_HINT, "error · ? help");
 }
 
 #[test]
@@ -606,6 +742,7 @@ fn oversized_workflows_grids_keep_the_selection_visible() {
                 question: "Keep this question visible?".into(),
                 options: None,
                 browser_url: None,
+                permission: false,
             });
         }
         let buffer = snapshot(&model, width, height);

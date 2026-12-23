@@ -34,6 +34,7 @@ pub struct DiffRow {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", default)]
 pub struct OutputDigest {
+    pub total: usize,
     /// Lines that carry a line number, as in the listing of a file.
     pub numbered: usize,
     pub added: usize,
@@ -102,6 +103,7 @@ impl OutputDigest {
         if line.ends_with('\r') {
             line.pop();
         }
+        self.total += 1;
         self.numbered += usize::from(is_numbered(&line));
         self.diff_line(&line);
         if self.latest.len() == MAX_LATEST_LINES {

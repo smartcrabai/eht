@@ -250,11 +250,21 @@ impl SkillStore {
     }
 }
 
+const STEP_PROMPT_END: &str = "Execute exactly one step, then call eht_state_update.";
+
+/// What EHT sends when a step ended without its state update.
+pub(crate) const STEP_NUDGE: &str = "You ended the turn without calling eht_state_update. Call it now with a valid state_patch and status.";
+
+/// Whether EHT, not the user, wrote this message to drive a run.
+pub(crate) fn is_step_prompt(text: &str) -> bool {
+    text.ends_with(STEP_PROMPT_END) || text == STEP_NUDGE
+}
+
 /// The (P, Σ, O) prompt — the only input the model ever sees.
 #[must_use]
 pub fn step_prompt(spec: &SkillSpec, state: &Value, observation: &str) -> String {
     format!(
-        "{}\n\n## State schema\n```json\n{}\n```\n\n## Current state Sigma\n```json\n{}\n```\n\n## Observation O\n{}\n\nExecute exactly one step, then call eht_state_update.",
+        "{}\n\n## State schema\n```json\n{}\n```\n\n## Current state Sigma\n```json\n{}\n```\n\n## Observation O\n{}\n\n{STEP_PROMPT_END}",
         spec.instructions,
         serde_json::to_string_pretty(&spec.schema).unwrap_or_default(),
         serde_json::to_string_pretty(state).unwrap_or_default(),

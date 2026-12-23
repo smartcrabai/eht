@@ -28,6 +28,9 @@ use crate::types::{
 /// long-running Session cannot grow the process without bound.
 pub(crate) const MAX_TRANSCRIPT_BYTES: usize = 1024 * 1024;
 
+/// How long a first Ctrl+C waits for the second one that quits.
+const QUIT_WINDOW: Duration = Duration::from_secs(2);
+
 /// Something the run loop must ask `EhtApp` to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
@@ -296,6 +299,8 @@ pub struct Model {
     pub workflows: WorkflowsPanel,
     /// Which surface keys go to.
     pub focus: Focus,
+    /// Set by Ctrl+C: another one before this instant quits.
+    pub(crate) quit_armed: Option<Instant>,
     pub quit: bool,
 }
 
@@ -331,7 +336,7 @@ const COMMANDS: [(&str, &str, &str); 13] = [
     ("workflows", "", "show workflow runs"),
 ];
 
-const HELP: &str = "/new [provider]  /open <dir>  /workflows  /browse  /copy  /model <id>  /effort <level>  /plan on|off  /show tool|output|thought hidden|rolling|full  /quit · Enter: send · Ctrl-J: newline · Up/Down: history · Tab: complete / or @, else focus input/panel/question · Esc or Ctrl-C: interrupt · Ctrl-E: expand · wheel/PgUp/PgDn: scroll · End: latest · Ctrl-D: quit · ? in an empty message: this help";
+const HELP: &str = "/new [provider]  /open <dir>  /workflows  /browse  /copy  /model <id>  /effort <level>  /plan on|off  /show tool|output|thought hidden|rolling|full  /quit · Enter: send · Ctrl-J: newline · Up/Down: history · Tab: complete / or @, else focus input/panel/question · Esc: interrupt · Ctrl-C: interrupt or clear, twice to quit · Ctrl-E: expand · wheel/PgUp/PgDn: scroll · End: latest · Ctrl-D: quit · ? in an empty message: this help";
 
 impl Model {
     #[must_use]
@@ -942,6 +947,7 @@ impl Model {
 
     /// Insert pasted text into the focused text field. Pasting never submits.
     pub(crate) fn on_paste(&mut self, text: &str) {
+        self.quit_armed = None;
         let question = self.questions.first();
         if self.focus == Focus::Question && question.is_some_and(|q| !q.permission) {
             self.question_answer.insert(text);
@@ -1076,7 +1082,7 @@ impl Model {
             self.scroll,
             self.option_cursor,
             self.question_scroll,
-            self.quit,
+            (self.quit_armed, self.quit),
             (
                 panel.open,
                 panel.run,
@@ -1095,8 +1101,20 @@ impl Model {
             return None;
         }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+        // Every key disarms; only Ctrl+C arms again.
+        let armed = self
+            .quit_armed
+            .take()
+            .is_some_and(|until| Instant::now() < until);
         match key.code {
-            KeyCode::Char('c') if ctrl => return self.interrupt(),
+            KeyCode::Char('c') if ctrl => {
+                if armed {
+                    self.quit = true;
+                    return None;
+                }
+                self.quit_armed = Some(Instant::now() + QUIT_WINDOW);
+                return self.interrupt();
+            }
             KeyCode::Char('d')
                 if ctrl && self.input.is_empty() && self.question_answer.is_empty() =>
             {
@@ -1382,12 +1400,23 @@ impl Model {
         None
     }
 
+    /// Forget a first Ctrl+C that is too old; true when the screen changes.
+    pub(crate) fn expire_quit(&mut self, now: Instant) -> bool {
+        self.quit_armed.take_if(|until| now >= *until).is_some()
+    }
+
+    /// Ctrl+C: interrupt a turn that runs or is on its way, else clear the
+    /// message.
     fn interrupt(&mut self) -> Option<Action> {
-        let interrupted = self.interrupt_turn();
-        if interrupted.is_none() {
+        let on_its_way = self.pending().next().is_some();
+        let live = self
+            .current()
+            .filter(|session| session.is_busy() || on_its_way)
+            .map(|session| Action::Interrupt(session.id.clone()));
+        if live.is_none() {
             self.input.clear();
         }
-        interrupted
+        live
     }
 
     fn interrupt_turn(&self) -> Option<Action> {
@@ -2250,6 +2279,99 @@ mod tests {
             type_line(&mut model, "/browse"),
             Some(Action::Browse("http://127.0.0.1:1/t/card/n-a".into()))
         );
+    }
+
+    /// The second press of `tests/formal/quit_ctrl_c.qnt`'s `ctrlCAgain`.
+    fn quits_on_the_second_press(model: &mut Model) {
+        assert!(!model.quit, "the first press never quits");
+        assert!(model.quit_armed.is_some());
+        assert_eq!(model.on_key(ctrl('c')), None);
+        assert!(model.quit);
+    }
+
+    #[test]
+    fn two_presses_quit_an_idle_session() {
+        let mut model = with_sessions(&[("a", "idle")]);
+        type_draft(&mut model, "draft");
+        assert_eq!(model.on_key(ctrl('c')), None);
+        assert_eq!(model.input, "");
+        quits_on_the_second_press(&mut model);
+    }
+
+    #[test]
+    fn time_another_key_or_a_paste_disarms_the_quit() {
+        let mut model = with_sessions(&[("a", "idle")]);
+        model.on_key(ctrl('c'));
+        assert!(!model.expire_quit(Instant::now()), "still within 2 s");
+        assert!(model.expire_quit(Instant::now() + QUIT_WINDOW));
+        for disarm in [
+            (|model| {
+                model.on_key(key(KeyCode::Char('x')));
+            }) as fn(&mut Model),
+            |model| {
+                model.on_key(key(KeyCode::Up));
+            },
+            |model| model.on_paste("pasted"),
+            // Too late, and no tick has run since.
+            |model| model.quit_armed = Some(Instant::now()),
+        ] {
+            model.on_key(ctrl('c'));
+            disarm(&mut model);
+            assert_eq!(model.on_key(ctrl('c')), None);
+            assert!(!model.quit);
+            assert_eq!(model.input, "", "a first press again");
+            model.expire_quit(Instant::now() + QUIT_WINDOW);
+        }
+        model.on_key(ctrl('c'));
+        quits_on_the_second_press(&mut model);
+    }
+
+    #[test]
+    fn the_first_press_during_a_turn_interrupts_and_keeps_the_draft() {
+        for status in ["running", "waitingForInput"] {
+            let mut model = with_sessions(&[("a", status)]);
+            type_draft(&mut model, "draft");
+            assert_eq!(model.on_key(ctrl('c')), Some(Action::Interrupt("a".into())));
+            assert_eq!(model.input, "draft");
+            quits_on_the_second_press(&mut model);
+        }
+    }
+
+    #[test]
+    fn a_prompt_on_its_way_is_interrupted_like_a_running_turn() {
+        let mut model = with_sessions(&[("a", "idle")]);
+        assert_send(type_line(&mut model, "go"), "go");
+        type_draft(&mut model, "next");
+        assert_eq!(model.on_key(ctrl('c')), Some(Action::Interrupt("a".into())));
+        assert_eq!(model.input, "next");
+        quits_on_the_second_press(&mut model);
+    }
+
+    #[test]
+    fn an_interrupt_returns_the_queued_input_to_the_composer() {
+        let mut model = with_sessions(&[("a", "running")]);
+        type_line(&mut model, "more");
+        model.on_key(ctrl('c'));
+        let ids: Vec<_> = model.pending().map(|input| input.id.clone()).collect();
+        model.apply_event("input.returned", &json!({"ids": ids}));
+        model.apply_event("sessions", &json!({"sessions": [session("a", "idle")]}));
+        assert_eq!(model.input, "more");
+        model.expire_quit(Instant::now() + QUIT_WINDOW);
+        assert_eq!(model.on_key(ctrl('c')), None);
+        assert_eq!(model.input, "");
+    }
+
+    #[test]
+    fn ctrl_d_on_an_empty_message_quits_at_once() {
+        for status in ["idle", "running"] {
+            let mut model = with_sessions(&[("a", status)]);
+            type_draft(&mut model, "x");
+            model.on_key(ctrl('d'));
+            assert!(!model.quit);
+            model.on_key(key(KeyCode::Backspace));
+            model.on_key(ctrl('d'));
+            assert!(model.quit, "{status}");
+        }
     }
 
     #[test]

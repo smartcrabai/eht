@@ -514,6 +514,7 @@ fn status_effort(model: &Model) -> &str {
 }
 
 const HELP: &str = "? help";
+const QUIT_HINT: &str = "Press Ctrl+C again to exit";
 
 /// The keys that work now, as they follow a status word.
 fn status_hints(model: &Model) -> String {
@@ -555,7 +556,13 @@ fn draw_status(frame: &mut Frame<'_>, model: &Model, area: Rect) {
     let name_min = unicode_width(name).min(18).min(available - workspace_min);
     let mut right_budget = available.saturating_sub(workspace_min + name_min + 1);
     let mut workflow_reserved = false;
-    let (mut right, workflow_name) = if let Some(notice) = &model.notice {
+    let quitting = model.quit_armed.is_some();
+    let (mut right, workflow_name) = if quitting {
+        right_budget = unicode_width(QUIT_HINT).min(available);
+        // The left side gives way, as it does for workflow progress.
+        workflow_reserved = true;
+        (clipped(QUIT_HINT, right_budget).to_owned(), "")
+    } else if let Some(notice) = &model.notice {
         (clipped(notice, right_budget).trim_end().to_owned(), "")
     } else if let Some((progress, run_name)) = model.workflow_progress() {
         let left_floor = name_min.min(3) + workspace_floor;
@@ -591,7 +598,7 @@ fn draw_status(frame: &mut Frame<'_>, model: &Model, area: Rect) {
         }
     }
     // Key hints join the status only where nothing has to be shortened for them.
-    if right != HELP {
+    if right != HELP && !quitting {
         let hints = status_hints(model);
         let taken = [name, &workspace, &right, &hints].map(unicode_width);
         if taken.iter().sum::<usize>() < available {
@@ -1052,6 +1059,32 @@ mod tests {
         assert!(!screen.contains("l3-tail"));
         model.expanded = true;
         assert!(rendered(&model).contains("l3-tail"));
+    }
+
+    #[test]
+    fn a_first_ctrl_c_shows_how_to_quit_until_it_expires() {
+        use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        use std::time::{Duration, Instant};
+
+        let mut model = model_with_session();
+        // The longest footer: context left and Plan mode.
+        model.apply_event(
+            "plan.mode",
+            &json!({"sessionId": "abcdef1234", "active": true}),
+        );
+        model.notice = Some("Interrupted".into());
+        model.on_key(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL));
+        for width in [80, 100] {
+            let footer = rows(&snapshot(&model, width, 24)).pop().unwrap();
+            assert!(
+                footer.trim_end().ends_with("Press Ctrl+C again to exit"),
+                "{footer}"
+            );
+        }
+        assert!(model.expire_quit(Instant::now() + Duration::from_secs(2)));
+        let footer = rows(&snapshot(&model, 80, 24)).pop().unwrap();
+        assert!(footer.contains("Interrupted"), "{footer}");
+        assert!(!footer.contains("again"), "{footer}");
     }
 
     #[test]

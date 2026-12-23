@@ -54,8 +54,16 @@ covering the transcript. Tab and Shift-Tab cycle focus forward and backward thro
 composer, workflows, and question panes that are open. Typing is routed to
 the focused pane, so return to the composer to send prompts or commands.
 Page Up, Page Down, and the wheel scroll the transcript in any focus, and End
-returns to its tail. Ctrl-C interrupts the active turn, Ctrl-E toggles folds without revealing hidden categories,
+returns to its tail. Ctrl-E toggles folds without revealing hidden categories,
 and Ctrl-D quits when both the composer and question-answer buffers are empty.
+
+The first Ctrl-C interrupts a turn that runs or whose prompt is on its way, and
+keeps the composer draft; with no turn it clears the draft. It never quits, but
+shows "Press Ctrl+C again to exit". A second Ctrl-C within 2 seconds quits; any
+other key, a paste, or the 2 seconds passing makes the next one a first press
+again. Every way of quitting restores the terminal first and then waits up to 2
+seconds until jcode has taken the cancellation of each running turn
+(`tests/formal/quit_ctrl_c.qnt`).
 
 In the composer, Enter submits, Ctrl-J (or Shift-Enter where the terminal
 reports it) inserts a newline, and Up and Down move between lines and then

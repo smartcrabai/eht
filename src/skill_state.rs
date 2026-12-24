@@ -8,7 +8,8 @@
 //! Reasoning is discarded: before the next step the SDK history is cleared
 //! and only the fresh triple is sent.
 //!
-//! Files live under `<workspace>/.eht/state/<session-id>/`:
+//! Files live under `<workspace state dir>/state/<session-id>/`
+//! ([`crate::dirs::workspace_state_dir`]):
 //!
 //! - `skill.json` — the spec fixed at activation; `skill.sha256` pins it.
 //! - `state.json` — `Σ`, written to a temp file and renamed atomically.
@@ -128,8 +129,8 @@ pub struct SkillStore {
 }
 
 impl SkillStore {
-    fn dir(workspace: &Path, session_id: &str) -> PathBuf {
-        workspace.join(".eht").join("state").join(session_id)
+    fn dir(state_dir: &Path, session_id: &str) -> PathBuf {
+        state_dir.join("state").join(session_id)
     }
 
     /// Fixes `P` for a new run and writes the initial `Σ`. Fails when a run
@@ -140,12 +141,12 @@ impl SkillStore {
     /// Returns an error message when the run exists, the schema is invalid,
     /// the initial state violates it, or the files cannot be written.
     pub fn activate(
-        workspace: &Path,
+        state_dir: &Path,
         session_id: &str,
         spec: &SkillSpec,
         initial: &Value,
     ) -> Result<Self, String> {
-        let dir = Self::dir(workspace, session_id);
+        let dir = Self::dir(state_dir, session_id);
         if dir.join("skill.json").exists() {
             return Err("a skill run already exists for this Session".to_string());
         }
@@ -182,8 +183,8 @@ impl SkillStore {
     ///
     /// Returns an error message when the spec does not match its recorded
     /// hash or any file is corrupt.
-    pub fn open(workspace: &Path, session_id: &str) -> Result<Option<Self>, String> {
-        let dir = Self::dir(workspace, session_id);
+    pub fn open(state_dir: &Path, session_id: &str) -> Result<Option<Self>, String> {
+        let dir = Self::dir(state_dir, session_id);
         let skill_path = dir.join("skill.json");
         if !skill_path.exists() {
             return Ok(None);

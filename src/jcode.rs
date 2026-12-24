@@ -4,11 +4,12 @@
 //! sessions are attachable through that runtime, while CLI interop is unverified.
 
 use std::io;
-use std::path::PathBuf;
 use std::process::Stdio;
 
 use anyhow::{Context, Result, anyhow};
-use jcode_sdk::{ConnectOptions, JcodeClient, LaunchOptions, ensure_runtime};
+#[cfg(not(unix))]
+use jcode_sdk::ensure_runtime;
+use jcode_sdk::{ConnectOptions, JcodeClient, LaunchOptions};
 #[cfg(unix)]
 use {
     jcode_sdk::api::{api_socket_path, legacy_socket_path},
@@ -30,7 +31,7 @@ pub struct ProviderStatus {
     pub available: bool,
 }
 
-/// The executable passed to `ensure_runtime` and used for the retained CLI probes.
+/// The executable that starts the runtime and runs the retained CLI probes.
 #[must_use]
 pub fn binary() -> String {
     std::env::var_os(BINARY_ENV)
@@ -39,27 +40,47 @@ pub fn binary() -> String {
         .unwrap_or_else(|| DEFAULT_BINARY.to_string())
 }
 
-/// Restart whichever half of an earlier runtime stopped answering.
+/// Start whichever half of the runtime does not answer.
 ///
 /// jcode's daemon exits after five idle minutes while its API bridge stays up,
-/// and `ensure_runtime` takes a socket file for a running server, so neither a
-/// dead daemon nor a dead bridge is ever started again. Both take a lock of
-/// their own, so starting one that is in fact alive does not replace it. A
-/// runtime with no socket files is left to `ensure_runtime`.
+/// and the socket files of both stay behind. Both take a lock of their own, so
+/// starting one that is in fact alive does not replace it. The SDK's
+/// `ensure_runtime` is not used: what it starts inherits EHT's directory.
+/// A custom API socket may be a forwarded remote endpoint: while it answers,
+/// nothing is started.
 #[cfg(unix)]
-fn revive_runtime(
+fn start_runtime(
     api: &Path,
     daemon: &Path,
+    custom_api: bool,
     mut start: impl FnMut(&'static str, &Path) -> Result<()>,
 ) -> Result<()> {
     let answers = |socket: &Path| UnixStream::connect(socket).is_ok();
-    if (api.exists() || daemon.exists()) && !answers(daemon) {
+    let bridge_up = answers(api);
+    if (!bridge_up || !custom_api) && !answers(daemon) {
         start("serve", daemon)?;
     }
-    if api.exists() && !answers(api) {
+    if !bridge_up {
         start("api-bridge", api)?;
     }
     Ok(())
+}
+
+/// The command that starts half of the runtime, in a directory of EHT's own:
+/// the daemon loads the MCP servers of the directory it starts in for every
+/// session (ADR-0029).
+#[cfg(unix)]
+fn runtime_command(state_root: &Path, command: &str) -> Result<std::process::Command> {
+    let cwd = state_root.join("runtime-cwd");
+    std::fs::create_dir_all(&cwd).with_context(|| format!("creating {}", cwd.display()))?;
+    let mut binary = binary();
+    // A relative path means one from here, not from the new directory.
+    if binary.contains('/') {
+        binary = std::path::absolute(&binary)?.to_string_lossy().into_owned();
+    }
+    let mut spawn = std::process::Command::new(binary);
+    spawn.arg(command).current_dir(&cwd).env("PWD", &cwd);
+    Ok(spawn)
 }
 
 /// Spawn `jcode <command>` and wait until `socket` accepts connections. It gets
@@ -67,8 +88,9 @@ fn revive_runtime(
 /// not take it down.
 #[cfg(unix)]
 fn start_runtime_half(command: &str, socket: &Path, timeout: Duration) -> Result<()> {
-    std::process::Command::new(binary())
-        .arg(command)
+    let state_root = crate::dirs::state_root()
+        .ok_or_else(|| anyhow!("no state directory: set HOME or XDG_STATE_HOME"))?;
+    runtime_command(&state_root, command)?
         .process_group(0)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -108,20 +130,24 @@ pub fn connect_shared_runtime() -> Result<JcodeClient> {
 }
 
 fn launch_and_connect() -> Result<JcodeClient> {
-    let launch = LaunchOptions {
-        binary: Some(PathBuf::from(binary())),
-        ..LaunchOptions::default()
-    };
-    // A custom API socket may be a forwarded remote endpoint: not ours to start.
     #[cfg(unix)]
-    if std::env::var_os("JCODE_API_SOCKET").is_none() {
-        revive_runtime(
+    {
+        let timeout = LaunchOptions::default().start_timeout;
+        start_runtime(
             &api_socket_path(),
             &legacy_socket_path(),
-            |command, socket| start_runtime_half(command, socket, launch.start_timeout),
+            std::env::var_os("JCODE_API_SOCKET").is_some(),
+            |command, socket| start_runtime_half(command, socket, timeout),
         )?;
     }
-    ensure_runtime(&launch, &|_| {})?;
+    #[cfg(not(unix))]
+    ensure_runtime(
+        &LaunchOptions {
+            binary: Some(std::path::PathBuf::from(binary())),
+            ..LaunchOptions::default()
+        },
+        &|_| {},
+    )?;
     Ok(JcodeClient::connect(ConnectOptions {
         ensure_runtime: false,
         ..ConnectOptions::default()
@@ -228,7 +254,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn only_the_half_of_the_runtime_that_stopped_answering_is_started() {
+    fn only_what_does_not_answer_is_started() {
         use std::os::unix::net::UnixListener;
 
         #[derive(Clone, Copy)]
@@ -239,16 +265,18 @@ mod tests {
         }
         use Socket::{Absent, Live, Stale};
 
-        for (api, daemon, expected) in [
-            (Absent, Absent, &[][..]),
-            (Live, Live, &[][..]),
-            (Absent, Live, &[][..]),
-            (Live, Stale, &["serve"][..]),
-            (Live, Absent, &["serve"][..]),
-            (Stale, Live, &["api-bridge"][..]),
-            (Stale, Stale, &["serve", "api-bridge"][..]),
-            (Stale, Absent, &["serve", "api-bridge"][..]),
-            (Absent, Stale, &["serve"][..]),
+        for (api, daemon, custom, expected) in [
+            (Absent, Absent, false, &["serve", "api-bridge"][..]),
+            (Live, Live, false, &[][..]),
+            (Absent, Live, false, &["api-bridge"][..]),
+            (Live, Stale, false, &["serve"][..]),
+            (Live, Absent, false, &["serve"][..]),
+            (Stale, Live, false, &["api-bridge"][..]),
+            (Stale, Stale, false, &["serve", "api-bridge"][..]),
+            (Stale, Absent, false, &["serve", "api-bridge"][..]),
+            (Absent, Stale, false, &["serve", "api-bridge"][..]),
+            (Live, Stale, true, &[][..]),
+            (Stale, Stale, true, &["serve", "api-bridge"][..]),
         ] {
             let dir = tempfile::Builder::new().tempdir_in("/tmp").unwrap();
             let make = |name: &str, state: Socket| {
@@ -263,12 +291,24 @@ mod tests {
             let (api_path, _api) = make("api.sock", api);
             let (daemon_path, _daemon) = make("daemon.sock", daemon);
             let mut started = Vec::new();
-            revive_runtime(&api_path, &daemon_path, |command, _| {
+            start_runtime(&api_path, &daemon_path, custom, |command, _| {
                 started.push(command);
                 Ok(())
             })
             .unwrap();
             assert_eq!(started, expected);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_runtime_starts_in_a_directory_of_eht_not_the_current_one() {
+        let state = tempfile::tempdir().unwrap();
+        let cwd = state.path().join("runtime-cwd");
+        for half in ["serve", "api-bridge"] {
+            let command = runtime_command(state.path(), half).unwrap();
+            assert_eq!(command.get_current_dir(), Some(cwd.as_path()));
+            assert!(cwd.is_dir());
         }
     }
 

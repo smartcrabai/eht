@@ -117,6 +117,8 @@ fn open_log() -> Option<std::fs::File> {
 
 fn run(workspace: &std::path::Path, startup: Startup) -> anyhow::Result<()> {
     let workspace = std::path::absolute(workspace)?;
+    // Before anything starts or contacts jcode (ADR-0029).
+    eht::trust::confirm_at_terminal(&workspace)?;
     let (sink, tx, rx) = eht::tui::channel_sink();
     let app = Arc::new(EhtApp::new(sink)?);
     let workspace = app.open_workspace(&workspace.to_string_lossy())?;

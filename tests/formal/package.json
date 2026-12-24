@@ -4,7 +4,7 @@
   "scripts": {
     "typecheck": "for spec in *.qnt; do quint typecheck $spec || exit 1; done",
     "test": "quint test workflow.qnt --seed=211 && quint test tui_session.qnt --seed=211 && quint test tui_login.qnt --match='^test_' --seed=211",
-    "run": "for spec in workflow tui_session tui_login; do quint run $spec.qnt --invariant=safety --max-steps=30 --max-samples=5000 --seed=211 || exit 1; done",
+    "run": "for spec in workflow tui_session tui_login; do quint run $spec.qnt --invariant=safety --max-steps=30 --max-samples=5000 --seed=211 || exit 1; done && quint run trust.qnt --invariant=inv --max-steps=30 --max-samples=5000 --seed=211",
     "mbt": "cargo test --locked --lib _mbt:: -- --ignored --nocapture"
   },
   "devDependencies": {

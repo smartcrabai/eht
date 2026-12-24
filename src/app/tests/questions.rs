@@ -169,6 +169,7 @@ fn a_rejected_done_overrides_an_accepted_one_of_the_same_turn() {
     std::fs::create_dir_all(workspace.path().join(".eht")).unwrap();
     let config = "modes:\n  finish: ['test -e green']\n";
     std::fs::write(workspace.path().join(".eht/config.yaml"), config).unwrap();
+    crate::trust::trust_for_tests(workspace.path());
     let green = workspace.path().join("green");
     let session = app.seed_session(workspace.path(), "sdk-session", SessionStatus::Idle);
     app.start_skill_run(&session.id, "finish something")

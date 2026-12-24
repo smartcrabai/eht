@@ -24,6 +24,7 @@ pub mod telemetry;
 #[doc(hidden)]
 pub mod testharness;
 pub mod tools;
+pub mod trust;
 pub mod tui;
 pub mod types;
 pub mod workflow;

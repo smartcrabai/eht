@@ -53,6 +53,8 @@ pub(super) struct Fallback {
     efforts: Vec<Option<ReasoningEffort>>,
     /// The config the turn started with.
     config: Config,
+    /// The key of the configured list, for advice to the user.
+    list_key: &'static str,
     current: usize,
     next: usize,
     /// Retries already spent on the current model.
@@ -119,6 +121,7 @@ impl Fallback {
             chain,
             efforts,
             config: config.clone(),
+            list_key: "models.fallback",
             current: 0,
             next: 1,
             attempts: 0,
@@ -526,7 +529,8 @@ impl Inner {
         if held {
             format!(
                 "{skipped}No model left to try. Add a model of another provider to \
-                 models.fallback, or try again in about {} min.",
+                 {}, or try again in about {} min.",
+                fallback.list_key,
                 minutes(held_for(message))
             )
         } else {
@@ -780,6 +784,9 @@ impl ChildFallback for ChildModels<'_> {
         ) else {
             return Ok(false);
         };
+        if self.config.models.subagent_fallback.is_some() {
+            fallback.list_key = "models.subagent_fallback";
+        }
         let resting = self
             .inner
             .skip_resting(&mut fallback)

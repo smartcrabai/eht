@@ -283,6 +283,26 @@ fn a_model_jcode_holds_is_passed_over() {
 }
 
 #[test]
+fn advice_names_the_list_the_child_uses() {
+    for (config, key) in [
+        (CONFIG, "models.subagent_fallback"),
+        (
+            "models:\n  subagent: c1\n  fallback: [c2, c3]\n",
+            "models.fallback",
+        ),
+    ] {
+        let f = fixture(config);
+        f.fail("c1", RATE_LIMIT);
+        f.fail("c2", HELD);
+        f.fail("c3", HELD);
+        let error = f.child().unwrap_err();
+        let advice = format!("another provider to {key},");
+        assert!(error.contains(&advice), "{error}");
+        f.app.shutdown();
+    }
+}
+
+#[test]
 fn concurrent_children_skip_a_model_that_failed() {
     let f = fixture(CONFIG);
     f.fail("c1", RATE_LIMIT);

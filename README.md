@@ -248,7 +248,9 @@ Subagents and workflow agents fall back too, on `models.subagent_fallback`, or
 on `models.fallback` when that is unset; `[]` keeps them on their model. The
 rules are the Session's, with one difference: a child that already showed text
 or ran a tool continues without asking, in the same child session, and is never
-given its task again. A model that failed is skipped by children and the
+given its task again. A child on a named profile needs the connection prefix to
+reach another provider (`claude-api:claude-sonnet-4-6`): a bare id stays on
+that profile. A model that failed is skipped by children and the
 Session alike for 30 minutes.
 
 Every model in `models.*` and `routing.candidates` may end in `:<effort>`

@@ -103,7 +103,9 @@ models:
 
 List models of another provider than the default's: jcode holds a rate-limited provider for some minutes and fails all of its models. After the turn has shown text or run a tool, EHT asks before it continues on the next model. A login failure never switches. A model that failed is skipped for 30 minutes, then the next turn starts on the default again.
 
-Subagents and workflow agents go by the same rules and share that skip list with the Session. A child has nobody to ask, so after it has shown text or run a tool it continues on the next model by itself, in the same child session. Without `models.subagent_fallback` they use `models.fallback`:
+Subagents and workflow agents go by the same rules and share that skip list with the Session. A child has nobody to ask, so after it has shown text or run a tool it continues on the next model by itself, in the same child session. Without `models.subagent_fallback` they use `models.fallback`.
+
+When the child is on a named profile (`subagent: my-proxy:model`), a fallback on another provider needs the connection prefix, as in `claude-api:claude-sonnet-4-6`: a bare id stays on that profile.
 
 ```yaml
 models:

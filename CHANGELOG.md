@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Reasoning effort in model specs
+
+- Every model in `models.*` and `routing.candidates`, the `/model` argument and the `model` option of a workflow `agent()` may end in `:<effort>`, as in `claude-opus-5-6:low`. `{model: ..., reasoning_effort: ...}` takes the id verbatim. A suffix that is neither an effort nor plausibly part of the id is now an error.
+- `/effort` wins over the spec's effort, which wins over `models.reasoning_effort`. Subagents, workflow agents and the advisor now take an effort too.
+- `models.plan` now reaches the planning turn; it was dropped before.
+
 ### Sign in from the terminal UI
 
 - `/login` signs in without leaving the chat: pick a provider from a list, or name it with `/login <provider>`. The panel shows the sign-in URL and device code, and takes a pasted code or API key without drawing it. Ctrl+Y copies the URL, for SSH.

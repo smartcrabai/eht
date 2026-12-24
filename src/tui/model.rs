@@ -1609,11 +1609,13 @@ impl Model {
     }
 
     pub(crate) fn command_diagnostic(&mut self, text: String) {
-        if let Some(session) = self.current() {
-            let native_ref = session.native_ref.clone();
-            self.push(&native_ref, EntryKind::Failure, &text);
-            self.scroll = None;
-        }
+        // Without a Session the transcript shown is the one of the empty ref.
+        let native_ref = self
+            .current()
+            .map(|session| session.native_ref.clone())
+            .unwrap_or_default();
+        self.push(&native_ref, EntryKind::Failure, &text);
+        self.scroll = None;
         self.notice = Some(text);
     }
 

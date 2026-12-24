@@ -32,7 +32,7 @@ use serde_json::{Map, Value, json};
 
 use crate::browser::{BrowserServer, Page};
 use crate::config;
-use crate::config::DefaultMode;
+use crate::config::{Config, DefaultMode};
 use crate::event::{StreamChunk, ToolBlock, TurnAccumulator};
 use crate::input_queue::InputQueue;
 use crate::jcode;
@@ -451,6 +451,8 @@ struct ActiveRun {
     turn: u64,
     control: Arc<RunControl>,
     started_at: Instant,
+    /// Read when the turn started; the whole turn goes by it.
+    config: Arc<Config>,
 }
 
 /// State shared between the public API and the SDK event worker.
@@ -570,8 +572,10 @@ impl Inner {
         let session = self.require_session(session_id)?;
         // Jev routing (PR10): one classification picks the run's model before
         // its first prompt. No key, no candidates, or any failure leaves the
-        // session default — routing never blocks the run.
-        if let Some(decision) = self.route_models(&session, goal) {
+        // session default — routing never blocks the run. The config itself
+        // must load before any run file is written.
+        let config = self.load_config(&session.workspace.path)?;
+        if let Some(decision) = Self::route_models(&config, goal) {
             match (self.connect)() {
                 Ok(client) => {
                     if let Err(error) = client.set_model(&session.native_ref, &decision.model) {
@@ -618,6 +622,8 @@ impl Inner {
         if lock(&self.skill_runs).contains_key(&session.id) {
             bail!("Session {} already has an active skill run", session.id);
         }
+        // Before the run is shown as active.
+        self.load_config(&session.workspace.path)?;
         let store = SkillStore::open(&session.workspace.path, &session.id)
             .map_err(|message| anyhow!(message))?
             .ok_or_else(|| anyhow!("Session {} has no skill run to resume", session.id))?;
@@ -639,17 +645,31 @@ impl Inner {
 
     /// The effective mode of one Session: explicit override, else the
     /// configured default.
-    fn mode_of(&self, session_id: &str) -> DefaultMode {
+    fn mode_of(&self, session_id: &str) -> Result<DefaultMode> {
         if let Some(mode) = lock(&self.modes).get(session_id).copied() {
-            return mode;
+            return Ok(mode);
         }
-        self.sessions
+        let Some(session) = self.sessions.get(session_id) else {
+            return Ok(DefaultMode::default());
+        };
+        let config = self.config_for(session_id, &session.workspace.path)?;
+        Ok(config.modes.default.unwrap_or_default())
+    }
+
+    fn load_config(&self, workspace: &std::path::Path) -> Result<Config> {
+        config::load(self.config_dir.as_deref(), Some(workspace))
+    }
+
+    /// The running turn's config, else the files as they are now. Never a
+    /// default for a file that cannot be read.
+    fn config_for(&self, session_id: &str, workspace: &std::path::Path) -> Result<Arc<Config>> {
+        let running = lock(&self.runs)
             .get(session_id)
-            .and_then(|session| {
-                config::load(self.config_dir.as_deref(), Some(&session.workspace.path)).ok()
-            })
-            .and_then(|cfg| cfg.modes.default)
-            .unwrap_or_default()
+            .map(|run| Arc::clone(&run.config));
+        match running {
+            Some(config) => Ok(config),
+            None => self.load_config(workspace).map(Arc::new),
+        }
     }
 
     pub(crate) fn send_prompt_inner(self: &Arc<Self>, session_id: &str, text: &str) -> Result<()> {
@@ -800,6 +820,8 @@ impl Inner {
             }
             bail!("Session {} already has a running turn", session.id);
         }
+        // Before anything is claimed: an unreadable config starts no turn.
+        let config = Arc::new(self.load_config(&session.workspace.path)?);
         let turn = self.turn_seq.fetch_add(1, Ordering::Relaxed) + 1;
         span.record("turn", turn);
         // Claimed together with the Session, so no other turn can take them.
@@ -824,6 +846,7 @@ impl Inner {
                 turn,
                 control: Arc::clone(&control),
                 started_at,
+                config: Arc::clone(&config),
             },
         );
         drop(runs);
@@ -832,11 +855,12 @@ impl Inner {
             .get(&session.id)
             .copied()
             .unwrap_or(false);
-        if self.mode_of(&session.id) == DefaultMode::PlanGoal
+        let mode = lock(&self.modes).get(&session.id).copied();
+        if mode.or(config.modes.default) == Some(DefaultMode::PlanGoal)
             && !lock(&self.skill_runs).contains_key(&session.id)
         {
             plan_mode = true;
-            self.apply_plangoal_transform(&mut session, &mut text);
+            apply_plangoal_transform(&config, &mut session, &mut text);
         }
         let prompt = expand_ultracode(&text);
 
@@ -848,8 +872,9 @@ impl Inner {
             .name(format!("eht-jcode-turn-{turn}"))
             .spawn(move || {
                 pump_span.in_scope(|| {
-                    let result =
-                        drive_turn(&inner, &id, turn, &session, &prompt, plan_mode, &control);
+                    let result = drive_turn(
+                        &inner, &id, turn, &session, &prompt, plan_mode, &control, &config,
+                    );
                     if let Err(error) = result
                         && inner.is_current_turn(&id, turn)
                     {
@@ -878,39 +903,6 @@ impl Inner {
         }
         tracing::info!("turn started");
         Ok(())
-    }
-
-    /// `PlanGoal` planning phase: read-only goal-setting on the plan model.
-    /// Rewrites the prompt with the preamble and overrides the turn's model.
-    fn apply_plangoal_transform(&self, session: &mut Session, text: &mut String) {
-        let cfg = config::load(self.config_dir.as_deref(), Some(&session.workspace.path))
-            .unwrap_or_default();
-        if let Some(plan_model) = cfg.models.plan.or(cfg.models.default) {
-            session.model = Some(plan_model);
-        }
-        let grilling = if cfg.modes.grilling.unwrap_or(false) {
-            " Interrogate the user with eht_question until the goal, scope, constraints, and acceptance criteria are unambiguous before presenting any plan."
-        } else {
-            ""
-        };
-        let languages: Vec<&str> = [
-            cfg.modes.quint.unwrap_or(false).then_some("Quint"),
-            cfg.modes.alloy.unwrap_or(false).then_some("Alloy"),
-        ]
-        .into_iter()
-        .flatten()
-        .collect();
-        let spec = if languages.is_empty() {
-            String::new()
-        } else {
-            format!(
-                " Before presenting the plan, write a {} specification of the plan's core state machine or invariants and submit it with eht_spec; iterate on the user's feedback until they approve, then present the plan.",
-                languages.join(" or ")
-            )
-        };
-        *text = format!(
-            "{PLANGOAL_PREAMBLE} Pin down the goal and approach with the user; do not write code or modify files. When the goal and plan are concrete, present them with eht_plan — the user decides.{grilling}{spec}{USER_INPUT_MARKER}{text}"
-        );
     }
 
     /// The `eht_workflow` handler: validate, approve, run (PR12). Approval
@@ -1005,12 +997,12 @@ impl Inner {
         run: &Arc<crate::workflow::WorkflowRun>,
         workspace: &std::path::Path,
         session_id: &str,
+        config: &Config,
     ) -> crate::workflow::WorkflowContext {
         let state_dir = workspace.join(".eht/state").join(session_id);
         let connect = Arc::clone(&self.connect);
         let wf_workspace = workspace.to_path_buf();
-        let cfg = config::load(self.config_dir.as_deref(), Some(workspace)).unwrap_or_default();
-        let subagent_model = cfg.models.subagent;
+        let subagent_model = config.models.subagent.clone();
         let sink = Arc::clone(&self.sink);
         let session_ref = self.session_ref(session_id);
         crate::workflow::WorkflowContext {
@@ -1054,11 +1046,13 @@ impl Inner {
         run: &Arc<crate::workflow::WorkflowRun>,
         meta: &crate::workflow::WorkflowMeta,
         cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
+        config: &Config,
     ) -> Result<Value, String> {
         // The entry keeps the original source so `s` saves a loadable file;
         // the engine gets the rewritten form fresh from validation.
         let (rewritten, _) = crate::workflow::validate_script(&run.script)?;
-        let context = self.workflow_context(run, &run.workspace.clone(), &run.session_id.clone());
+        let context =
+            self.workflow_context(run, &run.workspace.clone(), &run.session_id.clone(), config);
         let report =
             crate::workflow::run_script(&rewritten, &run.args.clone(), context, meta, cancelled)?;
         if report.large {
@@ -1092,6 +1086,9 @@ impl Inner {
             .sessions
             .get(session_id)
             .ok_or_else(|| format!("no Session with id {session_id}"))?;
+        let config = self
+            .config_for(session_id, &session.workspace.path)
+            .map_err(|error| format!("eht_workflow: {error:#}"))?;
         match self.approve_workflow(session_id, &meta, script, args)? {
             None => return Ok(json!(no_answer_yet(EHT_WORKFLOW_TOOL))),
             Some(false) => return Ok(json!({"ok": false, "declined": true})),
@@ -1115,7 +1112,7 @@ impl Inner {
                 .as_ref()
                 .is_some_and(|control| control.is_cancelled())
         });
-        self.execute_workflow(&run, &meta, cancelled)
+        self.execute_workflow(&run, &meta, cancelled, &config)
     }
 
     /// Snapshots of every workflow run for the `/workflows` TUI view.
@@ -1150,6 +1147,10 @@ impl Inner {
             }
             crate::workflow::WorkflowRunStatus::Stopped
             | crate::workflow::WorkflowRunStatus::Failed => {
+                // A re-run is a new request: the files as they are now.
+                let config = self
+                    .load_config(&run.workspace)
+                    .map_err(|error| format!("{error:#}"))?;
                 run.pause.store(false, Ordering::Relaxed);
                 run.stop.store(false, Ordering::Relaxed);
                 run.set_status(crate::workflow::WorkflowRunStatus::Running);
@@ -1159,7 +1160,8 @@ impl Inner {
                     description: String::new(),
                 };
                 std::thread::spawn(move || {
-                    if let Err(error) = app.execute_workflow(&run, &meta, Arc::new(|| false)) {
+                    let cancelled = Arc::new(|| false);
+                    if let Err(error) = app.execute_workflow(&run, &meta, cancelled, &config) {
                         tracing::warn!("workflow resume failed: {error}");
                     }
                 });
@@ -1256,21 +1258,20 @@ impl Inner {
     /// One Jev classification for a run about to start; `None` keeps the
     /// session default. Reads `OPENROUTER_API_KEY`; absent key or any failure
     /// disables routing silently — the run must never depend on it.
-    fn route_models(
-        &self,
-        session: &Session,
-        goal: &str,
-    ) -> Option<crate::routing::RoutingDecision> {
-        let cfg = config::load(self.config_dir.as_deref(), Some(&session.workspace.path)).ok()?;
-        let candidates = cfg.routing.candidates.filter(|list| !list.is_empty())?;
+    fn route_models(cfg: &Config, goal: &str) -> Option<crate::routing::RoutingDecision> {
+        let candidates = cfg.routing.candidates.as_ref()?;
+        if candidates.is_empty() {
+            return None;
+        }
         let key = std::env::var("OPENROUTER_API_KEY")
             .ok()
             .filter(|k| !k.is_empty())?;
         let jev = cfg
             .routing
             .jev
-            .unwrap_or_else(|| crate::routing::DEFAULT_JEV_MODEL.to_string());
-        match crate::routing::decide(&key, &jev, goal, &candidates) {
+            .as_deref()
+            .unwrap_or(crate::routing::DEFAULT_JEV_MODEL);
+        match crate::routing::decide(&key, jev, goal, candidates) {
             Ok(decision) => Some(decision),
             Err(error) => {
                 tracing::warn!("{error}");
@@ -1284,13 +1285,20 @@ impl Inner {
     /// swallowed into `None` — the advisor never blocks the main flow.
     fn advisor_opinion(
         self: &Arc<Self>,
+        session_id: &str,
         workspace: &std::path::Path,
         session_ref: &str,
         subject: &str,
         content: &str,
     ) -> Option<String> {
-        let cfg = config::load(self.config_dir.as_deref(), Some(workspace)).ok()?;
-        let model = cfg.models.advisor?;
+        let cfg = match self.config_for(session_id, workspace) {
+            Ok(cfg) => cfg,
+            Err(error) => {
+                self.emit_stream_error(session_ref, format!("{error:#}"));
+                return None;
+            }
+        };
+        let model = cfg.models.advisor.as_deref()?;
         let client = (self.connect)().ok()?;
         let prompt = format!(
             "You are a read-only advisor reviewing {subject}. Give a short, concrete assessment: \
@@ -1299,7 +1307,7 @@ impl Inner {
         let outcome = crate::subagent::run_child_session(
             &client,
             Some(workspace.to_string_lossy().into_owned()),
-            Some(&model),
+            Some(model),
             &prompt,
             true,
             std::time::Duration::from_mins(5),
@@ -1329,9 +1337,10 @@ impl Inner {
             .sessions
             .get(session_id)
             .ok_or_else(|| format!("eht_subagent: unknown session {session_id}"))?;
-        let cfg = config::load(self.config_dir.as_deref(), Some(&session.workspace.path))
-            .unwrap_or_default();
-        let model = cfg.models.subagent.or(session.model.clone());
+        let cfg = self
+            .config_for(session_id, &session.workspace.path)
+            .map_err(|error| format!("eht_subagent: {error:#}"))?;
+        let model = cfg.models.subagent.clone().or(session.model.clone());
         let client = (self.connect)().map_err(|e| format!("eht_subagent: {e:#}"))?;
         let control = lock(&self.runs)
             .get(session_id)
@@ -1382,8 +1391,9 @@ impl Inner {
             .sessions
             .get(session_id)
             .ok_or_else(|| format!("eht_spec: unknown session {session_id}"))?;
-        let cfg = config::load(self.config_dir.as_deref(), Some(&session.workspace.path))
-            .unwrap_or_default();
+        let cfg = self
+            .config_for(session_id, &session.workspace.path)
+            .map_err(|error| format!("eht_spec: {error:#}"))?;
         let enabled = match input.language {
             SpecLanguage::Quint => cfg.modes.quint.unwrap_or(false),
             SpecLanguage::Alloy => cfg.modes.alloy.unwrap_or(false),
@@ -1496,6 +1506,7 @@ impl Inner {
             let mut question_text = format!("Plan: {} — approve?", proposal.title);
             if let Some(session) = self.sessions.get(session_id)
                 && let Some(opinion) = self.advisor_opinion(
+                    session_id,
                     &session.workspace.path,
                     &session.native_ref,
                     "the plan the user is about to approve",
@@ -2055,26 +2066,13 @@ impl Inner {
         native_ref: &str,
         events: jcode_sdk::EventStream,
         tools: &[EhtTool],
+        config: &Config,
+        hook_cwd: &std::path::Path,
     ) {
         let mut settled = false;
         let mut emitted_user_output = false;
         let mut accumulator = TurnAccumulator::default();
         let mut early_events = VecDeque::new();
-        // Hook config is read once per turn; the workspace root is the hook cwd.
-        let (hook_config, hook_cwd) = self.sessions.get(session_id).map_or_else(
-            || {
-                (
-                    config::HooksConfig::default(),
-                    std::path::PathBuf::from("/"),
-                )
-            },
-            |session| {
-                let cfg = config::load(self.config_dir.as_deref(), Some(&session.workspace.path))
-                    .unwrap_or_default();
-                (cfg.hooks, session.workspace.path.clone())
-            },
-        );
-
         loop {
             if !self.is_current_turn(session_id, turn) {
                 break;
@@ -2143,8 +2141,8 @@ impl Inner {
                         &call_id,
                         &name,
                         input,
-                        &hook_config,
-                        &hook_cwd,
+                        &config.hooks,
+                        hook_cwd,
                     ) {
                         if control.is_cancelled() {
                             tracing::debug!(%error, "ignoring custom tool failure during cancellation");
@@ -2355,6 +2353,37 @@ impl Inner {
         status?;
         Ok(true)
     }
+}
+
+/// `PlanGoal` planning phase: read-only goal-setting on the plan model.
+/// Rewrites the prompt with the preamble and overrides the turn's model.
+fn apply_plangoal_transform(cfg: &Config, session: &mut Session, text: &mut String) {
+    if let Some(plan_model) = cfg.models.plan.clone().or(cfg.models.default.clone()) {
+        session.model = Some(plan_model);
+    }
+    let grilling = if cfg.modes.grilling.unwrap_or(false) {
+        " Interrogate the user with eht_question until the goal, scope, constraints, and acceptance criteria are unambiguous before presenting any plan."
+    } else {
+        ""
+    };
+    let languages: Vec<&str> = [
+        cfg.modes.quint.unwrap_or(false).then_some("Quint"),
+        cfg.modes.alloy.unwrap_or(false).then_some("Alloy"),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    let spec = if languages.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " Before presenting the plan, write a {} specification of the plan's core state machine or invariants and submit it with eht_spec; iterate on the user's feedback until they approve, then present the plan.",
+            languages.join(" or ")
+        )
+    };
+    *text = format!(
+        "{PLANGOAL_PREAMBLE} Pin down the goal and approach with the user; do not write code or modify files. When the goal and plan are concrete, present them with eht_plan — the user decides.{grilling}{spec}{USER_INPUT_MARKER}{text}"
+    );
 }
 
 /// Self-contained HTML document for grid blocks, placed on a CSS grid in
@@ -2646,6 +2675,12 @@ impl EhtApp {
         lock(&self.inner.restoring).insert(session.id.clone());
         let resumed = self.inner.restore_session(&session);
         lock(&self.inner.restoring).remove(&session.id);
+        // The transcript stays readable; the next turn is refused until then.
+        if let Err(error) = self.inner.load_config(&session.workspace.path) {
+            let native_ref = self.inner.session_ref(&session.id);
+            self.inner
+                .emit_stream_error(&native_ref, format!("{error:#}"));
+        }
         self.inner.emit_sessions();
         // Entered while the transcript was on its way.
         let delivered = self.inner.deliver_inputs(&session.id);
@@ -2903,10 +2938,11 @@ impl EhtApp {
     ///
     /// # Errors
     ///
-    /// Returns an error for an unknown Session.
+    /// Returns an error for an unknown Session, or when its mode comes from a
+    /// config file that cannot be read.
     pub fn mode_of(&self, session_id: &str) -> Result<String> {
         self.require_session(session_id)?;
-        Ok(self.inner.mode_of(session_id).as_str().to_string())
+        Ok(self.inner.mode_of(session_id)?.as_str().to_string())
     }
 
     /// # Errors
@@ -3146,6 +3182,11 @@ fn configure_session_tools(
 
 /// Attach/create, configure, and run one SDK turn. All blocking calls happen on
 /// the app's existing worker-thread boundary.
+#[expect(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    reason = "one turn's setup stays together with the context it starts from"
+)]
 fn drive_turn(
     inner: &Arc<Inner>,
     session_id: &str,
@@ -3154,6 +3195,7 @@ fn drive_turn(
     prompt: &str,
     plan_mode: bool,
     control: &Arc<RunControl>,
+    config: &Config,
 ) -> Result<()> {
     let (client, session) = if session.native_ref.is_empty() {
         ((inner.connect)()?, session.clone())
@@ -3201,7 +3243,7 @@ fn drive_turn(
         );
     }
 
-    let tools = build_tools(inner, session_id);
+    let tools = build_tools(inner, session_id, config);
     configure_session_tools(&client, &native_ref, &tools, plan_mode)?;
     {
         let runs = lock(&inner.runs);
@@ -3237,6 +3279,8 @@ fn drive_turn(
         &native_ref,
         events,
         &tools,
+        config,
+        &session.workspace.path,
     );
     // A plan approved during this turn seeds its SKILL.state run now that the
     // Session is free; an errored turn drops the approval instead.
@@ -3266,7 +3310,7 @@ fn drive_turn(
 
 /// Build EHT's session-scoped custom tool handlers.
 #[allow(clippy::too_many_lines)]
-fn build_tools(inner: &Arc<Inner>, session_id: &str) -> Vec<EhtTool> {
+fn build_tools(inner: &Arc<Inner>, session_id: &str, config: &Config) -> Vec<EhtTool> {
     let html = Arc::clone(inner);
     let html_session = session_id.to_string();
     let question = Arc::clone(inner);
@@ -3301,13 +3345,7 @@ fn build_tools(inner: &Arc<Inner>, session_id: &str) -> Vec<EhtTool> {
     ];
     // `eht_spec` is registered only when a gate is on: the schema otherwise
     // costs prompt tokens in every session without ever being usable.
-    let spec_enabled = inner
-        .sessions
-        .get(session_id)
-        .and_then(|session| {
-            config::load(inner.config_dir.as_deref(), Some(&session.workspace.path)).ok()
-        })
-        .is_some_and(|cfg| cfg.modes.quint.unwrap_or(false) || cfg.modes.alloy.unwrap_or(false));
+    let spec_enabled = config.modes.quint.unwrap_or(false) || config.modes.alloy.unwrap_or(false);
     if spec_enabled {
         let spec = Arc::clone(inner);
         let spec_session = session_id.to_string();
@@ -3392,19 +3430,29 @@ fn build_tools(inner: &Arc<Inner>, session_id: &str) -> Vec<EhtTool> {
 /// user-readable failure feedback for the model.
 fn finish_gate_failure(inner: &Inner, session_id: &str) -> Option<String> {
     let session = inner.sessions.get(session_id)?;
-    let cfg = config::load(inner.config_dir.as_deref(), Some(&session.workspace.path)).ok()?;
-    let commands = cfg.modes.finish?;
-    if commands.is_empty() {
-        return None;
-    }
-    for command in commands {
+    let cfg = match inner.config_for(session_id, &session.workspace.path) {
+        Ok(cfg) => cfg,
+        Err(error) => {
+            return Some(format!(
+                "finish gate could not read its config: {error:#}\nThe run is NOT done."
+            ));
+        }
+    };
+    for command in cfg.modes.finish.iter().flatten() {
         let mut shell = std::process::Command::new("sh");
         shell
             .arg("-c")
-            .arg(&command)
+            .arg(command)
             .current_dir(&session.workspace.path);
-        let outcome =
-            crate::spec_review::run_bounded(shell, std::time::Duration::from_secs(600)).ok()?;
+        let timeout = std::time::Duration::from_secs(600);
+        let outcome = match crate::spec_review::run_bounded(shell, timeout) {
+            Ok(outcome) => outcome,
+            Err(error) => {
+                return Some(format!(
+                    "finish gate could not run: {error}\nThe run is NOT done."
+                ));
+            }
+        };
         if outcome.exit == Some(0) {
             continue;
         }
@@ -3471,6 +3519,7 @@ fn handle_state_update(
                 inner.sessions.get(session_id).and_then(|session| {
                     let state = run.store.state().unwrap_or_default();
                     inner.advisor_opinion(
+                        session_id,
                         &session.workspace.path,
                         &session.native_ref,
                         "the completed work before it closes",
@@ -3542,7 +3591,7 @@ impl EhtApp {
     }
 
     fn tool(&self, name: &str, session_id: &str) -> EhtTool {
-        build_tools(&self.inner, session_id)
+        build_tools(&self.inner, session_id, &Config::default())
             .into_iter()
             .find(|tool| tool.name == name)
             .unwrap()
@@ -3553,6 +3602,7 @@ impl EhtApp {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
+    mod config;
     #[cfg(unix)]
     mod history;
     #[cfg(unix)]

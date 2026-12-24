@@ -58,6 +58,42 @@ fn a_change_after_the_approval_stops_every_new_session_and_turn() {
 }
 
 #[test]
+fn switching_and_the_sidebar_stay_behind_the_approval() {
+    let h = fixture();
+    std::fs::create_dir(h.workspace.path().join(".eht")).unwrap();
+    std::fs::write(
+        h.workspace.path().join(".eht/config.yaml"),
+        "modes:\n  default: plangoal\nmodels:\n  reasoning_effort: high\n",
+    )
+    .unwrap();
+    let session = h
+        .app
+        .seed_session(h.workspace.path(), "sdk-session", SessionStatus::Idle);
+    // A held override makes a resume ask the runtime for its Provider.
+    h.app
+        .inner
+        .sessions
+        .set_effort_sent(&session.id, true)
+        .unwrap();
+    write_server(h.workspace.path(), "unseen");
+
+    assert_refused(h.app.resume_session(&session.id));
+    assert_eq!(lock(&h.fake.state).attach_count, 0);
+    assert!(lock(&h.app.inner.runtime_providers).is_empty());
+    let view = h.app.list_sessions().remove(0);
+    assert_eq!((view.mode, view.config_effort), (None, None));
+    assert_refused(h.app.cycle_mode(&session.id));
+    // A choice is EHT's own state, but the default needs the folder's config.
+    h.app.cycle_effort(&session.id).unwrap();
+    h.app
+        .set_run_options(&session.id, false, Some(ReasoningEffort::High))
+        .unwrap();
+    assert_refused(h.app.cycle_effort(&session.id));
+    assert_eq!(lock(&h.fake.state).attach_count, 0);
+    assert_eq!(lock(&h.fake.state).efforts_set, Vec::<String>::new());
+}
+
+#[test]
 fn open_refuses_an_unapproved_folder_without_switching() {
     let h = fixture();
     let other = tempfile::tempdir().unwrap();

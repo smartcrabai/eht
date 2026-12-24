@@ -8,6 +8,12 @@
 - eht now lists these commands and asks before it opens such a folder, and asks again when any of those files changes ([folder trust](README.md#folder-trust)). Run without a terminal, it refuses an unapproved folder.
 - eht now starts `jcode serve` and `jcode api-bridge` in a directory of its own, so the daemon no longer loads the MCP servers of the directory you happened to be in. **After upgrading, quit eht and jcode and run `jcode server stop --force`** (it ends live sessions): a daemon that eht 0.4.0 or earlier started in an untrusted directory keeps that directory's MCP servers. `jcode server reload` is not enough, as it leaves the daemon running when the jcode binary has not changed.
 
+### Switch mode and effort with Tab
+
+- With nothing open, Tab switches between `interactive` and `plangoal`, and Shift+Tab steps the reasoning effort: default, low, medium, high. With a list, question, pane or login open, both move the focus as before.
+- The footer shows the mode, and marks an effort that comes from `config.yaml` as `(config default)`.
+- `models.reasoning_effort` now applies at each turn to a Session without its own choice, instead of being copied into new Sessions.
+
 ### Filter lists by several words
 
 - The filter of an argument list such as `/model` takes space-separated words, and a row must match all of them, so `opus 5-6` finds `claude-opus-5-6`.

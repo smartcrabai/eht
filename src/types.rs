@@ -143,9 +143,12 @@ pub struct Session {
     /// the current SDK and is rejected by the app.
     #[serde(default)]
     pub fast_mode: bool,
-    /// Explicit per-session reasoning effort; `None` leaves SDK state unchanged.
+    /// The effort chosen with `/effort` or Shift+Tab; `None` is the default.
     #[serde(default)]
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// Whether the native session holds an effort override EHT has sent.
+    #[serde(default)]
+    pub effort_sent: bool,
     /// `Some(true)` until a prompt is in the native session, which therefore
     /// may be replaced when jcode no longer has it. `None` in an index written
     /// before this was recorded.

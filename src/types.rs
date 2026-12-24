@@ -143,15 +143,13 @@ pub struct Session {
     /// the current SDK and is rejected by the app.
     #[serde(default)]
     pub fast_mode: bool,
-    /// The effort the user chose with `/effort`; `None` leaves it to the model
-    /// spec and the config.
+    /// The effort chosen with `/effort` or Shift+Tab; `None` is the default.
     #[serde(default)]
     pub reasoning_effort: Option<ReasoningEffort>,
     /// The effort of the model spec in use, if it names one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model_effort: Option<ReasoningEffort>,
-    /// EHT set an effort on the native session, so it has to remove it when
-    /// none applies any more.
+    /// Whether the native session holds an effort override EHT has sent.
     #[serde(default)]
     pub effort_sent: bool,
     /// `Some(true)` until a prompt is in the native session, which therefore

@@ -539,13 +539,6 @@ mod tests {
         assert_eq!(loaded[0].model.as_deref(), Some("llama3:8b"));
         assert_eq!(loaded[0].reasoning_effort, Some(ReasoningEffort::High));
         assert_eq!(loaded[0].model_effort, None);
-        // A prompted Session had its stored effort sent.
-        assert!(loaded[0].effort_sent);
-        // Another native session holds no override; the same one still does.
-        let store = new_store();
-        store.load(&workspace).unwrap();
-        assert!(store.set_native_ref("a", "n").unwrap().effort_sent);
-        assert!(!store.set_native_ref("a", "fresh").unwrap().effort_sent);
     }
 
     #[test]
@@ -643,5 +636,41 @@ mod tests {
         assert_eq!(session.created_at.len(), 24, "{}", session.created_at);
         assert!(session.created_at.ends_with('Z'), "{}", session.created_at);
         assert_eq!(&session.created_at[19..20], ".");
+    }
+
+    #[test]
+    fn an_index_without_effort_sent_takes_a_stored_effort_as_sent() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = Workspace {
+            path: dir.path().to_path_buf(),
+        };
+        let store = SessionStore::new(dir.path().join("state"));
+        let entry = |id: &str, extra: &str| {
+            format!(
+                r#"{{"id":"{id}","provider":"auto","workspace":{{"path":{path}}},"status":"idle","nativeRef":"n-{id}","createdAt":"2026-12-19T00:00:00.000Z"{extra}}}"#,
+                path = serde_json::json!(workspace.path)
+            )
+        };
+        let index = [
+            entry("sent", r#","reasoningEffort":"high","unsent":false"#),
+            entry("older", r#","reasoningEffort":"high""#),
+            entry("unused", r#","reasoningEffort":"high","unsent":true"#),
+            entry("plain", r#","reasoningEffort":null"#),
+            entry("new", r#","reasoningEffort":"high","effortSent":false"#),
+        ]
+        .join(",");
+        let state = store.state_dir(&workspace);
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join(INDEX_FILE), format!("[{index}]")).unwrap();
+        let held: Vec<_> = store
+            .load(&workspace)
+            .unwrap()
+            .iter()
+            .map(|session| session.effort_sent)
+            .collect();
+        assert_eq!(held, [true, true, false, false, false]);
+        // Another native session holds no override; the same one still does.
+        assert!(store.set_native_ref("sent", "n-sent").unwrap().effort_sent);
+        assert!(!store.set_native_ref("sent", "fresh").unwrap().effort_sent);
     }
 }

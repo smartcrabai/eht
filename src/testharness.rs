@@ -62,14 +62,14 @@ pub struct FakeHarnessState {
     pub runtime_provider: Option<String>,
     /// Models set per session.
     pub models_set: Vec<String>,
+    /// Reasoning efforts set, in order; a blank one clears.
+    pub efforts_set: Vec<String>,
+    /// Test hook: refuse to clear the reasoning effort.
+    pub refuse_effort_clear: bool,
     /// How the next messages on a model fail, by model.
     pub failures: std::collections::HashMap<String, std::collections::VecDeque<FakeFailure>>,
     /// Models that `set_model` refuses.
     pub refused_models: Vec<String>,
-    /// Reasoning efforts set, in order; `" "` clears.
-    pub efforts_set: Vec<String>,
-    /// Test hook: refuse to clear the reasoning effort.
-    pub refuse_effort_clear: bool,
     /// Efforts that `set_reasoning_effort` refuses.
     pub refused_efforts: Vec<String>,
     /// The effort each session holds.
@@ -384,34 +384,37 @@ impl FakeHarness {
                                     ApiEvent::Attached { session: info(&id) },
                                 );
                             }
+                            ApiRequest::ArchiveSession { .. } | ApiRequest::Clear { .. } => {
+                                reply(&mut *lock(&writer), frame.id, ApiEvent::Ok);
+                            }
                             ApiRequest::SetReasoningEffort { session_id, effort } => {
                                 let mut state = lock(&server_state);
-                                let cleared = effort.trim().is_empty();
+                                // jcode's bridge takes no empty effort.
                                 let event = if effort.is_empty() {
-                                    // As jcode's harness API does.
                                     ApiEvent::Error {
                                         code: api::ErrorCode::InvalidRequest,
-                                        message: "effort must not be empty".into(),
+                                        message: "set_reasoning_effort needs a non-empty `effort`"
+                                            .into(),
                                     }
-                                } else if state.refused_efforts.contains(&effort)
-                                    || (cleared && state.refuse_effort_clear)
-                                {
+                                } else if effort.trim().is_empty() && state.refuse_effort_clear {
+                                    ApiEvent::Error {
+                                        code: api::ErrorCode::Internal,
+                                        message: "cannot clear".into(),
+                                    }
+                                } else if state.refused_efforts.contains(&effort) {
                                     ApiEvent::Error {
                                         code: api::ErrorCode::Internal,
                                         message: format!("unsupported effort {effort}"),
                                     }
                                 } else {
-                                    state.efforts_set.push(effort.clone());
                                     state
                                         .session_efforts
                                         .insert(session_id, effort.trim().to_string());
+                                    state.efforts_set.push(effort);
                                     ApiEvent::Ok
                                 };
                                 drop(state);
                                 reply(&mut *lock(&writer), frame.id, event);
-                            }
-                            ApiRequest::ArchiveSession { .. } | ApiRequest::Clear { .. } => {
-                                reply(&mut *lock(&writer), frame.id, ApiEvent::Ok);
                             }
                             ApiRequest::AttachSession { session_id } => {
                                 let mut state = lock(&server_state);

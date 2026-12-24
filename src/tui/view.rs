@@ -5,6 +5,8 @@ mod dock;
 #[cfg(test)]
 mod grids;
 
+use std::borrow::Cow;
+
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
@@ -560,35 +562,54 @@ fn status_model_name(model: &Model) -> &str {
         .unwrap_or("default model")
 }
 
-fn status_effort(model: &Model) -> &str {
-    model
+/// The chosen effort, else the one in effect and where it comes from.
+fn status_effort(model: &Model) -> Cow<'static, str> {
+    let Some(session) = model.current() else {
+        return "default effort".into();
+    };
+    if let Some(effort) = session.reasoning_effort {
+        return effort.as_str().into();
+    }
+    let spec = session.model_effort;
+    let expected = spec.or(session.config_effort).map(ReasoningEffort::as_str);
+    // A fallback or planning turn runs on another spec's effort.
+    let running = model
         .current_turn_runtime()
+        .filter(|runtime| runtime.note.is_some() || runtime.plan_mode == Some(true))
         .and_then(|runtime| runtime.effort.as_deref())
-        .or_else(|| {
-            model
-                .current()
-                .and_then(|session| {
-                    session
-                        .reasoning_effort
-                        .or(session.model_effort)
-                        .or(session.config_effort)
-                })
-                .map(ReasoningEffort::as_str)
-        })
-        .or_else(|| model.runtime().and_then(|r| r.effort.as_deref()))
-        .unwrap_or("default effort")
+        .filter(|effort| !effort.is_empty() && Some(*effort) != expected);
+    match (running, expected) {
+        (Some(effort), _) => effort.to_string().into(),
+        (None, Some(effort)) if spec.is_some() => format!("{effort} (model spec)").into(),
+        (None, Some(effort)) => format!("{effort} (config default)").into(),
+        (None, None) => "default effort".into(),
+    }
 }
 
-/// The reasoning effort, after what the turn says about its model.
-fn status_details(model: &Model) -> String {
-    let effort = status_effort(model);
-    match model
+/// The reasoning effort and the mode, after what the turn says about its
+/// model. A narrow footer shortens both.
+fn status_details(model: &Model, narrow: bool) -> String {
+    let mut effort = status_effort(model);
+    let mut mode = model.current().and_then(|session| session.mode.as_deref());
+    if narrow {
+        effort = effort
+            .replace("(config default)", "(config)")
+            .replace("(model spec)", "(spec)")
+            .into();
+        mode = mode.map(|mode| if mode == "interactive" { "inter" } else { mode });
+    }
+    let mut details = match model
         .current_turn_runtime()
         .and_then(|runtime| runtime.note.as_deref())
     {
         Some(note) => format!(" · {note} · {effort}"),
         None => format!(" · {effort}"),
+    };
+    if let Some(mode) = mode {
+        details.push_str(" · ");
+        details.push_str(mode);
     }
+    details
 }
 
 const HELP: &str = "? help";
@@ -612,10 +633,11 @@ fn draw_status(frame: &mut Frame<'_>, model: &Model, area: Rect) {
     let turn_runtime = model.current_turn_runtime();
     let name = status_model_name(model);
     let workspace = model.workspace_label();
-    let mut fields = vec![Span::raw(status_details(model))];
+    // A narrow footer needs the cells for the status.
+    let narrow = area.width < 70;
+    let mut fields = vec![Span::raw(status_details(model, narrow))];
     if let Some(percent) = model.remaining_context() {
-        // A narrow footer needs the cells for the status.
-        let left = if area.width < 70 { "" } else { " left" };
+        let left = if narrow { "" } else { " left" };
         fields.push(Span::raw(format!(" · {percent}% context{left}")));
     }
     if turn_runtime
@@ -845,6 +867,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_filter_line_draws_the_space_between_words() {
+        use ratatui::crossterm::event::KeyCode;
+
+        let mut model = model_with_session();
+        model.on_paste("/effort");
+        press(&mut model, KeyCode::Enter);
+        for c in "x high".chars() {
+            press(&mut model, KeyCode::Char(c));
+        }
+        let screen = rows(&snapshot(&model, 76, 24)).join("\n");
+        assert!(screen.contains("/effort · filter: x high"), "{screen}");
+        assert!(screen.contains("› xhigh"), "{screen}");
     }
 
     #[test]
@@ -1736,6 +1773,47 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_switch_is_readable_at_45_columns() {
+        use ratatui::crossterm::event::KeyCode;
+
+        /// The screen above the composer, with its wrapped lines joined.
+        fn transcript(model: &Model) -> String {
+            let screen = rows(&snapshot(model, 45, 20));
+            let lines: Vec<_> = screen[..screen.len() - 4]
+                .iter()
+                .map(|l| l.trim())
+                .collect();
+            lines.join(" ")
+        }
+
+        // What the worker reports for a refused Tab or Shift+Tab.
+        for reason in [
+            "the jcode SDK cannot clear a previously set reasoning-effort override; choose the explicit `none` effort instead",
+            "Invalid config /w/.eht/config.yaml at line 1, column 8",
+        ] {
+            let mut model = model_with_session();
+            model.workspace = "/very-long-directory/project".into();
+            let mut session = model.current().unwrap().clone();
+            session.model = Some("claude-model-with-a-long-name".into());
+            session.mode = Some("interactive".into());
+            model.apply_event("sessions", &json!({"sessions": [session]}));
+            model.command_diagnostic(reason.into());
+            let shown = transcript(&model);
+            assert!(shown.contains(reason), "{shown}");
+        }
+        // Without a Session the UI refuses by itself.
+        for key in [KeyCode::Tab, KeyCode::BackTab] {
+            let mut model = Model::new(
+                "/very-long-directory/project".into(),
+                VisibilitySettings::default(),
+            );
+            press(&mut model, key);
+            let shown = transcript(&model);
+            assert!(shown.contains("No Session selected"), "{shown}");
+        }
+    }
+
+    #[test]
     fn tool_label_survives_a_truncated_later_input_field() {
         use crate::event::{MAX_TEXT_BYTES, StreamChunk, TurnAccumulator};
         use jcode_sdk::ApiEvent;
@@ -1780,6 +1858,55 @@ mod tests {
                 assert!(rendered(&model).contains(&format!("edit src/important.rs · {state}")));
             }
         }
+    }
+
+    #[test]
+    fn the_footer_names_the_mode_and_where_the_effort_comes_from() {
+        let mut model = model_with_session();
+        let mut session = model.current().unwrap().clone();
+        session.mode = Some("interactive".into());
+        for (effort, config, wide, narrow) in [
+            (Some("high"), Some("low"), "high", "high"),
+            (None, Some("high"), "high (config default)", "high (config)"),
+            (None, None, "default effort", "default effort"),
+        ] {
+            let level =
+                |name: Option<&str>| name.map(|name| serde_json::from_value(json!(name)).unwrap());
+            session.reasoning_effort = level(effort);
+            session.config_effort = level(config);
+            model.apply_event("sessions", &json!({"sessions": [session]}));
+            for (width, effort, mode) in [(100, wide, "interactive"), (60, narrow, "inter")] {
+                let footer = rows(&snapshot(&model, width, 24)).pop().unwrap();
+                assert!(
+                    footer.contains(&format!("m-1 · {effort} · {mode}")),
+                    "{footer}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_footer_names_the_effort_of_the_spec_or_of_the_turn() {
+        let mut model = model_with_session();
+        let mut session = model.current().unwrap().clone();
+        session.reasoning_effort = None;
+        session.model_effort = Some(ReasoningEffort::Low);
+        session.config_effort = Some(ReasoningEffort::High);
+        model.apply_event("sessions", &json!({"sessions": [session]}));
+        for (width, expected) in [(100, "m-1 · low (model spec)"), (60, "m-1 · low (spec)")] {
+            let footer = rows(&snapshot(&model, width, 24)).pop().unwrap();
+            assert!(footer.contains(expected), "{footer}");
+        }
+        // A fallback model runs on its own effort.
+        session.status = SessionStatus::Running;
+        model.apply_event("sessions", &json!({"sessions": [session]}));
+        model.apply_event(
+            "runtime.info",
+            &json!({"sessionRef": session.native_ref, "model": "b", "effort": "max",
+                    "note": "fallback"}),
+        );
+        let footer = rows(&snapshot(&model, 100, 24)).pop().unwrap();
+        assert!(footer.contains(" · fallback · max"), "{footer}");
     }
 
     #[test]

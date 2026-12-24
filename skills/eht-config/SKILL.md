@@ -77,7 +77,7 @@ models:
 - For an id that would be read wrongly, write `{model: ..., reasoning_effort: ...}`: `model` is taken verbatim and `reasoning_effort` is optional.
 - jcode only gets the id.
 
-The effort of a turn is the first of: the user's `/effort` in this Session, the suffix of the model spec in use, `models.reasoning_effort`, the provider's default. `/model x:low` replaces an earlier `/effort`. Subagents, workflow agents and the advisor take only the suffix of their own model spec (a subagent without `models.subagent`: of the parent's), never `/effort` or `models.reasoning_effort`. A fallback model that refuses its effort is skipped.
+The effort of a turn is the first of: the user's choice in this Session (`/effort` or Shift-Tab), the suffix of the model spec in use, `models.reasoning_effort`, the provider's default. `/model x:low` replaces an earlier `/effort`. Subagents, workflow agents and the advisor take only the suffix of their own model spec (a subagent without `models.subagent`: of the parent's), never that choice or `models.reasoning_effort`. A fallback model that refuses its effort is skipped.
 
 `/model` and the `model` option of a workflow `agent()` read the same specs.
 

@@ -144,6 +144,9 @@ pub struct SessionView {
     pub fast_mode: bool,
     pub reasoning_effort: Option<ReasoningEffort>,
     pub capabilities: CapabilityFlags,
+    /// The mode of the next turn; `None` when the config cannot be read.
+    #[serde(default)]
+    pub mode: Option<String>,
     /// The effort of the model spec in use, which applies without
     /// `reasoning_effort`.
     #[serde(default)]
@@ -177,6 +180,7 @@ impl From<Session> for SessionView {
             fast_mode: s.fast_mode,
             reasoning_effort: s.reasoning_effort,
             capabilities: JCODE_CAPABILITIES,
+            mode: None,
             model_effort: s.model_effort,
             config_effort: None,
         }
@@ -505,6 +509,10 @@ struct Inner {
     skill_runs: Mutex<HashMap<String, Arc<RunState>>>,
     /// Session mode (`Interactive` / `PlanGoal`); absent means the config default.
     modes: Mutex<HashMap<String, DefaultMode>>,
+    /// The runtime's Provider of each Session, as far as it is known.
+    runtime_providers: Mutex<HashMap<String, String>>,
+    /// Makes one mode or effort step at a time.
+    switching: Mutex<()>,
     /// Plans the user approved, consumed when the approving turn ends.
     plan_approvals: Mutex<HashMap<String, PlanApproval>>,
     sessions: SessionStore,
@@ -680,6 +688,33 @@ impl Inner {
             return Err(error);
         }
         Ok(())
+    }
+
+    fn remember_provider(&self, session_id: &str, provider: Option<&str>) {
+        let mut providers = lock(&self.runtime_providers);
+        match provider {
+            Some(provider) => providers.insert(session_id.to_string(), provider.to_string()),
+            None => providers.remove(session_id),
+        };
+    }
+
+    /// Ask the runtime, for a Session with no turn since EHT started.
+    fn learn_provider(&self, session_id: &str) {
+        let runtime = self
+            .attach_native(session_id)
+            .and_then(|(client, session)| Ok(client.get_runtime_info(&session.native_ref)?));
+        if let Ok(runtime) = runtime {
+            self.remember_provider(session_id, runtime.provider.as_deref());
+        }
+    }
+
+    /// Whether an override of this Session's native session can be cleared.
+    fn clears_effort(&self, session: &Session) -> bool {
+        let providers = lock(&self.runtime_providers);
+        // Without a runtime answer, a Provider chosen by name is the one a
+        // turn is held to; `auto` names none.
+        let provider = providers.get(&session.id).unwrap_or(&session.provider);
+        clears_with_blank(provider)
     }
 
     /// The effective mode of one Session: explicit override, else the
@@ -1816,7 +1851,13 @@ impl Inner {
                 let config = configs
                     .entry(session.workspace.path.clone())
                     .or_insert_with_key(|path| self.load_config(path).ok());
+                let mode = lock(&self.modes).get(&session.id).copied().or_else(|| {
+                    config
+                        .as_ref()
+                        .map(|config| config.modes.default.unwrap_or_default())
+                });
                 SessionView {
+                    mode: mode.map(|mode| mode.as_str().to_string()),
                     config_effort: config
                         .as_ref()
                         .and_then(|config| config.models.reasoning_effort),
@@ -2841,10 +2882,7 @@ impl EhtApp {
         self.inner.emit_sessions();
         SESSIONS_CREATED.add(1, &[KeyValue::new("provider", provider.to_string())]);
         tracing::info!(session_id = %session.id, native_ref = %session.native_ref, "SDK session created");
-        Ok(SessionView {
-            config_effort: models.reasoning_effort,
-            ..SessionView::from(session)
-        })
+        Ok(self.inner.session_views(vec![session]).remove(0))
     }
 
     /// Attaches to the native SDK session before exposing it as resumed, and
@@ -2862,6 +2900,9 @@ impl EhtApp {
         lock(&self.inner.restoring).insert(session.id.clone());
         let resumed = self.inner.restore_session(&session);
         lock(&self.inner.restoring).remove(&session.id);
+        if session.effort_sent && resumed.is_ok() {
+            self.inner.learn_provider(&session.id);
+        }
         // The transcript stays readable; the next turn is refused until then.
         if let Err(error) = self.inner.load_config(&session.workspace.path) {
             let native_ref = self.inner.session_ref(&session.id);
@@ -3068,6 +3109,10 @@ impl EhtApp {
             },
             Err(error) => bail!("{error}"),
         };
+        // Another model may come from another Provider.
+        if self.require_session(session_id)?.model.as_deref() != Some(spec.model.as_str()) {
+            lock(&self.inner.runtime_providers).remove(session_id);
+        }
         self.inner.sessions.set_model_spec(session_id, spec)?;
         self.inner.emit_sessions();
         Ok(())
@@ -3103,6 +3148,24 @@ impl EhtApp {
                 "Fast mode requires a per-turn service-tier API, which the jcode SDK does not expose"
             );
         }
+        let current = self.require_session(session_id)?;
+        // Back to the default with an override in place and nothing to
+        // replace it with: only where clearing it is known to work.
+        if reasoning_effort.is_none()
+            && current.effort_sent
+            && self
+                .inner
+                .config_for(session_id, &current.workspace.path)?
+                .models
+                .reasoning_effort
+                .is_none()
+            && current.model_effort.is_none()
+            && !self.inner.clears_effort(&current)
+        {
+            bail!(
+                "the jcode SDK cannot clear a previously set reasoning-effort override; choose the explicit `none` effort instead"
+            );
+        }
         let session =
             self.inner
                 .sessions
@@ -3128,7 +3191,44 @@ impl EhtApp {
         let parsed: DefaultMode = serde_json::from_value(json!(mode))
             .map_err(|_| anyhow!("Unknown mode: {mode} (interactive|plangoal)"))?;
         lock(&self.inner.modes).insert(session_id.to_string(), parsed);
+        self.inner.emit_sessions();
         Ok(())
+    }
+
+    /// Switch the Session to the other mode and name it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unknown Session, or when its mode comes from a
+    /// config file that cannot be read.
+    pub fn cycle_mode(&self, session_id: &str) -> Result<&'static str> {
+        let _one = lock(&self.inner.switching);
+        self.require_session(session_id)?;
+        let next = match self.inner.mode_of(session_id)? {
+            DefaultMode::Interactive => DefaultMode::PlanGoal,
+            DefaultMode::PlanGoal => DefaultMode::Interactive,
+        }
+        .as_str();
+        self.set_mode(session_id, next)?;
+        Ok(next)
+    }
+
+    /// Step the effort: default, low, medium, high, default. A level outside
+    /// that ring goes to the default. Returns the new choice.
+    ///
+    /// # Errors
+    ///
+    /// As [`EhtApp::set_run_options`].
+    pub fn cycle_effort(&self, session_id: &str) -> Result<Option<ReasoningEffort>> {
+        let _one = lock(&self.inner.switching);
+        let next = match self.require_session(session_id)?.reasoning_effort {
+            None => Some(ReasoningEffort::Low),
+            Some(ReasoningEffort::Low) => Some(ReasoningEffort::Medium),
+            Some(ReasoningEffort::Medium) => Some(ReasoningEffort::High),
+            Some(_) => None,
+        };
+        self.set_run_options(session_id, false, next)?;
+        Ok(next)
     }
 
     /// The effective mode of one Session.
@@ -3241,6 +3341,8 @@ impl Inner {
             cooldowns: CooldownTable::new(),
             skill_runs: Mutex::new(HashMap::new()),
             modes: Mutex::new(HashMap::new()),
+            runtime_providers: Mutex::new(HashMap::new()),
+            switching: Mutex::new(()),
             plan_approvals: Mutex::new(HashMap::new()),
             visibility: Mutex::new(VisibilitySettings::default()),
             turn_seq: AtomicU64::new(0),
@@ -3388,13 +3490,13 @@ fn configure_session_tools(
     Ok(())
 }
 
-/// What removes an effort override: jcode's harness refuses an empty string and
-/// its providers trim this one to nothing.
+/// Sent to clear an effort override. jcode's harness API rejects an empty
+/// string; the Claude and `OpenAI` providers trim a space to nothing.
 const CLEAR_EFFORT: &str = " ";
 
 /// Whether [`CLEAR_EFFORT`] is known to clear an override on this runtime
-/// Provider (the Claude and `OpenAI` providers).
-fn empty_effort_clears(provider: &str) -> bool {
+/// Provider.
+fn clears_with_blank(provider: &str) -> bool {
     ["claude", "anthropic", "anthropicapi", "openai", "openaiapi"]
         .iter()
         .any(|known| provider_matches_runtime(known, provider))
@@ -3422,7 +3524,7 @@ fn apply_effort(
             .get_runtime_info(native_ref)
             .ok()
             .and_then(|runtime| runtime.provider)
-            .is_some_and(|provider| empty_effort_clears(&provider))
+            .is_some_and(|provider| clears_with_blank(&provider))
     {
         match client.set_reasoning_effort(native_ref, CLEAR_EFFORT) {
             Ok(()) => {
@@ -3549,6 +3651,7 @@ fn drive_turn(
         apply_effort(inner, &client, &native_ref, &session, config)?;
         runtime = client.get_runtime_info(&native_ref)?;
     }
+    inner.remember_provider(session_id, runtime.provider.as_deref());
     configure_session_tools(&client, &native_ref, &tools, plan_mode)?;
     {
         let runs = lock(&inner.runs);
@@ -5455,7 +5558,7 @@ mod tests {
             waiting_footer.starts_with("gpt-4.1-mini"),
             "{waiting_footer}"
         );
-        assert!(waiting_footer.contains(" · plan"), "{waiting_footer}");
+        assert!(waiting_footer.contains(" · plan · "), "{waiting_footer}");
         assert!(
             !lock(&fake.state)
                 .effective_tools
@@ -5471,7 +5574,8 @@ mod tests {
         wait_until(|| app.list_sessions()[0].status == SessionStatus::Idle);
         wait_until(|| {
             let idle_footer = footer();
-            idle_footer.starts_with("saved-model") && !idle_footer.contains(" · plan")
+            // The mode stays; the planning marker goes.
+            idle_footer.starts_with("saved-model") && !idle_footer.contains(" · plan · ")
         });
         let run = lock(&app.inner.skill_runs)
             .get(&session.id)
@@ -5624,6 +5728,201 @@ mod tests {
             "{err}"
         );
         assert!(lock(&h.app.inner.pending).is_empty());
+    }
+
+    const CANNOT_CLEAR: &str = "cannot clear a previously set reasoning-effort override";
+
+    #[cfg(unix)]
+    fn workspace_with(config: &str) -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join(".eht")).unwrap();
+        std::fs::write(dir.path().join(".eht/config.yaml"), config).unwrap();
+        dir
+    }
+
+    /// A new session on a fake runtime whose provider is `provider`.
+    #[cfg(unix)]
+    fn effort_session(
+        provider: &str,
+        config: &str,
+    ) -> (FakeHarness, Arc<EhtApp>, SessionView, tempfile::TempDir) {
+        let fake = FakeHarness::start();
+        lock(&fake.state).runtime_provider = Some(provider.to_string());
+        let dir = workspace_with(config);
+        let app = app_on(&fake);
+        let session = app
+            .create_native_session(AUTO_PROVIDER, dir.path().to_str().unwrap())
+            .unwrap();
+        (fake, app, session, dir)
+    }
+
+    #[cfg(unix)]
+    fn stored(app: &EhtApp, id: &str) -> Session {
+        app.require_session(id).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_config_effort_applies_at_turn_start_without_becoming_a_choice() {
+        let (fake, app, session, dir) =
+            effort_session("Claude", "models:\n  reasoning_effort: high\n");
+        assert_eq!(session.reasoning_effort, None);
+        send_and_settle(&fake, &app, &session.id);
+        assert_eq!(lock(&fake.state).efforts_set, ["high"]);
+        assert!(stored(&app, &session.id).effort_sent);
+        assert_eq!(stored(&app, &session.id).reasoning_effort, None);
+        let view = app.list_sessions().remove(0);
+        assert_eq!(view.config_effort, Some(ReasoningEffort::High));
+        assert_eq!(view.mode.as_deref(), Some("interactive"));
+        // The override is gone from the config: the next turn clears it.
+        std::fs::remove_file(dir.path().join(".eht/config.yaml")).unwrap();
+        send_and_settle(&fake, &app, &session.id);
+        assert_eq!(lock(&fake.state).efforts_set, ["high", CLEAR_EFFORT]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_session_that_never_had_an_effort_is_sent_none() {
+        let (fake, app, session, _dir) = effort_session("Claude", "");
+        send_and_settle(&fake, &app, &session.id);
+        assert_eq!(lock(&fake.state).efforts_set, Vec::<String>::new());
+        assert!(!stored(&app, &session.id).effort_sent);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn returning_to_the_default_clears_the_override_on_claude_and_openai() {
+        for provider in ["Claude", "Anthropic API", "OpenAI"] {
+            let (fake, app, session, _dir) = effort_session(provider, "");
+            let id = session.id.as_str();
+            app.set_run_options(id, false, Some(ReasoningEffort::High))
+                .unwrap();
+            send_and_settle(&fake, &app, id);
+            assert_eq!(app.cycle_effort(id).unwrap(), None, "{provider}");
+            send_and_settle(&fake, &app, id);
+            assert_eq!(
+                lock(&fake.state).efforts_set,
+                ["high", CLEAR_EFFORT],
+                "{provider}"
+            );
+            assert!(!stored(&app, id).effort_sent);
+            send_and_settle(&fake, &app, id);
+            assert_eq!(
+                lock(&fake.state).efforts_set,
+                ["high", CLEAR_EFFORT],
+                "{provider}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn another_provider_keeps_the_effort_unless_the_config_has_a_default() {
+        for provider in ["Gemini", "OpenAI-compatible", "openrouter"] {
+            let (fake, app, session, dir) = effort_session(provider, "");
+            let id = session.id.as_str();
+            app.set_run_options(id, false, Some(ReasoningEffort::High))
+                .unwrap();
+            // Nothing was sent yet, so there is nothing to clear.
+            assert_eq!(app.cycle_effort(id).unwrap(), None);
+            app.set_run_options(id, false, Some(ReasoningEffort::High))
+                .unwrap();
+            send_and_settle(&fake, &app, id);
+            let error = app.cycle_effort(id).unwrap_err().to_string();
+            assert!(error.contains(CANNOT_CLEAR), "{error}");
+            assert_eq!(
+                stored(&app, id).reasoning_effort,
+                Some(ReasoningEffort::High)
+            );
+            std::fs::write(
+                dir.path().join(".eht/config.yaml"),
+                "models:\n  reasoning_effort: low\n",
+            )
+            .unwrap();
+            assert_eq!(app.cycle_effort(id).unwrap(), None);
+            send_and_settle(&fake, &app, id);
+            assert_eq!(lock(&fake.state).efforts_set, ["high", "low"]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn clearing_never_fails_a_turn() {
+        // The provider changes after the default was chosen, or jcode refuses.
+        for (provider, refuse) in [("Gemini", false), ("Claude", true)] {
+            let (fake, app, session, _dir) = effort_session("Claude", "");
+            let id = session.id.as_str();
+            app.set_run_options(id, false, Some(ReasoningEffort::High))
+                .unwrap();
+            send_and_settle(&fake, &app, id);
+            assert_eq!(app.cycle_effort(id).unwrap(), None);
+            {
+                let mut state = lock(&fake.state);
+                state.runtime_provider = Some(provider.to_string());
+                state.refuse_effort_clear = refuse;
+            }
+            send_and_settle(&fake, &app, id);
+            assert_eq!(lock(&fake.state).efforts_set, ["high"]);
+            assert!(stored(&app, id).effort_sent);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_model_change_makes_the_provider_unknown() {
+        let (fake, app, session, _dir) = effort_session("Claude", "");
+        let id = session.id.as_str();
+        app.set_run_options(id, false, Some(ReasoningEffort::High))
+            .unwrap();
+        send_and_settle(&fake, &app, id);
+        app.set_model(id, "another-model").unwrap();
+        let error = app.cycle_effort(id).unwrap_err().to_string();
+        assert!(error.contains(CANNOT_CLEAR), "{error}");
+        // Reopening the Session asks the runtime again.
+        app.resume_session(id).unwrap();
+        assert_eq!(app.cycle_effort(id).unwrap(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_effort_steps_through_the_ring_also_during_a_turn() {
+        use ReasoningEffort::{High, Low, Max, Medium, Minimal, None as Off, Xhigh};
+        let h = harness();
+        let session = h
+            .app
+            .seed_session(h.workspace.path(), "jc-1", SessionStatus::Running);
+        let step = || h.app.cycle_effort(&session.id).unwrap();
+        assert_eq!(
+            [step(), step(), step(), step(), step()],
+            [Some(Low), Some(Medium), Some(High), None, Some(Low)]
+        );
+        for outside in [Off, Minimal, Xhigh, Max] {
+            h.app
+                .set_run_options(&session.id, false, Some(outside))
+                .unwrap();
+            assert_eq!(step(), None, "{outside:?}");
+        }
+    }
+
+    #[test]
+    fn the_mode_switches_back_and_forth_and_says_why_it_cannot() {
+        let h = harness();
+        let session = h
+            .app
+            .seed_session(h.workspace.path(), "jc-1", SessionStatus::Running);
+        assert_eq!(h.app.cycle_mode(&session.id).unwrap(), "plangoal");
+        assert_eq!(h.app.list_sessions()[0].mode.as_deref(), Some("plangoal"));
+        assert_eq!(h.app.cycle_mode(&session.id).unwrap(), "interactive");
+        assert!(h.app.cycle_mode("nope").is_err());
+
+        std::fs::create_dir(h.workspace.path().join(".eht")).unwrap();
+        std::fs::write(h.workspace.path().join(".eht/config.yaml"), "modes: 1\n").unwrap();
+        let other = h
+            .app
+            .seed_session(h.workspace.path(), "jc-2", SessionStatus::Idle);
+        let error = h.app.cycle_mode(&other.id).unwrap_err().to_string();
+        assert!(!error.contains('\n'), "{error}");
+        assert_eq!(h.app.list_sessions()[1].mode, None);
     }
 
     #[test]

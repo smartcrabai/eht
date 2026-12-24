@@ -25,7 +25,9 @@ fn call_answer_repeat(h: &Harness, name: &str, input: &Value, answer: &str) -> V
     let session = h
         .app
         .seed_session(h.workspace.path(), "jc-1", SessionStatus::Running);
-    let tool = h.app.tool(name, &session.id);
+    let config = h.app.inner.load_config(h.workspace.path()).unwrap();
+    let tools = build_tools(&h.app.inner, &session.id, &config);
+    let tool = tools.into_iter().find(|tool| tool.name == name).unwrap();
     for _ in 0..2 {
         let waiting = (tool.handler)(input.clone()).unwrap().to_string();
         assert!(waiting.contains("has not answered yet"), "{waiting}");

@@ -193,11 +193,16 @@ impl World {
         let waiting = lock(&self.children).waiting.clone();
         let (paused, stopped) = (self.run.pause.load(Relaxed), self.run.stop.load(Relaxed));
         let slots = self.engine.slots.in_use();
+        let agents = self.run.view().agents;
         slots == waiting.len()
             && self.calls.iter().all(|(call, shared)| {
                 let halted = || {
                     let control = self.run.agent_control(call.seq);
                     control.is_none_or(|control| control.cancel.load(Relaxed)) || stopped
+                };
+                let queued = || {
+                    let mut agents = agents.iter();
+                    agents.any(|agent| agent.seq == call.seq && agent.status == "queued")
                 };
                 let must_wait = || {
                     paused
@@ -205,7 +210,7 @@ impl World {
                             && lock(&self.engine.ledger).lookup(call).is_none()
                 };
                 shared.settled().is_some()
-                    || !halted() && (waiting.contains(&call.seq) || must_wait())
+                    || !halted() && (waiting.contains(&call.seq) || queued() && must_wait())
             })
     }
 

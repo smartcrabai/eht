@@ -1758,6 +1758,47 @@ mod tests {
     }
 
     #[test]
+    fn a_refused_switch_is_readable_at_45_columns() {
+        use ratatui::crossterm::event::KeyCode;
+
+        /// The screen above the composer, with its wrapped lines joined.
+        fn transcript(model: &Model) -> String {
+            let screen = rows(&snapshot(model, 45, 20));
+            let lines: Vec<_> = screen[..screen.len() - 4]
+                .iter()
+                .map(|l| l.trim())
+                .collect();
+            lines.join(" ")
+        }
+
+        // What the worker reports for a refused Tab or Shift+Tab.
+        for reason in [
+            "the jcode SDK cannot clear a previously set reasoning-effort override; choose the explicit `none` effort instead",
+            "Invalid config /w/.eht/config.yaml at line 1, column 8",
+        ] {
+            let mut model = model_with_session();
+            model.workspace = "/very-long-directory/project".into();
+            let mut session = model.current().unwrap().clone();
+            session.model = Some("claude-model-with-a-long-name".into());
+            session.mode = Some("interactive".into());
+            model.apply_event("sessions", &json!({"sessions": [session]}));
+            model.command_diagnostic(reason.into());
+            let shown = transcript(&model);
+            assert!(shown.contains(reason), "{shown}");
+        }
+        // Without a Session the UI refuses by itself.
+        for key in [KeyCode::Tab, KeyCode::BackTab] {
+            let mut model = Model::new(
+                "/very-long-directory/project".into(),
+                VisibilitySettings::default(),
+            );
+            press(&mut model, key);
+            let shown = transcript(&model);
+            assert!(shown.contains("No Session selected"), "{shown}");
+        }
+    }
+
+    #[test]
     fn tool_label_survives_a_truncated_later_input_field() {
         use crate::event::{MAX_TEXT_BYTES, StreamChunk, TurnAccumulator};
         use jcode_sdk::ApiEvent;

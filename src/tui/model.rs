@@ -1316,7 +1316,8 @@ impl Model {
     /// Tab switches the mode, Shift+Tab the reasoning effort.
     fn switch_setting(&mut self, effort: bool) -> Option<Action> {
         let Some(session) = self.current() else {
-            self.notice = Some("No Session selected".to_string());
+            // A narrow footer cuts a notice off; the transcript wraps it.
+            self.command_diagnostic("No Session selected".to_string());
             return None;
         };
         let id = session.id.clone();

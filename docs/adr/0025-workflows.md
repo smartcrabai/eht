@@ -58,3 +58,11 @@ the directory layout only, without a plugin manifest or marketplace.
 `tests/formal/workflow.qnt` models the caps, the controls, and the ledger, and
 CI replays its traces against `src/workflow.rs` (`npm run mbt` in
 `tests/formal`).
+
+## Superseded
+
+ADR-0028 moves the resume journals out of the workspace: they live in
+`state/<session>/` under `$XDG_STATE_HOME/eht/workspaces/<slug>-<hash8>/`
+(default `~/.local/state/eht/...`), not `.eht/state/<session>/`; and the `s`
+key saves to `~/.config/eht/workflows/`, not `.eht/workflows/` (which remains
+a manual project-shared placement that is still loaded).

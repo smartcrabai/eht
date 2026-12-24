@@ -484,6 +484,8 @@ struct Inner {
     unsent: Mutex<HashMap<String, JcodeClient>>,
     /// User config directory; `None` in tests and without a home directory.
     config_dir: Option<PathBuf>,
+    /// Root of everything EHT writes; never inside a workspace.
+    state_root: PathBuf,
     /// Lazily started terminal-browser page server; `None` when it cannot bind.
     browser_once: std::sync::OnceLock<Option<Arc<BrowserServer>>>,
     /// Workflow names the user approved with "don't ask again" (per process).
@@ -544,7 +546,7 @@ fn expand_ultracode(text: &str) -> String {
         return text.to_string();
     }
     format!(
-        "{ULTRACODE_PREAMBLE} Orchestrate this task as a dynamic workflow:                  write JavaScript starting with `export const meta` and run it with the                  eht_workflow tool. Inside the script use agent(prompt, options) for                  self-contained subtasks, pipeline/parallel for concurrency, and phase()                  to structure progress. The script must be deterministic (no Date.now,                  Math.random, bare new Date(), or import()). Saved workflows live in                  .eht/workflows/ and ~/.config/eht/workflows/; the built-in deep-research                  workflow is available as `deep-research`.{USER_INPUT_MARKER}{text}"
+        "{ULTRACODE_PREAMBLE} Orchestrate this task as a dynamic workflow:                  write JavaScript starting with `export const meta` and run it with the                  eht_workflow tool. Inside the script use agent(prompt, options) for                  self-contained subtasks, pipeline/parallel for concurrency, and phase()                  to structure progress. The script must be deterministic (no Date.now,                  Math.random, bare new Date(), or import()). Saved workflows live in                  ~/.config/eht/workflows/ (a project's .eht/workflows/ is also loaded); the built-in deep-research                  workflow is available as `deep-research`.{USER_INPUT_MARKER}{text}"
     )
 }
 
@@ -618,7 +620,8 @@ impl Inner {
         }
         let spec = coding_spec();
         let initial = json!({ "goal": goal });
-        let store = SkillStore::activate(&session.workspace.path, &session.id, &spec, &initial)
+        let state_dir = self.state_dir(&session.workspace.path);
+        let store = SkillStore::activate(&state_dir, &session.id, &spec, &initial)
             .map_err(|message| anyhow!(message))?;
         let run = Arc::new(RunState::new(store));
         lock(&self.skill_runs).insert(session.id.clone(), Arc::clone(&run));
@@ -646,7 +649,7 @@ impl Inner {
         }
         // Before the run is shown as active.
         self.load_config(&session.workspace.path)?;
-        let store = SkillStore::open(&session.workspace.path, &session.id)
+        let store = SkillStore::open(&self.state_dir(&session.workspace.path), &session.id)
             .map_err(|message| anyhow!(message))?
             .ok_or_else(|| anyhow!("Session {} has no skill run to resume", session.id))?;
         let state = store.state().map_err(|message| anyhow!(message))?;
@@ -1021,7 +1024,7 @@ impl Inner {
         session_id: &str,
         config: &Config,
     ) -> crate::workflow::WorkflowContext {
-        let state_dir = workspace.join(".eht/state").join(session_id);
+        let state_dir = self.state_dir(workspace).join("state").join(session_id);
         let connect = Arc::clone(&self.connect);
         let wf_workspace = workspace.to_path_buf();
         let subagent_model = config.models.subagent.clone();
@@ -1249,8 +1252,8 @@ impl Inner {
         Ok(())
     }
 
-    /// `s`: save the run's script as a reusable workflow file in the
-    /// workspace's `.eht/workflows/` directory; returns the path written.
+    /// `s`: save the run's script as a reusable workflow file in the user's
+    /// `~/.config/eht/workflows/` directory; returns the path written.
     ///
     /// # Errors
     ///
@@ -1268,7 +1271,11 @@ impl Inner {
         {
             return Err(format!("workflow name {:?} cannot be a file", run.name));
         }
-        let dir = run.workspace.join(".eht/workflows");
+        let dir = self
+            .config_dir
+            .as_deref()
+            .ok_or("no home directory to save the workflow in")?
+            .join("workflows");
         std::fs::create_dir_all(&dir)
             .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
         let path = dir.join(format!("{}.js", run.name));
@@ -2578,7 +2585,9 @@ impl EhtApp {
         let client = connect()?;
         require_session_tools(&client)?;
         drop(client);
-        let inner = Inner::new(sink, connect, config_dir);
+        let state_root = crate::dirs::state_root()
+            .ok_or_else(|| anyhow!("no state directory: set HOME or XDG_STATE_HOME"))?;
+        let inner = Inner::new(sink, connect, config_dir, state_root);
         *lock(&inner.visibility) = visibility;
         Ok(Self {
             inner: Arc::new(inner),
@@ -2666,7 +2675,7 @@ impl EhtApp {
     /// # Errors
     ///
     /// Returns an error for a blank or non-absolute path, or an unreadable or
-    /// corrupt existing `.eht/sessions.json` index.
+    /// corrupt existing session index.
     #[tracing::instrument(level = "info", skip(self), err(Display))]
     pub fn open_workspace(&self, path: &str) -> Result<String> {
         let path = require_arg("openWorkspace", path)?;
@@ -3112,13 +3121,23 @@ impl EhtApp {
 }
 
 impl Inner {
-    fn new(sink: Arc<dyn EventSink>, connect: JcodeConnector, config_dir: Option<PathBuf>) -> Self {
+    fn state_dir(&self, workspace: &std::path::Path) -> PathBuf {
+        crate::dirs::workspace_state_dir(&self.state_root, workspace)
+    }
+
+    fn new(
+        sink: Arc<dyn EventSink>,
+        connect: JcodeConnector,
+        config_dir: Option<PathBuf>,
+        state_root: PathBuf,
+    ) -> Self {
         Self {
             sink,
             connect,
             unsent: Mutex::new(HashMap::new()),
             config_dir,
-            sessions: SessionStore::new(),
+            sessions: SessionStore::new(state_root.clone()),
+            state_root,
             workspaces: WorkspaceStore::new(),
             browser_once: std::sync::OnceLock::new(),
             workflow_approved: Mutex::new(HashSet::new()),
@@ -3692,14 +3711,24 @@ impl EhtApp {
     fn new_for_tests(sink: Arc<dyn EventSink>) -> Self {
         let connect: JcodeConnector = Arc::new(|| bail!("test has no SDK harness"));
         Self {
-            inner: Arc::new(Inner::new(sink, connect, None)),
+            inner: Arc::new(Inner::new(
+                sink,
+                connect,
+                None,
+                crate::dirs::test_state_root(),
+            )),
         }
     }
 
     fn new_for_tests_with_client(sink: Arc<dyn EventSink>, client: JcodeClient) -> Self {
         let connect: JcodeConnector = Arc::new(move || Ok(client.clone()));
         Self {
-            inner: Arc::new(Inner::new(sink, connect, None)),
+            inner: Arc::new(Inner::new(
+                sink,
+                connect,
+                None,
+                crate::dirs::test_state_root(),
+            )),
         }
     }
 
@@ -3876,7 +3905,12 @@ mod tests {
         let socket = fake.socket().to_path_buf();
         let connect: JcodeConnector = Arc::new(move || Ok(crate::testharness::connect_to(&socket)));
         Arc::new(EhtApp {
-            inner: Arc::new(Inner::new(sink, connect, None)),
+            inner: Arc::new(Inner::new(
+                sink,
+                connect,
+                None,
+                crate::dirs::test_state_root(),
+            )),
         })
     }
 
@@ -3944,7 +3978,9 @@ mod tests {
             let (fake, first, session, dir) = new_unprompted_session();
             drop(first);
             if !recorded {
-                let index = dir.path().join(".eht/sessions.json");
+                let index =
+                    crate::dirs::workspace_state_dir(&crate::dirs::test_state_root(), dir.path())
+                        .join("sessions.json");
                 let text = std::fs::read_to_string(&index).unwrap();
                 let mut entries: Vec<Value> = serde_json::from_str(&text).unwrap();
                 assert!(
@@ -4748,21 +4784,19 @@ mod tests {
         let state = run.store.state().unwrap();
         assert_eq!(state["decisions"], json!(["d1"]));
         assert_eq!(state["tests"]["status"], "passing");
-        let log = std::fs::read_to_string(
-            workspace
-                .path()
-                .join(".eht/state")
-                .join(&session.id)
-                .join("patches.jsonl"),
-        )
-        .unwrap();
+        let dir = app
+            .inner
+            .state_dir(workspace.path())
+            .join("state")
+            .join(&session.id);
+        let log = std::fs::read_to_string(dir.join("patches.jsonl")).unwrap();
         assert_eq!(log.lines().count(), 2, "{log}");
+        assert!(!workspace.path().join(".eht").exists());
         // The skill.state event stream ends in done.
         let events = sink.payloads("skill.state");
         let phases: Vec<&str> = events.iter().filter_map(|p| p["phase"].as_str()).collect();
         assert_eq!(phases.last(), Some(&"done"), "{phases:?}");
         // The spec file matches its recorded hash.
-        let dir = workspace.path().join(".eht/state").join(&session.id);
         let body = std::fs::read(dir.join("skill.json")).unwrap();
         let recorded = std::fs::read_to_string(dir.join("skill.sha256")).unwrap();
         assert_eq!(
@@ -4817,10 +4851,13 @@ mod tests {
     fn workflow_snapshot_save_and_pause_controls() {
         let fake = FakeHarness::start();
         let sink = Arc::new(Recorder::default());
-        let app = Arc::new(EhtApp::new_for_tests_with_client(
+        let config_dir = tempfile::tempdir().unwrap();
+        let mut app = EhtApp::new_for_tests_with_client(
             Arc::clone(&sink) as Arc<dyn EventSink>,
             fake.client(),
-        ));
+        );
+        Arc::get_mut(&mut app.inner).unwrap().config_dir = Some(config_dir.path().to_path_buf());
+        let app = Arc::new(app);
         let workspace = tempfile::tempdir().unwrap();
         let session = app.seed_session(workspace.path(), "sdk-session", SessionStatus::Idle);
 
@@ -4841,9 +4878,10 @@ mod tests {
         assert!(!run.agents.is_empty(), "agents recorded in the view");
         assert!(run.agents.iter().all(|agent| agent.status == "done"));
 
-        // `s` saves a loadable workflow file into the workspace.
+        // `s` saves a loadable workflow file into the user config directory.
         let path = app.workflow_save(&run.id).unwrap();
-        assert!(path.ends_with(".eht/workflows/t.js"), "{path:?}");
+        assert_eq!(path, config_dir.path().join("workflows/t.js"));
+        assert!(!workspace.path().join(".eht").exists());
         let saved = std::fs::read_to_string(&path).unwrap();
         assert!(
             crate::workflow::validate_script(&saved).is_ok(),
@@ -5295,7 +5333,7 @@ mod tests {
         let session = app.seed_session(workspace.path(), "sdk-session", SessionStatus::Idle);
         // Files survive from an earlier process: one applied patch is on disk.
         let store = crate::skill_state::SkillStore::activate(
-            workspace.path(),
+            &app.inner.state_dir(workspace.path()),
             &session.id,
             &crate::skill_state::coding_spec(),
             &json!({"goal": "g"}),
@@ -5311,9 +5349,9 @@ mod tests {
         // The audit log proves continuity: one pre-restart patch plus the two
         // step patches the fake applied after resuming.
         let log = std::fs::read_to_string(
-            workspace
-                .path()
-                .join(".eht/state")
+            app.inner
+                .state_dir(workspace.path())
+                .join("state")
                 .join(&session.id)
                 .join("patches.jsonl"),
         )

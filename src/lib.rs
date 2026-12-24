@@ -7,6 +7,7 @@ pub mod app;
 pub mod auth;
 pub mod browser;
 pub mod config;
+pub mod dirs;
 pub mod domain;
 pub mod event;
 pub mod hooks;

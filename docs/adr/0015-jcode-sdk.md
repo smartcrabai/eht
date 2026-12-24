@@ -64,3 +64,10 @@ is not among the stored sessions. The Session keeps its id, model, and effort.
 ## Consequences
 
 This cutover removes the per-turn CLI/NDJSON driver and app-wide MCP bridge while retaining the user's jcode binary, shared authentication, and session runtime. The deliberate gaps are native-session cross-client compatibility, provider binding, Fast service-tier control, exact Plan allowlist parity, per-turn update/selfdev/telemetry flags, and forceful process-tree cancellation; none should be documented as guaranteed without verification.
+
+## Superseded
+
+ADR-0028 moves the session index out of the workspace: it is no longer
+workspace-local `.eht/sessions.json` but `sessions.json` under
+`$XDG_STATE_HOME/eht/workspaces/<slug>-<hash8>/` (default
+`~/.local/state/eht/...`).

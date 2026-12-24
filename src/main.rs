@@ -106,11 +106,7 @@ fn main() -> ExitCode {
 /// cannot go to stderr while the UI owns the terminal; without a writable
 /// state directory they are dropped.
 fn open_log() -> Option<std::fs::File> {
-    let dir = std::env::var_os("XDG_STATE_HOME")
-        .map(std::path::PathBuf::from)
-        .filter(|dir| dir.is_absolute())
-        .or_else(|| home::home_dir().map(|home| home.join(".local/state")))?
-        .join("eht");
+    let dir = eht::dirs::state_root()?;
     std::fs::create_dir_all(&dir).ok()?;
     std::fs::OpenOptions::new()
         .create(true)

@@ -17,10 +17,7 @@ use chrono::SecondsFormat;
 
 use crate::types::{ProviderId, ReasoningEffort, Session, SessionStatus, Workspace};
 
-/// Directory EHT owns inside every workspace.
-const EHT_DIR: &str = ".eht";
-
-/// EHT's own session index, relative to [`EHT_DIR`].
+/// EHT's own session index, relative to the workspace's state directory.
 const INDEX_FILE: &str = "sessions.json";
 
 /// Temporary file the index is written to before the atomic rename.
@@ -30,7 +27,7 @@ const INDEX_TMP_FILE: &str = "sessions.json.tmp";
 /// without touching the filesystem (the Deno implementation used `resolve()`,
 /// which is likewise purely lexical). Symlinks are deliberately NOT resolved —
 /// the user's chosen path is the identity of the Workspace.
-fn normalize(path: &Path) -> PathBuf {
+pub(crate) fn normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {
@@ -122,27 +119,23 @@ impl WorkspaceStore {
 }
 
 /// Sessions across workspaces. Status lives in memory plus an on-disk index at
-/// `<workspace>/.eht/sessions.json` so a restart rehydrates the sidebar. jcode's
+/// `sessions.json` under the workspace's state directory so a restart rehydrates the sidebar. jcode's
 /// native session store remains the source of conversation content (ADR-0001).
 ///
 /// The list is insertion-ordered: the sidebar shows sessions in the order they
 /// appeared, and the persisted index keeps that order too.
 #[derive(Debug)]
 pub struct SessionStore {
+    state_root: PathBuf,
     sessions: Mutex<Vec<Session>>,
 }
 
-impl Default for SessionStore {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl SessionStore {
-    /// An empty store.
+    /// An empty store persisting under `state_root`.
     #[must_use]
-    pub fn new() -> Self {
+    pub fn new(state_root: PathBuf) -> Self {
         Self {
+            state_root,
             sessions: Mutex::new(Vec::new()),
         }
     }
@@ -176,7 +169,7 @@ impl SessionStore {
         {
             let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
             sessions.push(session.clone());
-            Self::persist(sessions.as_slice(), workspace)?;
+            self.persist(sessions.as_slice(), workspace)?;
         }
         Ok(session)
     }
@@ -270,7 +263,7 @@ impl SessionStore {
     }
 
     /// Rehydrate a workspace's sessions from EHT's own index file
-    /// (`<workspace>/.eht/sessions.json`) and merge them into the store. A
+    /// (`sessions.json` in its state directory) and merge them into the store. A
     /// workspace with no index yet yields an empty vec.
     ///
     /// # Errors
@@ -280,7 +273,7 @@ impl SessionStore {
     /// relative or belongs to a different Workspace — a crafted index pointing
     /// elsewhere would make the next persist write outside the workspace.
     pub fn load(&self, workspace: &Workspace) -> Result<Vec<Session>> {
-        let file = index_path(workspace);
+        let file = self.state_dir(workspace).join(INDEX_FILE);
         let raw = match std::fs::read_to_string(&file) {
             Ok(raw) => raw,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -324,7 +317,7 @@ impl SessionStore {
         let original = sessions[index].clone();
         edit(&mut sessions[index]);
         let session = sessions[index].clone();
-        if let Err(error) = Self::persist(sessions.as_slice(), &session.workspace) {
+        if let Err(error) = self.persist(sessions.as_slice(), &session.workspace) {
             sessions[index] = original;
             return Err(error);
         }
@@ -335,8 +328,8 @@ impl SessionStore {
     ///
     /// A torn write would make `load` fail with `Corrupt session index` forever,
     /// so the bytes land in a temp file that is renamed over the target.
-    fn persist(sessions: &[Session], workspace: &Workspace) -> Result<()> {
-        let dir = workspace.path.join(EHT_DIR);
+    fn persist(&self, sessions: &[Session], workspace: &Workspace) -> Result<()> {
+        let dir = self.state_dir(workspace);
         std::fs::create_dir_all(&dir).map_err(|e| anyhow!("creating {}: {e}", dir.display()))?;
         let entries: Vec<&Session> = sessions
             .iter()
@@ -349,11 +342,10 @@ impl SessionStore {
         std::fs::rename(&tmp, &file).map_err(|e| anyhow!("replacing {}: {e}", file.display()))?;
         Ok(())
     }
-}
 
-/// Path of a workspace's session index.
-fn index_path(workspace: &Workspace) -> PathBuf {
-    workspace.path.join(EHT_DIR).join(INDEX_FILE)
+    fn state_dir(&self, workspace: &Workspace) -> PathBuf {
+        crate::dirs::workspace_state_dir(&self.state_root, &workspace.path)
+    }
 }
 
 #[cfg(test)]
@@ -367,8 +359,16 @@ mod tests {
         store.open(&dir.path().display().to_string()).unwrap()
     }
 
+    fn new_store() -> SessionStore {
+        SessionStore::new(crate::dirs::test_state_root())
+    }
+
+    fn state_of(workspace: &Workspace) -> PathBuf {
+        crate::dirs::workspace_state_dir(&crate::dirs::test_state_root(), &workspace.path)
+    }
+
     fn write_index(workspace: &Workspace, content: &str) {
-        let dir = workspace.path.join(EHT_DIR);
+        let dir = state_of(workspace);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join(INDEX_FILE), content).unwrap();
     }
@@ -399,13 +399,13 @@ mod tests {
     fn index_round_trips_through_a_fresh_store() {
         let dir = tempfile::tempdir().unwrap();
         let workspace = workspace_of(&dir);
-        let store = SessionStore::new();
+        let store = new_store();
         let one = store.create("claude", &workspace, "native-1").unwrap();
         let two = store.create("openai", &workspace, "").unwrap();
         store.set_model(&two.id, Some("gpt-5".to_owned())).unwrap();
         let expected = store.list();
 
-        let reloaded = SessionStore::new();
+        let reloaded = new_store();
         let loaded = reloaded.load(&workspace).unwrap();
         assert_eq!(loaded, expected);
         assert_eq!(reloaded.get(&one.id).unwrap(), one);
@@ -414,21 +414,22 @@ mod tests {
             Some("gpt-5".to_owned())
         );
         // No torn temp file survives an atomic write.
-        assert!(!workspace.path.join(EHT_DIR).join(INDEX_TMP_FILE).exists());
+        assert!(!state_of(&workspace).join(INDEX_TMP_FILE).exists());
+        assert!(!workspace.path.join(".eht").exists());
     }
 
     #[test]
     fn status_change_survives_a_reload() {
         let dir = tempfile::tempdir().unwrap();
         let workspace = workspace_of(&dir);
-        let store = SessionStore::new();
+        let store = new_store();
         let session = store.create("claude", &workspace, "n").unwrap();
         store
             .set_status(&session.id, SessionStatus::WaitingForInput)
             .unwrap();
         store.set_native_ref(&session.id, "jcode-42").unwrap();
 
-        let reloaded = SessionStore::new();
+        let reloaded = new_store();
         let loaded = reloaded.load(&workspace).unwrap();
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].status, SessionStatus::WaitingForInput);
@@ -439,15 +440,15 @@ mod tests {
     fn failed_persist_rolls_back_run_options_and_keeps_the_index() {
         let dir = tempfile::tempdir().unwrap();
         let workspace = workspace_of(&dir);
-        let store = SessionStore::new();
+        let store = new_store();
         let session = store.create("openai", &workspace, "").unwrap();
         store
             .set_model(&session.id, Some("gpt-5".to_owned()))
             .unwrap();
-        let index = index_path(&workspace);
+        let index = state_of(&workspace).join(INDEX_FILE);
         let before = std::fs::read_to_string(&index).unwrap();
 
-        let tmp = workspace.path.join(EHT_DIR).join(INDEX_TMP_FILE);
+        let tmp = state_of(&workspace).join(INDEX_TMP_FILE);
         std::fs::create_dir(&tmp).unwrap();
         assert!(
             store
@@ -465,7 +466,7 @@ mod tests {
 
     #[test]
     fn mutators_reject_unknown_ids() {
-        let store = SessionStore::new();
+        let store = new_store();
         assert_eq!(
             store
                 .set_status("nope", SessionStatus::Running)
@@ -482,7 +483,7 @@ mod tests {
     fn load_without_an_index_yields_nothing() {
         let dir = tempfile::tempdir().unwrap();
         let workspace = workspace_of(&dir);
-        let loaded = SessionStore::new().load(&workspace).unwrap();
+        let loaded = new_store().load(&workspace).unwrap();
         assert_eq!(loaded, Vec::<Session>::new());
     }
 
@@ -492,7 +493,7 @@ mod tests {
         let workspace = workspace_of(&dir);
         let expected = format!(
             "Corrupt session index: {}",
-            index_path(&workspace).display()
+            state_of(&workspace).join(INDEX_FILE).display()
         );
         let bad_status = format!(
             "[{{\"id\":\"a\",\"provider\":\"claude\",\"workspace\":{{\"path\":\"{}\"}},\
@@ -503,10 +504,7 @@ mod tests {
         for content in ["{ not json", "{\"sessions\":[]}", bad_status.as_str()] {
             write_index(&workspace, content);
             assert_eq!(
-                SessionStore::new()
-                    .load(&workspace)
-                    .unwrap_err()
-                    .to_string(),
+                new_store().load(&workspace).unwrap_err().to_string(),
                 expected,
                 "content: {content}"
             );
@@ -519,7 +517,7 @@ mod tests {
         let workspace = workspace_of(&dir);
         let expected = format!(
             "Corrupt session index: {}",
-            index_path(&workspace).display()
+            state_of(&workspace).join(INDEX_FILE).display()
         );
         for path in ["/somewhere/else", "../escape"] {
             write_index(
@@ -529,7 +527,7 @@ mod tests {
                       \"status\":\"idle\",\"nativeRef\":\"\",\"createdAt\":\"now\"}}]"
                 ),
             );
-            let store = SessionStore::new();
+            let store = new_store();
             assert_eq!(store.load(&workspace).unwrap_err().to_string(), expected);
             // A rejected index must not leak entries into the store.
             assert_eq!(store.list(), Vec::<Session>::new());
@@ -540,15 +538,15 @@ mod tests {
     fn persist_only_covers_the_written_workspace() {
         let one = tempfile::tempdir().unwrap();
         let two = tempfile::tempdir().unwrap();
-        let store = SessionStore::new();
+        let store = new_store();
         let ws_one = workspace_of(&one);
         let ws_two = workspace_of(&two);
         let a = store.create("claude", &ws_one, "").unwrap();
         let b = store.create("claude", &ws_two, "").unwrap();
 
-        let loaded_one = SessionStore::new().load(&ws_one).unwrap();
+        let loaded_one = new_store().load(&ws_one).unwrap();
         assert_eq!(loaded_one, vec![a]);
-        let loaded_two = SessionStore::new().load(&ws_two).unwrap();
+        let loaded_two = new_store().load(&ws_two).unwrap();
         assert_eq!(loaded_two, vec![b]);
     }
 
@@ -556,7 +554,7 @@ mod tests {
     fn created_at_is_rfc3339_with_milliseconds() {
         let dir = tempfile::tempdir().unwrap();
         let workspace = workspace_of(&dir);
-        let session = SessionStore::new().create("auto", &workspace, "").unwrap();
+        let session = new_store().create("auto", &workspace, "").unwrap();
         // `2026-09-19T12:34:56.789Z` — the shape the previous index used.
         assert_eq!(session.created_at.len(), 24, "{}", session.created_at);
         assert!(session.created_at.ends_with('Z'), "{}", session.created_at);

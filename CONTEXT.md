@@ -20,7 +20,9 @@ new session. _Avoid_: selected Provider (unless binding is verified)
 
 **Session**:
 A conversation thread identified by jcode's native session id. EHT stores that
-id as `nativeRef` in `<workspace>/.eht/sessions.json` and uses SDK
+id as `nativeRef` in `sessions.json` under
+`$XDG_STATE_HOME/eht/workspaces/<slug>-<hash8>/` (default
+`~/.local/state/eht/...`) and uses SDK
 `attach_session` to reconnect through the shared jcode runtime. Reattachment of
 an EHT-created SDK session after an EHT restart was verified against jcode
 v0.88.0. Attaching existing CLI-created sessions from EHT and using plain
@@ -29,7 +31,9 @@ _Avoid_: chat, thread, guaranteed CLI-compatible session
 
 **Workspace**:
 A project directory opened in EHT. The SDK uses it as the session's
-`working_dir`; EHT stores its Session index in `.eht/sessions.json`.
+`working_dir`; EHT stores its Session index in `sessions.json` under
+`$XDG_STATE_HOME/eht/workspaces/<slug>-<hash8>/` (default
+`~/.local/state/eht/...`) and never writes into `<workspace>/.eht`.
 _Avoid_: project, folder
 
 **Session Status**: サイドバーに表示されるSessionの実行状態:

@@ -62,6 +62,10 @@ pub struct FakeHarnessState {
     pub runtime_provider: Option<String>,
     /// Models set per session.
     pub models_set: Vec<String>,
+    /// Reasoning efforts set, in order; `""` clears.
+    pub efforts_set: Vec<String>,
+    /// Test hook: refuse an empty reasoning effort.
+    pub refuse_effort_clear: bool,
     /// How the next messages on a model fail, by model.
     pub failures: std::collections::HashMap<String, std::collections::VecDeque<FakeFailure>>,
     /// Models that `set_model` refuses.
@@ -374,10 +378,22 @@ impl FakeHarness {
                                     ApiEvent::Attached { session: info(&id) },
                                 );
                             }
-                            ApiRequest::ArchiveSession { .. }
-                            | ApiRequest::Clear { .. }
-                            | ApiRequest::SetReasoningEffort { .. } => {
+                            ApiRequest::ArchiveSession { .. } | ApiRequest::Clear { .. } => {
                                 reply(&mut *lock(&writer), frame.id, ApiEvent::Ok);
+                            }
+                            ApiRequest::SetReasoningEffort { effort, .. } => {
+                                let mut state = lock(&server_state);
+                                let event = if effort.is_empty() && state.refuse_effort_clear {
+                                    ApiEvent::Error {
+                                        code: api::ErrorCode::Internal,
+                                        message: "cannot clear".into(),
+                                    }
+                                } else {
+                                    state.efforts_set.push(effort);
+                                    ApiEvent::Ok
+                                };
+                                drop(state);
+                                reply(&mut *lock(&writer), frame.id, event);
                             }
                             ApiRequest::AttachSession { session_id } => {
                                 let mut state = lock(&server_state);

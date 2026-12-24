@@ -5,6 +5,8 @@ mod dock;
 #[cfg(test)]
 mod grids;
 
+use std::borrow::Cow;
+
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
@@ -15,7 +17,7 @@ use crate::app::SessionView;
 use crate::domain::visibility::{VisibilityProjection, apply_visibility};
 use crate::event::digest::{DiffLine, DiffParser, DiffRow, DiffRowKind};
 use crate::event::{ToolBlock, ToolState};
-use crate::types::{ReasoningEffort, SessionStatus, VisibilityCategory, VisibilityMode};
+use crate::types::{SessionStatus, VisibilityCategory, VisibilityMode};
 
 use super::model::{EntryKind, Focus, Model, Suggestion};
 
@@ -560,24 +562,39 @@ fn status_model_name(model: &Model) -> &str {
         .unwrap_or("default model")
 }
 
-fn status_effort(model: &Model) -> &str {
-    model
-        .current()
-        .and_then(|session| session.reasoning_effort.map(ReasoningEffort::as_str))
-        .or_else(|| model.runtime().and_then(|r| r.effort.as_deref()))
-        .unwrap_or("default effort")
+/// The chosen effort, else the default in effect.
+fn status_effort(model: &Model) -> Cow<'static, str> {
+    let Some(session) = model.current() else {
+        return "default effort".into();
+    };
+    match (session.reasoning_effort, session.config_effort) {
+        (Some(effort), _) => effort.as_str().into(),
+        (None, Some(effort)) => format!("{} (config default)", effort.as_str()).into(),
+        (None, None) => "default effort".into(),
+    }
 }
 
-/// The reasoning effort, after what the turn says about its model.
-fn status_details(model: &Model) -> String {
-    let effort = status_effort(model);
-    match model
+/// The reasoning effort and the mode, after what the turn says about its
+/// model. A narrow footer shortens both.
+fn status_details(model: &Model, narrow: bool) -> String {
+    let mut effort = status_effort(model);
+    let mut mode = model.current().and_then(|session| session.mode.as_deref());
+    if narrow {
+        effort = effort.replace("(config default)", "(config)").into();
+        mode = mode.map(|mode| if mode == "interactive" { "inter" } else { mode });
+    }
+    let mut details = match model
         .current_turn_runtime()
         .and_then(|runtime| runtime.note.as_deref())
     {
         Some(note) => format!(" · {note} · {effort}"),
         None => format!(" · {effort}"),
+    };
+    if let Some(mode) = mode {
+        details.push_str(" · ");
+        details.push_str(mode);
     }
+    details
 }
 
 const HELP: &str = "? help";
@@ -601,10 +618,11 @@ fn draw_status(frame: &mut Frame<'_>, model: &Model, area: Rect) {
     let turn_runtime = model.current_turn_runtime();
     let name = status_model_name(model);
     let workspace = model.workspace_label();
-    let mut fields = vec![Span::raw(status_details(model))];
+    // A narrow footer needs the cells for the status.
+    let narrow = area.width < 70;
+    let mut fields = vec![Span::raw(status_details(model, narrow))];
     if let Some(percent) = model.remaining_context() {
-        // A narrow footer needs the cells for the status.
-        let left = if area.width < 70 { "" } else { " left" };
+        let left = if narrow { "" } else { " left" };
         fields.push(Span::raw(format!(" · {percent}% context{left}")));
     }
     if turn_runtime
@@ -1782,6 +1800,31 @@ mod tests {
             if index >= 2 {
                 let state = if index == 2 { "running" } else { "done" };
                 assert!(rendered(&model).contains(&format!("edit src/important.rs · {state}")));
+            }
+        }
+    }
+
+    #[test]
+    fn the_footer_names_the_mode_and_where_the_effort_comes_from() {
+        let mut model = model_with_session();
+        let mut session = model.current().unwrap().clone();
+        session.mode = Some("interactive".into());
+        for (effort, config, wide, narrow) in [
+            (Some("high"), Some("low"), "high", "high"),
+            (None, Some("high"), "high (config default)", "high (config)"),
+            (None, None, "default effort", "default effort"),
+        ] {
+            let level =
+                |name: Option<&str>| name.map(|name| serde_json::from_value(json!(name)).unwrap());
+            session.reasoning_effort = level(effort);
+            session.config_effort = level(config);
+            model.apply_event("sessions", &json!({"sessions": [session]}));
+            for (width, effort, mode) in [(100, wide, "interactive"), (60, narrow, "inter")] {
+                let footer = rows(&snapshot(&model, width, 24)).pop().unwrap();
+                assert!(
+                    footer.contains(&format!("m-1 · {effort} · {mode}")),
+                    "{footer}"
+                );
             }
         }
     }

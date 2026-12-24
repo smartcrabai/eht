@@ -170,9 +170,11 @@ are session-scoped to EHT and are not exposed to plain jcode TUI sessions.
   subsequent turn.
 - **Reasoning**: EHT applies the selected reasoning effort through the SDK's
   session API. Supported values depend on the provider and model; changes
-  affect future work, not an already-running turn. The SDK cannot clear an
-  existing override back to inherited default, so EHT disables that reset and
-  offers explicit `None` instead.
+  affect future work, not an already-running turn. `/effort` or Shift-Tab
+  chooses for one Session; without a choice, `models.reasoning_effort` applies.
+  Going back to the default without a configured one clears an override jcode
+  holds only on the Claude and OpenAI providers. On another or unknown
+  provider EHT keeps the current effort and says so; choose `none` instead.
 
 ## Configuration
 
@@ -268,7 +270,10 @@ tool calls with their status, elapsed time, and foldable result details. While
 EHT is working, a line above the composer area shows elapsed time, the
 interrupt key and the current SKILL.state step when available. Input entered
 meanwhile waits below that line as `↳ queued for next step: …`. The footer shows
-the model, reasoning effort and workspace. For recognized Anthropic and OpenAI
+the model, reasoning effort, mode and workspace. An effort without a note was
+chosen with `/effort` or Shift-Tab; `(config default)` marks the one from
+`config.yaml`, and `default effort` is the provider's own. A narrow footer says
+`(config)` and `inter`. For recognized Anthropic and OpenAI
 providers, it also estimates remaining context when token usage and a nonzero
 effective context budget are available. On the right it shows the status and the
 keys `Ctrl-E expand` during a turn and `? help` while the message box is empty.
@@ -300,7 +305,7 @@ gpt-4.1-mini · default effort    /help commands · eht --continue resumes
 ────────────────────────────────────────────────────────────────────────
 › Message eht  ( / commands · @ files )
 ────────────────────────────────────────────────────────────────────────
-gpt-4.1-mini · default effort · ~/demo  running · Ctrl-E expand · ? help
+gpt-4.1-mini · default effort · interactive · ~/demo  running · Ctrl-E expand · ? help
 ```
 
 A collapsed tool block shows the line count of a read, the changed lines of
@@ -324,7 +329,7 @@ back to the composer to type prompts or commands while the dock stays open.
 
 | Focus | Keys |
 | --- | --- |
-| Anywhere | Tab / Shift-Tab cycle through the composer and open panes (forward / backward). Page Up / Page Down and the mouse wheel scroll the transcript, and End returns to its latest line. Ctrl-C interrupts the active turn (keeping the composer draft) or, when nothing runs, clears the draft; a second Ctrl-C within 2 seconds quits. Ctrl-E toggles folded output, and Ctrl-D quits when both the composer and question-answer buffers are empty. Quitting restores the terminal, then waits up to 2 seconds for jcode to take the cancellation of a running turn. |
+| Anywhere | While suggestions, a question, a permission request, `/workflows`, an argument list or a login is open, Tab / Shift-Tab move the focus forward / backward through the composer and open panes (in the suggestion list, Tab completes). With nothing open, Tab switches the Session between `interactive` and `plangoal`, and Shift-Tab steps the reasoning effort through default, low, medium, high and back to default (any other level goes to default). Neither touches the message or `config.yaml`. Page Up / Page Down and the mouse wheel scroll the transcript, and End returns to its latest line. Ctrl-C interrupts the active turn (keeping the composer draft) or, when nothing runs, clears the draft; a second Ctrl-C within 2 seconds quits. Ctrl-E toggles folded output, and Ctrl-D quits when both the composer and question-answer buffers are empty. Quitting restores the terminal, then waits up to 2 seconds for jcode to take the cancellation of a running turn. |
 | Composer | Enter submits a prompt or command. `?` in an empty message shows the same help as `/help`; anywhere else it is text. Ctrl-J inserts a newline. Up / Down move between lines, then through earlier inputs. In the open suggestion list of `/` commands or `@` files, Up / Down select, and Tab completes. Enter runs the selected command, or completes it if it still needs an argument; a command that has a list opens it. Esc closes that list, or else interrupts the active turn. |
 | Argument list | Up / Down select, typing narrows the list (words are space separated and all must match, in the name or the provider), Enter applies the choice, and Esc closes it without interrupting the turn. Ctrl-C closes it and acts as a first press. A question or permission request that arrives leaves the keys on the list; press Tab to answer it. |
 | Login or logout | Esc or Ctrl-C cancels it without interrupting the turn. `y` accepts a `[y/N]` question; `n` or Enter declines. Enter submits the hidden input, Ctrl-U clears it, Ctrl-Y copies the sign-in URL, and Up / Down scroll. |

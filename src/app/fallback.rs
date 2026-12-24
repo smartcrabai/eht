@@ -498,6 +498,7 @@ impl Inner {
         let Some(session) = self.sessions.get(&fallback.session_id) else {
             return Ok(Recovery::Stopped(None));
         };
+        self.require_trust(&session.workspace.path)?;
         self.use_model(client, &session, native_ref, fallback)?;
         configure_session_tools(client, native_ref, &fallback.tools, fallback.plan_mode)?;
         let runtime = client.get_runtime_info(native_ref)?;

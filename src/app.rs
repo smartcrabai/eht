@@ -720,8 +720,17 @@ impl Inner {
         Ok(config.modes.default.unwrap_or_default())
     }
 
+    /// The user's config under the folder's own one. Fails for a folder whose
+    /// commands are not approved (ADR-0029), so this is also the check before
+    /// a turn or a session starts.
     fn load_config(&self, workspace: &std::path::Path) -> Result<Config> {
-        config::load(self.config_dir.as_deref(), Some(workspace))
+        let folder = crate::trust::require_config(&self.state_root, workspace)?;
+        Ok(config::load(self.config_dir.as_deref(), None)?.merge(folder))
+    }
+
+    /// The check on paths that need no config.
+    fn require_trust(&self, workspace: &std::path::Path) -> Result<()> {
+        crate::trust::require(&self.state_root, workspace)
     }
 
     /// The running turn's config, else the files as they are now. Never a
@@ -798,6 +807,7 @@ impl Inner {
             .sessions
             .get(session_id)
             .ok_or_else(|| anyhow!("Unknown session: {session_id}"))?;
+        self.require_trust(&session.workspace.path)?;
         if let Some(client) = unsent.get(session_id) {
             // Fails when the daemon or the bridge went away meanwhile.
             if client.ping().is_ok() {
@@ -1069,6 +1079,7 @@ impl Inner {
         let subagent_model = config.models.subagent.clone();
         let sink = Arc::clone(&self.sink);
         let session_ref = self.session_ref(session_id);
+        let gate = self.child_gate(workspace);
         crate::workflow::WorkflowContext {
             limits: crate::workflow::WorkflowLimits::default(),
             state_dir,
@@ -1081,6 +1092,7 @@ impl Inner {
                     model.or(subagent_model.as_deref()),
                     prompt,
                     false,
+                    &gate,
                     stall,
                     cancelled,
                     observer,
@@ -1101,6 +1113,16 @@ impl Inner {
             }),
             run: Arc::clone(run),
         }
+    }
+
+    /// [`Inner::require_trust`] for right before a child session is created.
+    fn child_gate(
+        &self,
+        workspace: &std::path::Path,
+    ) -> impl Fn() -> Result<(), String> + Send + Sync + use<> {
+        let state_root = self.state_root.clone();
+        let workspace = workspace.to_path_buf();
+        move || crate::trust::require(&state_root, &workspace).map_err(|error| format!("{error:#}"))
     }
 
     /// Run the engine to completion on the calling thread; the report is
@@ -1359,7 +1381,10 @@ impl Inner {
         subject: &str,
         content: &str,
     ) -> Option<String> {
-        let cfg = match self.config_for(session_id, workspace) {
+        let cfg = match self
+            .require_trust(workspace)
+            .and_then(|()| self.config_for(session_id, workspace))
+        {
             Ok(cfg) => cfg,
             Err(error) => {
                 self.emit_stream_error(session_ref, format!("{error:#}"));
@@ -1378,6 +1403,7 @@ impl Inner {
             Some(model),
             &prompt,
             true,
+            &self.child_gate(workspace),
             std::time::Duration::from_mins(5),
             &|| false,
             &|_| {},
@@ -1431,6 +1457,7 @@ impl Inner {
             model.as_deref(),
             task,
             &self.subagent_slots,
+            &self.child_gate(&session.workspace.path),
             &parent_cancelled,
         )?;
         if outcome.cancelled {
@@ -1657,6 +1684,15 @@ impl Inner {
     ) -> Option<String> {
         let run = lock(&self.skill_runs).get(session_id).cloned()?;
         if *lock(&run.phase) != RunPhase::Active {
+            return None;
+        }
+        // The next step is a new turn.
+        if let Some(session) = self.sessions.get(session_id)
+            && let Err(error) = self.require_trust(&session.workspace.path)
+        {
+            *lock(&run.phase) = RunPhase::Blocked;
+            self.emit_stream_error(native_ref, format!("{error:#}"));
+            self.emit_skill_state(session_id, &run);
             return None;
         }
         let updated = *lock(&run.updated_this_turn);
@@ -2739,6 +2775,8 @@ impl EhtApp {
     #[tracing::instrument(level = "info", skip(self), err(Display))]
     pub fn open_workspace(&self, path: &str) -> Result<String> {
         let path = require_arg("openWorkspace", path)?;
+        // Refused folders are not switched to.
+        self.inner.require_trust(std::path::Path::new(path))?;
         let workspace = self.inner.workspaces.open(path)?;
         self.inner.sessions.load(&workspace)?;
         self.inner.emit_sessions();
@@ -2797,7 +2835,7 @@ impl EhtApp {
     /// [`EhtApp::create_session`] once the Provider is known to be usable.
     fn create_native_session(&self, provider: &str, workspace_path: &str) -> Result<SessionView> {
         let workspace = self.inner.workspaces.open(workspace_path)?;
-        let models = config::load(self.inner.config_dir.as_deref(), Some(&workspace.path))?.models;
+        let models = self.inner.load_config(&workspace.path)?.models;
         let client = (self.inner.connect)()?;
         require_session_tools(&client)?;
         let native_session =
@@ -3464,6 +3502,7 @@ fn drive_turn(
     control: &Arc<RunControl>,
     config: &Config,
 ) -> Result<()> {
+    inner.require_trust(&session.workspace.path)?;
     let (client, session) = if session.native_ref.is_empty() {
         ((inner.connect)()?, session.clone())
     } else {
@@ -3921,6 +3960,8 @@ mod tests {
     mod session_mbt;
     #[cfg(unix)]
     mod steering;
+    #[cfg(unix)]
+    mod trust;
     mod workflow_mbt;
 
     use super::*;
@@ -5110,6 +5151,7 @@ mod tests {
             format!("hooks:\n  pre_tool: {}\n", hook.display()),
         )
         .unwrap();
+        crate::trust::trust_for_tests(workspace.path());
         let session = app.seed_session(workspace.path(), "sdk-session", SessionStatus::Idle);
 
         app.start_skill_run(&session.id, "gated work").unwrap();
@@ -5169,6 +5211,7 @@ mod tests {
             format!("hooks:\n  post_tool: {}\n", hook.display()),
         )
         .unwrap();
+        crate::trust::trust_for_tests(workspace.path());
         let session = app.seed_session(workspace.path(), "sdk-session", SessionStatus::Idle);
 
         app.start_skill_run(&session.id, "observed work").unwrap();
@@ -5340,6 +5383,7 @@ mod tests {
             "#!/bin/sh\nn=$(cat counter 2>/dev/null || echo 0)\necho $((n+1)) > counter\n[ \"$n\" -ge 1 ]\n",
         )
         .unwrap();
+        crate::trust::trust_for_tests(workspace.path());
         let session = app.seed_session(workspace.path(), "sdk-session", SessionStatus::Idle);
 
         app.start_skill_run(&session.id, "finish something")

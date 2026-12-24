@@ -73,6 +73,12 @@ impl Inner {
             .get(session_id)
             .map(|run| Arc::clone(&run.control));
         if let Some(control) = control {
+            // jcode can start another turn with an input that comes late.
+            let workspace = self.require_session(session_id)?.workspace.path;
+            if let Err(error) = self.require_trust(&workspace) {
+                self.return_inputs(session_id, InputQueue::take_waiting);
+                return Err(error);
+            }
             self.steer(session_id, &control);
             return Ok(());
         }
@@ -112,6 +118,14 @@ impl Inner {
         }) else {
             return;
         };
+        if self
+            .require_session(session_id)
+            .and_then(|session| self.require_trust(&session.workspace.path))
+            .is_err()
+        {
+            // They go out as the next turn, which says why it is refused.
+            return;
+        }
         while let Some((id, text)) = self.with_inputs(session_id, InputQueue::steer) {
             let text = expand_ultracode(&text);
             let sent =

@@ -83,11 +83,12 @@ pub fn run_subagent(
     model: Option<&str>,
     task: &str,
     slots: &SubagentSlots,
+    gate: &dyn Fn() -> Result<(), String>,
     parent_cancelled: &dyn Fn() -> bool,
 ) -> Result<SubagentOutcome, String> {
     slots.acquire(parent_cancelled)?;
     let _guard = SlotGuard(slots);
-    run_child(client, working_dir, model, task, parent_cancelled)
+    run_child(client, working_dir, model, task, gate, parent_cancelled)
 }
 
 /// The slot returns even when the child driver panics.
@@ -104,6 +105,7 @@ fn run_child(
     working_dir: Option<String>,
     model: Option<&str>,
     task: &str,
+    gate: &dyn Fn() -> Result<(), String>,
     parent_cancelled: &dyn Fn() -> bool,
 ) -> Result<SubagentOutcome, String> {
     run_child_session(
@@ -112,6 +114,7 @@ fn run_child(
         model,
         task,
         false,
+        gate,
         SUBAGENT_TIMEOUT,
         parent_cancelled,
         &|_| {},
@@ -132,6 +135,7 @@ pub(crate) fn run_child_session(
     model: Option<&str>,
     task: &str,
     read_only: bool,
+    gate: &dyn Fn() -> Result<(), String>,
     timeout: Duration,
     parent_cancelled: &dyn Fn() -> bool,
     observer: &(dyn Fn(ChildObservation) + Sync),
@@ -141,6 +145,7 @@ pub(crate) fn run_child_session(
         read_only,
         ..Default::default()
     };
+    gate()?;
     let child = client
         .create_session_with_options(options)
         .map_err(|e| format!("could not create the child session: {e}"))?;

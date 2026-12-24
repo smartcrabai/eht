@@ -837,6 +837,21 @@ mod tests {
     }
 
     #[test]
+    fn the_filter_line_draws_the_space_between_words() {
+        use ratatui::crossterm::event::KeyCode;
+
+        let mut model = model_with_session();
+        model.on_paste("/effort");
+        press(&mut model, KeyCode::Enter);
+        for c in "x high".chars() {
+            press(&mut model, KeyCode::Char(c));
+        }
+        let screen = rows(&snapshot(&model, 76, 24)).join("\n");
+        assert!(screen.contains("/effort · filter: x high"), "{screen}");
+        assert!(screen.contains("› xhigh"), "{screen}");
+    }
+
+    #[test]
     fn terminal_cursor_follows_the_text_in_the_focused_field() {
         let cursor = |model: &Model| {
             let mut terminal =

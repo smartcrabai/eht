@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Filter lists by several words
+
+- The filter of an argument list such as `/model` takes space-separated words, and a row must match all of them, so `opus 5-6` finds `claude-opus-5-6`.
+
 ### Sign in from the terminal UI
 
 - `/login` signs in without leaving the chat: pick a provider from a list, or name it with `/login <provider>`. The panel shows the sign-in URL and device code, and takes a pasted code or API key without drawing it. Ctrl+Y copies the URL, for SSH.

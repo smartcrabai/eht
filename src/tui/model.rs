@@ -2161,6 +2161,19 @@ mod tests {
         assert_eq!(model.input, "");
     }
 
+    #[test]
+    fn a_typed_or_pasted_space_separates_the_words_of_the_filter() {
+        let mut model = with_sessions(&[("a", "idle")]);
+        let request = loading(&mut model);
+        model.apply_event("tui.models", &models(request));
+        type_draft(&mut model, "a anthro");
+        assert_eq!(model.choices.as_ref().unwrap().filter, "a anthro");
+        assert_eq!(highlighted(&model), Some("claude-api:claude-a"));
+        model.on_paste(" zz");
+        assert_eq!(model.choices.as_ref().unwrap().filter, "a anthro zz");
+        assert_eq!(highlighted(&model), None);
+    }
+
     /// `cancelLoadingTest`
     #[test]
     fn a_reply_no_list_waits_for_is_dropped() {

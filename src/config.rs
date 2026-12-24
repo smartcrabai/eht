@@ -151,6 +151,8 @@ pub struct VisibilityConfig {
 
 impl Config {
     /// Field-wise merge: every value set in `over` replaces the one in `self`.
+    /// A field that turns a check on belongs in folder trust too
+    /// (`trust::weakened`), or a Workspace could turn it off unasked.
     #[must_use]
     pub fn merge(self, over: Self) -> Self {
         let visibility = over.ui.visibility;
@@ -315,16 +317,25 @@ fn parse_problem(error: &serde_saphyr::Error) -> String {
     }
 }
 
+/// The user config alone; empty without a config directory.
+///
+/// # Errors
+///
+/// As [`load_file`].
+pub(crate) fn load_user(user_dir: Option<&Path>) -> Result<Config> {
+    match user_dir {
+        Some(dir) => load_file(&dir.join(CONFIG_FILE)),
+        None => Ok(Config::default()),
+    }
+}
+
 /// The user config merged with an optional Workspace config.
 ///
 /// # Errors
 ///
 /// Returns the first error from [`load_file`].
 pub fn load(user_dir: Option<&Path>, workspace: Option<&Path>) -> Result<Config> {
-    let user = match user_dir {
-        Some(dir) => load_file(&dir.join(CONFIG_FILE))?,
-        None => Config::default(),
-    };
+    let user = load_user(user_dir)?;
     let Some(workspace) = workspace else {
         return Ok(user);
     };

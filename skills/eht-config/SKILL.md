@@ -16,6 +16,7 @@ EHT is a terminal UI for the jcode coding agent. It is configured with YAML file
 - Both files and every field are optional. A missing or empty file changes nothing.
 - A workspace value replaces the user value field by field. Lists are replaced, never concatenated.
 - An omitted field, or one with no value (`default:`), inherits. An empty list (`[]`) is a value: it turns off the user's `hooks.*`, `modes.finish` or `routing.candidates` for that workspace.
+- When a workspace file turns off a check of the user file (a hook, a finish command, a longer `hooks.pre_tool_timeout_ms`, `modes.grilling`, `modes.quint`, `modes.alloy` or a `plangoal` default), EHT asks the user to approve the folder first.
 
 ## Rules when writing a config
 

@@ -681,17 +681,16 @@ impl Inner {
         Ok(config.modes.default.unwrap_or_default())
     }
 
-    /// The user's config under the folder's own one. Fails for a folder whose
-    /// commands are not approved (ADR-0029), so this is also the check before
-    /// a turn or a session starts.
+    /// The user's config under the folder's own one. Fails for a folder that is
+    /// not approved (ADR-0029), so this is also the check before a turn or a
+    /// session starts.
     fn load_config(&self, workspace: &std::path::Path) -> Result<Config> {
-        let folder = crate::trust::require_config(&self.state_root, workspace)?;
-        Ok(config::load(self.config_dir.as_deref(), None)?.merge(folder))
+        crate::trust::require_config(&self.state_root, self.config_dir.as_deref(), workspace)
     }
 
     /// The check on paths that need no config.
     fn require_trust(&self, workspace: &std::path::Path) -> Result<()> {
-        crate::trust::require(&self.state_root, workspace)
+        crate::trust::require(&self.state_root, self.config_dir.as_deref(), workspace)
     }
 
     /// The running turn's config, else the files as they are now. Never a
@@ -1082,8 +1081,12 @@ impl Inner {
         workspace: &std::path::Path,
     ) -> impl Fn() -> Result<(), String> + Send + Sync + use<> {
         let state_root = self.state_root.clone();
+        let config_dir = self.config_dir.clone();
         let workspace = workspace.to_path_buf();
-        move || crate::trust::require(&state_root, &workspace).map_err(|error| format!("{error:#}"))
+        move || {
+            crate::trust::require(&state_root, config_dir.as_deref(), &workspace)
+                .map_err(|error| format!("{error:#}"))
+        }
     }
 
     /// Run the engine to completion on the calling thread; the report is

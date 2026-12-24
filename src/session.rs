@@ -171,6 +171,7 @@ impl SessionStore {
             fast_mode: false,
             reasoning_effort: None,
             unsent: Some(true),
+            runtime_model: None,
         };
         {
             let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
@@ -237,6 +238,17 @@ impl SessionStore {
     pub fn set_model(&self, session_id: &str, model: Option<String>) -> Result<Session> {
         self.mutate(session_id, move |session| session.model = model)
     }
+    /// Remember the runtime's model of a Session without one of its own.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unknown id, or when the index cannot be written.
+    pub fn set_runtime_model(&self, session_id: &str, model: String) -> Result<Session> {
+        self.mutate(session_id, move |session| {
+            session.runtime_model = Some(model);
+        })
+    }
+
     /// Persist Fast-mode and reasoning-effort preferences atomically.
     ///
     /// The app layer rejects Fast mode when called through the SDK; this

@@ -151,6 +151,10 @@ pub struct Session {
     /// before this was recorded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub unsent: Option<bool>,
+    /// For a Session without a `model`: the runtime's model from before the
+    /// first fallback switch, set again when a turn starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub runtime_model: Option<String>,
 }
 
 /// CONTEXT.md: Visibility Mode per output category.

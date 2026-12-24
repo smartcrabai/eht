@@ -100,6 +100,8 @@ pub enum EntryKind {
     Card,
     Tool,
     Failure,
+    /// A warning that is not a failure of the turn, such as a model switch.
+    Notice,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -254,6 +256,8 @@ pub(crate) struct RuntimeView {
     pub effort: Option<String>,
     #[serde(rename = "planMode")]
     pub plan_mode: Option<bool>,
+    /// Said beside the model in the footer.
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -839,7 +843,9 @@ impl Model {
                 self.revision += 1;
             }
         } else if let Some(text) = payload["text"].as_str() {
-            if payload["error"] == true {
+            if payload["notice"] == true {
+                self.push(session_ref, EntryKind::Notice, text);
+            } else if payload["error"] == true {
                 self.push(session_ref, EntryKind::Failure, text);
             } else if let Ok(category) = VisibilityCategory::deserialize(&payload["category"]) {
                 self.push(session_ref, EntryKind::Output(category), text);

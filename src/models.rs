@@ -178,6 +178,41 @@ fn openrouter_id(model: &str) -> String {
     }
 }
 
+/// The route the runtime is on: `model` on the login `auth_method` names.
+fn current_route<'a>(
+    routes: &'a [ModelRouteInfo],
+    model: &str,
+    auth_method: Option<&str>,
+) -> Option<&'a ModelRouteInfo> {
+    let serves = |route: &&ModelRouteInfo| route.available && route.model == model;
+    routes
+        .iter()
+        .filter(serves)
+        .find(|route| {
+            auth_method.is_some_and(|auth| route.api_method.contains("oauth") == (auth == "oauth"))
+        })
+        .or_else(|| routes.iter().find(serves))
+}
+
+/// `model` as `/model` names it on the login in use.
+#[must_use]
+pub(crate) fn current_spec(
+    routes: &[ModelRouteInfo],
+    model: &str,
+    auth_method: Option<&str>,
+) -> String {
+    current_route(routes, model, auth_method).map_or_else(|| model.to_string(), spec)
+}
+
+/// The `eht login` id of the login in use, if it has one.
+pub(crate) fn login_of<'a>(
+    routes: &'a [ModelRouteInfo],
+    model: &str,
+    auth_method: Option<&str>,
+) -> Option<&'a str> {
+    current_route(routes, model, auth_method).and_then(login_id)
+}
+
 /// The models to offer, with at most one marked as current: `chosen` is the
 /// Session's own model, `runtime_model` and `auth_method` what jcode reports.
 #[must_use]

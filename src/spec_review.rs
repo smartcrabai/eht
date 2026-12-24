@@ -69,7 +69,7 @@ impl SpecLanguage {
     }
 }
 
-fn sha256_hex(bytes: &[u8]) -> String {
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
         .fold(String::new(), |mut out, b| {
@@ -159,19 +159,16 @@ pub(crate) fn run_bounded(mut command: Command, timeout: Duration) -> Result<Out
         .spawn()
         .map_err(|e| format!("could not spawn {}: {e}", command.get_program().display()))?;
     let start = Instant::now();
-    let mut stdout = Vec::new();
-    let mut stderr = Vec::new();
+    // Read while the child runs: it blocks on a full pipe.
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
     loop {
         if let Some(status) = child
             .try_wait()
             .map_err(|e| format!("could not poll the child: {e}"))?
         {
-            if let Some(mut out) = child.stdout.take() {
-                let _ = out.read_to_end(&mut stdout);
-            }
-            if let Some(mut err) = child.stderr.take() {
-                let _ = err.read_to_end(&mut stderr);
-            }
+            let stdout = stdout.join().unwrap_or_default();
+            let stderr = stderr.join().unwrap_or_default();
             return Ok(Outcome {
                 exit: status.code(),
                 stdout: String::from_utf8_lossy(&stdout)
@@ -197,6 +194,16 @@ pub(crate) fn run_bounded(mut command: Command, timeout: Duration) -> Result<Out
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+fn drain(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        if let Some(mut pipe) = pipe {
+            let _ = pipe.read_to_end(&mut bytes);
+        }
+        bytes
+    })
 }
 
 struct Scratch(PathBuf);
@@ -587,6 +594,18 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     use super::*;
+
+    #[test]
+    fn a_command_with_a_lot_of_output_does_not_block() {
+        let mut command = Command::new("sh");
+        command
+            .arg("-c")
+            .arg("head -c 300000 /dev/zero | tr '\\0' x; head -c 300000 /dev/zero | tr '\\0' y >&2; exit 3");
+        let outcome = run_bounded(command, Duration::from_secs(20)).unwrap();
+        assert!(!outcome.timed_out);
+        assert_eq!(outcome.exit, Some(3));
+        assert!(outcome.stdout.starts_with('x') && outcome.stderr.starts_with('y'));
+    }
 
     #[test]
     fn self_contained_rejects_imports_but_not_comments_or_strings() {

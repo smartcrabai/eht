@@ -91,6 +91,11 @@ pub struct FakeHarnessState {
     /// Test hook: fail `get_runtime_info`, and with it the model list.
     pub refuse_runtime_info: bool,
     turn: Option<turns::HeldTurn>,
+    /// Test hook: keep every turn open until told to end it, instead of
+    /// answering by the prompt's text.
+    pub hold_every_turn: bool,
+    /// Questions asked in held turns, to number their calls.
+    calls: usize,
     /// Like jcode, forget a session without a message once no connection is
     /// attached to it. jcode waits 30 s first; this harness does not.
     pub forgets_unsent: bool,
@@ -500,8 +505,15 @@ impl FakeHarness {
                                     let mut state = lock(&server_state);
                                     state.sent_sessions.push(session_id.clone());
                                     state.delivered.push(content.clone());
-                                    if matches!(content.as_str(), "hold" | "permission") {
+                                    if state.hold_every_turn
+                                        || matches!(content.as_str(), "hold" | "permission")
+                                    {
                                         state.hold(&session_id, &writer);
+                                    }
+                                    if state.hold_every_turn {
+                                        drop(state);
+                                        reply(&mut *lock(&writer), frame.id, ApiEvent::Ok);
+                                        continue;
                                     }
                                 }
                                 match content.as_str() {
@@ -799,6 +811,9 @@ impl FakeHarness {
                                     error.clone(),
                                 ));
                                 reply(&mut *lock(&writer), frame.id, ApiEvent::Ok);
+                                if lock(&server_state).hold_every_turn {
+                                    continue;
+                                }
                                 api::write_frame(
                                     &mut *lock(&writer),
                                     &ServerFrame::event(ApiEvent::ToolDone {
@@ -836,6 +851,9 @@ impl FakeHarness {
                                 let ignore_reply = {
                                     let mut state = lock(&server_state);
                                     state.cancel_count += 1;
+                                    if state.race == Some(Race::AskBeforeCancel) {
+                                        state.ask_question("one more?");
+                                    }
                                     state.turn = None;
                                     state.ignore_cancel_reply
                                 };

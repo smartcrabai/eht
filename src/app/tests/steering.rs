@@ -31,6 +31,13 @@ impl Screen {
             Arc::clone(&sink) as Arc<dyn EventSink>,
             fake.client(),
         ));
+        let mut screen = Self::on(app, sink, fake);
+        screen.enter(prompt);
+        screen
+    }
+
+    /// An idle Session.
+    pub(super) fn on(app: Arc<EhtApp>, sink: Arc<Recorder>, fake: FakeHarness) -> Self {
         let workspace = tempfile::tempdir().unwrap();
         app.seed_session(workspace.path(), "sdk-session", SessionStatus::Idle);
         app.inner.emit_sessions();
@@ -43,7 +50,6 @@ impl Screen {
             _workspace: workspace,
         };
         screen.sync();
-        screen.enter(prompt);
         screen
     }
 
@@ -60,6 +66,8 @@ impl Screen {
         loop {
             self.sync();
             if done(self) {
+                // `done` may have seen what the events are yet to tell.
+                self.sync();
                 return;
             }
             assert!(Instant::now() < deadline, "still:\n{}", self.rows());
@@ -105,7 +113,7 @@ impl Screen {
     }
 
     /// Carry out an action on this thread; a failure becomes a notice.
-    fn act(&mut self, action: Action) {
+    pub(super) fn act(&mut self, action: Action) {
         crate::tui::accept(&self.app, &action);
         if let Err(error) = crate::tui::execute(&self.app, action) {
             self.model.notice = Some(error.to_string());
@@ -126,11 +134,23 @@ impl Screen {
             && lock(&self.app.inner.runs).is_empty()
     }
 
-    fn delivered(&self) -> Vec<String> {
+    pub(super) fn delivered(&self) -> Vec<String> {
         lock(&self.fake.state).delivered.clone()
     }
 
-    fn prompts(&self) -> Vec<String> {
+    /// Soft interrupts that wait in the daemon.
+    pub(super) fn held(&self) -> Vec<String> {
+        let state = lock(&self.fake.state);
+        state.held.iter().map(|(_, text)| text.clone()).collect()
+    }
+
+    /// Accepted inputs that wait in the app.
+    pub(super) fn app_inputs(&self) -> Vec<String> {
+        let inputs = lock(&self.app.inner.inputs);
+        inputs.values().flat_map(InputQueue::texts).collect()
+    }
+
+    pub(super) fn prompts(&self) -> Vec<String> {
         let transcript = self.model.transcript("sdk-session").iter();
         transcript
             .filter(|entry| entry.kind == EntryKind::Prompt)

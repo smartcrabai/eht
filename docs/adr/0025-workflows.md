@@ -19,8 +19,11 @@ Caps: concurrency 16 by default (`EHT_WORKFLOW_CONCURRENCY`, clamped 1..256),
 warning. Approval is a question with Yes / Yes, don't ask again (remembered
 per workflow name for the process lifetime) / View script (published to the
 browser page) / No. Resume: `.eht/state/<session>/workflow-<name>.jsonl`
-records each completed agent by position and prompt; a rerun replays matching
-results and re-executes everything after the first mismatch. Named workflows
+records each agent that answered, by position and by the prompts up to and
+including its own; a rerun replays matching results and re-executes everything
+after the first mismatch. Stopped and failed agents are not recorded, so they
+run again, and replays count neither as dispatched nor towards the call cap.
+Named workflows
 load from `.eht/workflows/`, then `~/.config/eht/workflows/`, then built-ins —
 `deep-research` is embedded. The `ultracode` magic word in a user prompt adds
 the orchestration preamble. Agents ride the subagent machinery (same model
@@ -29,8 +32,8 @@ fallback), so child sessions cannot nest workflows.
 The `/workflows` view mirrors Claude Code's: the run list stops a run with
 `x` without opening it; drilling goes run → phase → agents → detail with
 Enter/→ and Esc/←; `j`/`k` scroll the detail, Enter expands it; `f` cycles
-the status filter; `p` pauses a running run (no new dispatches; in-flight
-agents finish), resumes a paused one, and re-runs a stopped or failed one
+the status filter; `p` pauses a running run (no new agents start, also not
+those waiting for a slot; in-flight agents finish), resumes a paused one, and re-runs a stopped or failed one
 through the resume ledger; `x` stops the selected agent or the whole run;
 `r` restarts the selected agent without consuming its retry budget; `s`
 saves the script as a loadable workflow file in `.eht/workflows/`. A
@@ -52,4 +55,6 @@ reset-aware waiting (tests shrink the probe through
 `WorkflowLimits::usage_probe`); the stagger hold cap is five seconds
 because Claude Code's own cap is undocumented; plugin distribution reads
 the directory layout only, without a plugin manifest or marketplace.
-`workflow.qnt` pins the caps.
+`tests/formal/workflow.qnt` models the caps, the controls, and the ledger, and
+CI replays its traces against `src/workflow.rs` (`npm run mbt` in
+`tests/formal`).

@@ -89,7 +89,8 @@ turn ends. When a turn finishes, input still pending is the prompt of the next
 turn. On an interrupt or an error it returns to the composer, in order and
 before the draft. EHT first withdraws it from the daemon by id, so every
 accepted input is in exactly one of pending, delivered, or returned
-(`tests/formal/tui_session.qnt`). If the daemon cannot say whether it used an
+(`tests/formal/tui_session.qnt`; CI replays its traces with real key presses
+against the app and a fake daemon). If the daemon cannot say whether it used an
 input, EHT returns it, because the user can still delete it.
 
 Permission requests of the daemon are questions with the fixed options Allow,

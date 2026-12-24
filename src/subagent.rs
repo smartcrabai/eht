@@ -79,6 +79,7 @@ pub struct SubagentOutcome {
 ///
 /// Returns an error for SDK failures and the slot wait; a cancelled or
 /// timed-out child is an outcome, not an error.
+#[expect(clippy::too_many_arguments, reason = "the parts of one child run")]
 pub fn run_subagent(
     client: &JcodeClient,
     working_dir: Option<String>,
@@ -86,11 +87,20 @@ pub fn run_subagent(
     effort: Option<ReasoningEffort>,
     task: &str,
     slots: &SubagentSlots,
+    gate: &dyn Fn() -> Result<(), String>,
     parent_cancelled: &dyn Fn() -> bool,
 ) -> Result<SubagentOutcome, String> {
     slots.acquire(parent_cancelled)?;
     let _guard = SlotGuard(slots);
-    run_child(client, working_dir, model, effort, task, parent_cancelled)
+    run_child(
+        client,
+        working_dir,
+        model,
+        effort,
+        task,
+        gate,
+        parent_cancelled,
+    )
 }
 
 /// The slot returns even when the child driver panics.
@@ -108,6 +118,7 @@ fn run_child(
     model: Option<&str>,
     effort: Option<ReasoningEffort>,
     task: &str,
+    gate: &dyn Fn() -> Result<(), String>,
     parent_cancelled: &dyn Fn() -> bool,
 ) -> Result<SubagentOutcome, String> {
     run_child_session(
@@ -117,6 +128,7 @@ fn run_child(
         effort,
         task,
         false,
+        gate,
         SUBAGENT_TIMEOUT,
         parent_cancelled,
         &|_| {},
@@ -138,6 +150,7 @@ pub(crate) fn run_child_session(
     effort: Option<ReasoningEffort>,
     task: &str,
     read_only: bool,
+    gate: &dyn Fn() -> Result<(), String>,
     timeout: Duration,
     parent_cancelled: &dyn Fn() -> bool,
     observer: &(dyn Fn(ChildObservation) + Sync),
@@ -147,6 +160,7 @@ pub(crate) fn run_child_session(
         read_only,
         ..Default::default()
     };
+    gate()?;
     let child = client
         .create_session_with_options(options)
         .map_err(|e| format!("could not create the child session: {e}"))?;

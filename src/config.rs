@@ -247,10 +247,19 @@ pub fn load_file(path: &Path) -> Result<Config> {
             return Err(anyhow::Error::new(err).context(format!("reading {}", path.display())));
         }
     };
+    parse(path, &raw)
+}
+
+/// [`load_file`] for content already read.
+///
+/// # Errors
+///
+/// As [`load_file`].
+pub(crate) fn parse(path: &Path, raw: &str) -> Result<Config> {
     if raw.trim().is_empty() {
         return Ok(Config::default());
     }
-    serde_saphyr::from_str(&raw).map_err(|error| {
+    serde_saphyr::from_str(raw).map_err(|error| {
         anyhow::anyhow!(
             "invalid config {}: {}",
             path.display(),

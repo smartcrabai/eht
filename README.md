@@ -40,6 +40,26 @@ selected with `EHT_JCODE_BINARY`; EHT does not bundle it. `eht logout` needs
 Rust stable (selected by `rust-toolchain.toml`) is required only when building
 from source.
 
+## Folder trust
+
+A repository can carry commands: MCP servers in `.jcode/mcp.json`, `.mcp.json`
+or `.claude/mcp.json`, which jcode starts without asking
+([jcode#1176](https://github.com/1jehuang/jcode/issues/1176)), and hook and
+finish commands in `.eht/config.yaml`. Before EHT opens a folder that has any,
+it lists each command or URL, the file it comes from, the names of its env
+variables and headers, and the `${VAR}`s it reads, then asks `[y/N]`.
+
+- Only `y` or `yes` opens the folder. Anything else, or a run without a
+  terminal, exits without starting anything.
+- The approval is kept in `$XDG_STATE_HOME/eht/trust.json` for this path and
+  this content. Any change to one of the four files asks again. While EHT is
+  running, a changed folder gets no new session or turn: quit and run
+  `eht <dir>` to review it. `/open` refuses an unapproved folder the same way.
+- You approve the command lines, not the programs and scripts they run. Read
+  those too.
+- Plain `jcode` does not ask. See [ADR-0029](docs/adr/0029-folder-trust.md)
+  for the other limits.
+
 ## SDK integration
 
 EHT drives turns through the official Rust SDK and the user's shared jcode

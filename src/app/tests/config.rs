@@ -8,6 +8,7 @@ const BROKEN: &str = "hooks:\n  pre_tool: ./gate.sh\n  oops: 1\n";
 fn write_config(workspace: &std::path::Path, body: &str) {
     std::fs::create_dir_all(workspace.join(".eht")).unwrap();
     std::fs::write(workspace.join(".eht/config.yaml"), body).unwrap();
+    crate::trust::trust_for_tests(workspace);
 }
 
 struct Fixture {

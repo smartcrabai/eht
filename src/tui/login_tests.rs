@@ -569,6 +569,9 @@ fn a_key_typed_as_an_argument_is_not_repeated_or_remembered() {
                 format!("/Login {KEY}"),
                 format!("/logn {KEY}"),
                 format!("/logni {KEY}"),
+                format!("/lgoin {KEY}"),
+                format!("/sginin {KEY}"),
+                format!("/sginin openai-api {KEY}"),
                 format!("/logout {KEY}"),
                 format!("/auth {KEY}"),
                 format!("  /login   {KEY}  "),
@@ -583,6 +586,10 @@ fn a_key_typed_as_an_argument_is_not_repeated_or_remembered() {
                 "{}",
                 tui.chat()
             );
+            for unknown in ["/lgoin", "/sginin"] {
+                let report = format!("Unknown command {unknown} · /help");
+                assert!(tui.chat().contains(&report), "{}", tui.chat());
+            }
             assert_eq!(tui.saved_keys(), Vec::<String>::new());
             assert_eq!(tui.logouts(), Vec::<Vec<String>>::new());
 

@@ -34,9 +34,10 @@ The shape follows jcode's TUI (`/login` picker, `/login <provider>`,
 
 - jcode takes the next composer submission as the code or key and masks it.
   EHT has its own hidden field and keeps the composer out of reach while a login
-  is open, so a secret cannot enter the composer, its history or a prompt. A
-  command whose argument is not a known provider is neither repeated nor kept
-  in history.
+  is open, so a secret cannot enter the composer, its history or a prompt. An
+  auth command whose argument it does not know is neither repeated nor kept in
+  history. An unknown command, which may be a mistyped `/login`, is reported
+  without its arguments and, if it has any, not kept in history.
 - Cancel is Esc or Ctrl+C, as for EHT's other lists, not a `/cancel` command,
   and it never interrupts the turn.
 - Replacing or removing a login asks `[y/N]`, as `eht login` does.

@@ -1836,7 +1836,14 @@ impl Model {
                 Some(Action::SetVisibility(category, mode))
             }
             _ => {
-                self.notice = Some(format!("Unknown command /{command} · /help"));
+                // A mistyped `/login` may carry a key: an unknown command
+                // is named without its arguments.
+                let shown = if login::is_command(name) {
+                    command
+                } else {
+                    name
+                };
+                self.notice = Some(format!("Unknown command /{shown} · /help"));
                 None
             }
         }

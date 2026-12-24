@@ -8,7 +8,7 @@
 use jcode_sdk::{LoginMethod, LoginProvider};
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 
-use super::{Action, EntryKind, Focus, Model};
+use super::{Action, COMMANDS, EntryKind, Focus, Model};
 use crate::auth::{self, Edit, Secret, Wait};
 use crate::jcode::ProviderStatus;
 use crate::models::Choice;
@@ -187,31 +187,33 @@ impl Panel {
     }
 }
 
-/// Whether `line` may be kept in the composer's history: an auth command only
-/// when every argument is one it knows, so that a mistyped key is not.
+/// Whether `line` may be kept in the composer's history. A key may follow a
+/// mistyped command, so an unknown one is kept only without arguments, and an
+/// auth command only when every argument is one it knows.
 pub(super) fn may_remember(line: &str) -> bool {
     let Some(command) = line.trim().strip_prefix('/') else {
         return true;
     };
     let mut words = command.split_whitespace();
     let name = words.next().unwrap_or_default();
-    if !is_auth_command(name) {
-        return true;
-    }
     let rest = words.collect::<Vec<_>>().join(" ");
+    if !is_auth_command(name) {
+        return rest.is_empty() || is_command(name);
+    }
     let known = || auth::auth_client().resolve_provider(&rest).is_some();
     match name {
-        "login" | "logout" => rest.is_empty() || known(),
         "auth" => rest.is_empty() || rest == "status",
-        _ => rest.is_empty(),
+        _ => rest.is_empty() || known(),
     }
 }
 
-/// Whether a command's first word is, or looks like a typo of, an auth
-/// command: its arguments are never repeated.
+/// Whether `name` is a command the composer knows.
+pub(super) fn is_command(name: &str) -> bool {
+    name == "q" || COMMANDS.iter().any(|(command, ..)| *command == name)
+}
+
 pub(super) fn is_auth_command(name: &str) -> bool {
-    let name = name.to_ascii_lowercase();
-    name.starts_with("lo") || name.starts_with("au")
+    matches!(name, "login" | "logout" | "auth")
 }
 
 impl Model {
@@ -261,7 +263,7 @@ impl Model {
                 }
             },
             "logout" => self.begin_logout(&input),
-            // Not echoed: a key may follow a mistyped command.
+            // Not echoed: what follows may be a key.
             _ => {
                 self.notice = Some(
                     "Usage: /login [provider] · /logout [provider] · /auth · /help".to_string(),

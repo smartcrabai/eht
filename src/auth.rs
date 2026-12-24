@@ -667,6 +667,13 @@ pub(crate) fn remove_credential(id: &str, say: &mut dyn FnMut(String)) -> Result
     Ok(())
 }
 
+/// Where jcode keeps its config and logins.
+pub(crate) fn jcode_home() -> Option<PathBuf> {
+    std::env::var_os("JCODE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| home::home_dir().map(|home| home.join(".jcode")))
+}
+
 /// jcode copies a credential file to `.bak` before rewriting it, so removed
 /// OAuth tokens stay in the copy. Only report it: the file is jcode's.
 fn leftover_backup(id: &str) -> Option<String> {
@@ -675,10 +682,7 @@ fn leftover_backup(id: &str) -> Option<String> {
         "claude" => "auth.bak",
         _ => return None,
     };
-    let jcode_home = std::env::var_os("JCODE_HOME")
-        .map(PathBuf::from)
-        .or_else(|| home::home_dir().map(|home| home.join(".jcode")));
-    let path = jcode_home
+    let path = jcode_home()
         .map(|dir| dir.join(name))
         .filter(|path| path.exists())?;
     Some(format!(

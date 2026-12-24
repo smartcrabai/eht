@@ -253,7 +253,7 @@ fn a_session_without_a_model_leaves_the_plan_model_after_planning() {
 }
 
 #[test]
-fn a_subagent_takes_its_specs_effort_not_the_parents_choice() {
+fn a_subagent_takes_its_specs_effort_and_nothing_else() {
     for (config, expected) in [
         (
             "models:\n  default: a:low\n  subagent: s:minimal\n",
@@ -262,7 +262,7 @@ fn a_subagent_takes_its_specs_effort_not_the_parents_choice() {
         ("models:\n  default: a:low\n", on("a", "low")),
         (
             "models:\n  default: a\n  subagent: s\n  reasoning_effort: high\n",
-            on("s", "high"),
+            on("s", ""),
         ),
     ] {
         let f = fixture(config);
@@ -292,7 +292,7 @@ fn a_workflow_agent_takes_the_effort_of_the_spec_it_names() {
         .workflow_context(&run, f.workspace.path(), &f.session.id, &config);
     for (spec, expected) in [
         (Some("w:xhigh"), on("w", "xhigh")),
-        (Some("w"), on("w", "high")),
+        (Some("w"), on("w", "")),
         (None, on("s", "low")),
     ] {
         let spec = spec.map(|spec| crate::models::ModelSpec::parse(spec).unwrap());
@@ -322,5 +322,55 @@ fn the_advisor_takes_its_specs_effort() {
         "content",
     );
     assert_eq!(f.messages_after(before), [on("v", "xhigh")]);
+    f.app.shutdown();
+}
+
+#[test]
+fn a_child_without_a_suffix_sets_no_effort() {
+    // The config's effort and the parent's choice are not the child's.
+    for subagent in ["  subagent: s\n", ""] {
+        let f = fixture(&format!(
+            "models:\n  default: a\n{subagent}  advisor: v\n  reasoning_effort: high\n"
+        ));
+        f.effort(ReasoningEffort::Max);
+        f.app.inner.run_subagent_task(&f.session.id, "t").unwrap();
+        f.app.inner.advisor_opinion(
+            &f.session.id,
+            f.workspace.path(),
+            "ref",
+            "a plan",
+            "content",
+        );
+        let config = f.app.inner.load_config(f.workspace.path()).unwrap();
+        let run = crate::workflow::WorkflowRun::new(
+            "run".into(),
+            "t".into(),
+            String::new(),
+            json!({}),
+            f.workspace.path().to_path_buf(),
+            f.session.id.clone(),
+        );
+        let context =
+            f.app
+                .inner
+                .workflow_context(&run, f.workspace.path(), &f.session.id, &config);
+        (context.run_agent)("task", None, Duration::from_secs(30), &|| false, &|_| {}).unwrap();
+        assert_eq!(lock(&f.fake.state).messages.len(), 3);
+        assert_eq!(lock(&f.fake.state).efforts_set, Vec::<String>::new());
+        f.app.shutdown();
+    }
+}
+
+#[test]
+fn a_profile_of_the_jcode_config_is_a_model_prefix() {
+    // The jcode home of the tests; no other test uses this profile name.
+    let home = crate::dirs::test_state_root().join("jcode-home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("config.toml"), "[providers.eht-test-proxy]\n").unwrap();
+    let f = fixture("models:\n  default: eht-test-proxy:qwen\n");
+    assert_eq!(f.turn(), [on("eht-test-proxy:qwen", "")]);
+    f.model("eht-test-proxy:other");
+    assert_eq!(f.turn(), [on("eht-test-proxy:other", "")]);
+    assert!(f.app.set_model(&f.session.id, "opus:hgih").is_err());
     f.app.shutdown();
 }

@@ -4,6 +4,10 @@
 //! routes of the runtime info. A route's `available` only says that some
 //! credential exists, so `jcode auth status` also has to accept its login.
 
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::de::IgnoredAny;
 use serde::de::value::{Error as ValueError, MapAccessDeserializer, StrDeserializer};
 use serde::{Deserialize, Serialize};
 
@@ -31,6 +35,7 @@ pub struct Choice {
 const CONNECTIONS: &[&str] = &[
     "302ai",
     "alibaba-coding-plan",
+    "anthropic",
     "anthropic-api",
     "antigravity",
     "azure",
@@ -106,6 +111,36 @@ pub fn model_name(spec: &str) -> &str {
     }
 }
 
+#[cfg(not(test))]
+fn jcode_config() -> Option<PathBuf> {
+    Some(crate::auth::jcode_home()?.join("config.toml"))
+}
+
+/// Tests never read the user's home.
+#[cfg(test)]
+#[expect(clippy::unnecessary_wraps, reason = "the shape of the real one")]
+fn jcode_config() -> Option<PathBuf> {
+    Some(crate::dirs::test_state_root().join("jcode-home/config.toml"))
+}
+
+/// Whether the jcode config at `path` has a `[providers.<name>]` table. A file
+/// that is missing, unreadable or invalid has none. Only the names are read,
+/// and no error is kept: the file can hold API keys.
+fn has_profile(path: &Path, name: &str) -> bool {
+    #[derive(Deserialize)]
+    #[expect(clippy::zero_sized_map_values, reason = "no value is ever kept")]
+    struct JcodeConfig {
+        #[serde(default)]
+        providers: BTreeMap<String, IgnoredAny>,
+    }
+    // Reading a pipe would wait for a writer.
+    path.is_file()
+        && std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| toml::from_str::<JcodeConfig>(&raw).ok())
+            .is_some_and(|config| config.providers.contains_key(name))
+}
+
 /// No quotes or backticks: `config::parse_problem` cuts a message at them.
 const NOT_AN_EFFORT: &str = "model suffix is not a reasoning effort, expected one of \
     none, minimal, low, medium, high, xhigh, max. If the colon is part of the model id, \
@@ -128,12 +163,25 @@ impl ModelSpec {
     /// Returns an error when the text after the last `:` is neither an effort
     /// nor plausibly a part of the id.
     pub fn parse(spec: &str) -> Result<Self, &'static str> {
+        Self::parse_with(spec, |name| {
+            jcode_config().is_some_and(|path| has_profile(&path, name))
+        })
+    }
+
+    /// [`ModelSpec::parse`], told which names are jcode provider profiles.
+    fn parse_with(spec: &str, is_profile: impl Fn(&str) -> bool) -> Result<Self, &'static str> {
         let verbatim = || Self {
             model: spec.to_string(),
             effort: None,
         };
-        // A connection prefix is part of the id, not a suffix.
-        let rest = model_name(spec);
+        // A connection or profile prefix is part of the id, not a suffix.
+        let mut rest = model_name(spec);
+        if rest == spec
+            && let Some((prefix, model)) = spec.split_once(':')
+            && is_profile(prefix.trim())
+        {
+            rest = model;
+        }
         let Some((head, tail)) = rest.rsplit_once(':') else {
             return Ok(verbatim());
         };
@@ -146,15 +194,7 @@ impl ModelSpec {
                 effort: Some(effort),
             });
         }
-        // A named OpenAI-compatible profile is the user's own word, so no list
-        // has it. A model id nearly always carries a version or a vendor.
-        let profile = rest == spec
-            && !head.contains(|c: char| c.is_ascii_digit() || matches!(c, '.' | '/' | ':'));
-        if profile
-            || spec.contains('/')
-            || tail.contains(|c: char| c.is_ascii_digit())
-            || tail == "latest"
-        {
+        if spec.contains('/') || tail.contains(|c: char| c.is_ascii_digit()) || tail == "latest" {
             Ok(verbatim())
         } else {
             Err(NOT_AN_EFFORT)
@@ -380,6 +420,7 @@ pub fn choices(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -512,7 +553,10 @@ mod tests {
             ("antigravity:gemini-a", Some("antigravity:gemini-a"), None),
             ("anthropic/claude-a", Some("anthropic/claude-a"), None),
             ("openai/o3@Azure", Some("openai/o3@Azure"), None),
-            ("profile:model", Some("profile:model"), None),
+            ("anthropic:claude-a", Some("anthropic:claude-a"), None),
+            ("profile:model", None, None),
+            ("opus:hgih", None, None),
+            ("sonnet:HIGH", None, None),
             ("my-proxy:model:low", Some("my-proxy:model"), Some(Low)),
             (
                 "bedrock:us.anthropic.claude-a-v1:0",
@@ -541,6 +585,58 @@ mod tests {
     }
 
     #[test]
+    fn a_configured_profile_prefix_is_part_of_the_id() {
+        use ReasoningEffort::Low;
+        // (spec, id and effort with the profile, id and effort without it).
+        type Read = Option<(&'static str, Option<ReasoningEffort>)>;
+        let cases: [(&str, Read, Read); 6] = [
+            ("my-proxy:qwen", Some(("my-proxy:qwen", None)), None),
+            (
+                "my-proxy:qwen:low",
+                Some(("my-proxy:qwen", Some(Low))),
+                Some(("my-proxy:qwen", Some(Low))),
+            ),
+            ("my-proxy:qwen:hgih", None, None),
+            (
+                "my-proxy:low",
+                Some(("my-proxy:low", None)),
+                Some(("my-proxy", Some(Low))),
+            ),
+            ("other:qwen", None, None),
+            ("opus:hgih", None, None),
+        ];
+        for (spec, with, without) in cases {
+            for (profile, expected) in [("my-proxy", with), ("", without)] {
+                let read = ModelSpec::parse_with(spec, |name| name == profile).ok();
+                assert_eq!(
+                    read.as_ref().map(|read| (read.model.as_str(), read.effort)),
+                    expected,
+                    "{spec} {profile:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn profile_names_come_from_the_jcode_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        assert!(!has_profile(&path, "my-proxy"));
+        std::fs::write(
+            &path,
+            "[provider]\ndefault_model = \"m\"\n\n[providers.my-proxy]\napi_key = \"k\"\n\
+             [providers.\"two.words\"]\n",
+        )
+        .unwrap();
+        for (name, known) in [("my-proxy", true), ("two.words", true), ("provider", false)] {
+            assert_eq!(has_profile(&path, name), known, "{name}");
+        }
+        std::fs::write(&path, "[providers.my-proxy]\nbroken =").unwrap();
+        assert!(!has_profile(&path, "my-proxy"));
+        assert!(!has_profile(dir.path(), "my-proxy"));
+    }
+
+    #[test]
     fn every_route_value_reads_back_as_itself() {
         for (model, provider, method) in [
             ("claude-a", "Anthropic", "claude-api"),
@@ -554,7 +650,8 @@ mod tests {
             ("gemini-a", "Gemini", "code-assist-oauth"),
         ] {
             let value = spec(&route(model, provider, method));
-            let read = ModelSpec::parse(&value).map(|read| read.to_string());
+            let read = ModelSpec::parse_with(&value, |name| name == "my-proxy")
+                .map(|read| read.to_string());
             assert_eq!(read, Ok(value));
         }
     }

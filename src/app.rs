@@ -1052,7 +1052,6 @@ impl Inner {
         let connect = Arc::clone(&self.connect);
         let wf_workspace = workspace.to_path_buf();
         let subagent_model = config.models.subagent.clone();
-        let default_effort = config.models.reasoning_effort;
         let sink = Arc::clone(&self.sink);
         let session_ref = self.session_ref(session_id);
         let gate = self.child_gate(workspace);
@@ -1067,7 +1066,7 @@ impl Inner {
                     &client,
                     Some(wf_workspace.to_string_lossy().into_owned()),
                     spec.map(|spec| spec.model.as_str()),
-                    spec.and_then(|spec| spec.effort).or(default_effort),
+                    spec.and_then(|spec| spec.effort),
                     prompt,
                     false,
                     &gate,
@@ -1384,7 +1383,7 @@ impl Inner {
             &client,
             Some(workspace.to_string_lossy().into_owned()),
             Some(&spec.model),
-            spec.effort.or(cfg.models.reasoning_effort),
+            spec.effort,
             &prompt,
             true,
             &self.child_gate(workspace),
@@ -1429,7 +1428,6 @@ impl Inner {
                 session.model.as_ref().and(session.model_effort),
             ),
         };
-        let effort = effort.or(cfg.models.reasoning_effort);
         let client = (self.connect)().map_err(|e| format!("eht_subagent: {e:#}"))?;
         let control = lock(&self.runs)
             .get(session_id)

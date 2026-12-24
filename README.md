@@ -192,7 +192,9 @@ are session-scoped to EHT and are not exposed to plain jcode TUI sessions.
   `:<effort>` of the model spec in use, `models.reasoning_effort`, the
   provider's default. `/effort` holds across model switches and fallback;
   `/model <id>:<effort>` replaces it. Subagents, workflow agents and the advisor
-  do not take `/effort`. Supported values depend on the provider and model;
+  take only the `:<effort>` of their own model spec (a subagent without
+  `models.subagent`: of the parent's), never `/effort` or
+  `models.reasoning_effort`. Supported values depend on the provider and model;
   changes affect future work, not an already-running turn. When no effort
   applies any more, EHT removes the override it set, on the Claude and OpenAI
   providers; elsewhere the last one stays.
@@ -231,7 +233,8 @@ rate-limited provider for some minutes and fails all of its models.
 Every model in `models.*` and `routing.candidates` may end in `:<effort>`
 (`none|minimal|low|medium|high|xhigh|max`), as in `claude-opus-5-6:low`. Colons
 that belong to an id stay (`claude-api:sonnet`, `openai/gpt-5:free`,
-`llama3:8b`, `my-proxy:model`); anything else after the last `:` is an error.
+`llama3:8b`); anything else after the last `:` is an error. `my-proxy:model`
+needs a `[providers.my-proxy]` table in jcode's `config.toml`.
 For an id that would be read wrongly, use
 `{model: "...", reasoning_effort: low}`, where `model` is verbatim.
 `routing.jev` is an OpenRouter id and is always verbatim. Jev sees each

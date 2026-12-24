@@ -14,6 +14,19 @@ fn load(body: &str) -> anyhow::Result<Config> {
 
 #[test]
 fn every_yaml_example_loads() {
+    // Reading a model spec can look at the jcode config, and a test must not
+    // read the user's: run again with an empty jcode home.
+    if std::env::var_os("EHT_TEST_JCODE_HOME").is_none() {
+        let home = tempfile::tempdir().unwrap();
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "every_yaml_example_loads"])
+            .env("JCODE_HOME", home.path())
+            .env("EHT_TEST_JCODE_HOME", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
     let examples: Vec<&str> = SKILL
         .split("```yaml\n")
         .skip(1)

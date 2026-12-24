@@ -39,7 +39,7 @@ models:
 | `models.plan` | model spec | `models.default` | Model of PlanGoal planning turns. When this or `models.default` is set, planning turns use it. |
 | `models.subagent` | model spec | see meaning | Model of `eht_subagent` children and of workflow agents that name none. Unset: subagents use the Session's model, workflow agents jcode's default. |
 | `models.advisor` | model spec | off | Turns on a read-only advisor that reviews the plan before approval and the work before completion. |
-| `models.reasoning_effort` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` | jcode's default | Reasoning effort where the model spec in use names none. Support depends on the model. |
+| `models.reasoning_effort` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` | jcode's default | Reasoning effort of a Session's turns where the model spec in use names none; child agents do not take it. Support depends on the model. |
 | `hooks.pre_tool` | command or list | none | Gate run before each of EHT's own `eht_*` tools (not jcode's built-in tools). |
 | `hooks.post_tool` | command or list | none | Observer run after each of those tools. Its result is ignored. |
 | `hooks.pre_tool_timeout_ms` | integer (ms) | `5000` | Time limit of one `pre_tool` command. |
@@ -71,13 +71,13 @@ models:
     - {model: "my-gateway:thinking", reasoning_effort: medium}
 ```
 
-- A connection prefix such as `claude-api:` or `ollama:` is part of the id.
-- Other colons stay part of the id when the id contains `/`, or the text after the last `:` contains a digit or is `latest` (`openai/gpt-5:free`, `llama3:8b`). A single colon after a name without digits, `.` or `/` is a named profile (`my-proxy:model`).
+- A connection prefix such as `claude-api:`, `claude-oauth@work:` or `ollama:` is part of the id, and so is the name of a provider profile: a `[providers.<name>]` table of jcode's `config.toml` (`$JCODE_HOME`, else `~/.jcode`), as in `my-proxy:model`. That file can hold secrets: never print it.
+- Other colons stay part of the id when the id contains `/`, or the text after the last `:` contains a digit or is `latest` (`openai/gpt-5:free`, `llama3:8b`).
 - Any other text after the last `:` is an error, so that a typo does not pass as a model.
 - For an id that would be read wrongly, write `{model: ..., reasoning_effort: ...}`: `model` is taken verbatim and `reasoning_effort` is optional.
 - jcode only gets the id.
 
-The effort of a turn is the first of: the user's `/effort` in this Session, the suffix of the model spec in use, `models.reasoning_effort`, the provider's default. `/model x:low` replaces an earlier `/effort`. Subagents, workflow agents and the advisor do not take the Session's `/effort`. A fallback model that refuses its effort is skipped.
+The effort of a turn is the first of: the user's `/effort` in this Session, the suffix of the model spec in use, `models.reasoning_effort`, the provider's default. `/model x:low` replaces an earlier `/effort`. Subagents, workflow agents and the advisor take only the suffix of their own model spec (a subagent without `models.subagent`: of the parent's), never `/effort` or `models.reasoning_effort`. A fallback model that refuses its effort is skipped.
 
 `/model` and the `model` option of a workflow `agent()` read the same specs.
 

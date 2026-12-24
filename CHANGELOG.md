@@ -10,8 +10,10 @@
 
 ### Reasoning effort in model specs
 
-- Every model in `models.*` and `routing.candidates`, the `/model` argument and the `model` option of a workflow `agent()` may end in `:<effort>`, as in `claude-opus-5-6:low`. `{model: ..., reasoning_effort: ...}` takes the id verbatim. A suffix that is neither an effort nor plausibly part of the id is now an error.
-- `/effort` wins over the spec's effort, which wins over `models.reasoning_effort`. Subagents, workflow agents and the advisor now take an effort too.
+- Every model in `models.*` and `routing.candidates`, the `/model` argument and the `model` option of a workflow `agent()` may end in `:<effort>`, as in `claude-opus-5-6:low`. `{model: ..., reasoning_effort: ...}` takes the id verbatim. A suffix that is neither an effort nor plausibly part of the id is now an error. A prefix is part of the id only if it names a connection or a `[providers.<name>]` profile of jcode's `config.toml`.
+- `/effort` wins over the spec's effort, which wins over `models.reasoning_effort`. Subagents, workflow agents and the advisor take the effort of their own model spec only (a subagent without `models.subagent`: of the parent's); without a suffix nothing changes for them.
+- An effort that an earlier version copied from `models.reasoning_effort` into a Session counts as a `/effort` choice, so it wins over a spec's and the config's.
+- EHT clears an effort it had set, once none applies, only on Claude and OpenAI runtimes. Elsewhere the last one stays.
 - `models.plan` now reaches the planning turn; it was dropped before.
 
 ### Sign in from the terminal UI

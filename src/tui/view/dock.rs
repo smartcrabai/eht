@@ -387,6 +387,7 @@ pub(super) fn login(model: &Model, width: u16) -> Option<Dock<'_>> {
             hints.extend(["Ctrl+Y copy URL", "Esc cancel"]);
         }
         Stage::Key => {
+            lines.push("Type or paste the key.".into());
             field = Some(entered("API key"));
             hints.extend(["Enter save", "Ctrl+U clear", "Esc cancel"]);
         }

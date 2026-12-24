@@ -225,24 +225,53 @@ pub const WORKFLOW_SHIM: &str = r#"
 })();
 "#;
 
+/// One `agent()` call and the calls before it in the script.
+#[derive(Clone, Debug)]
+pub(crate) struct AgentCall {
+    /// Position within the run.
+    pub seq: usize,
+    /// The full prompt.
+    pub prompt: String,
+    /// Digest of every prompt up to and including this one.
+    script: String,
+}
+
+impl AgentCall {
+    /// The call that follows `previous`.
+    pub(crate) fn after(previous: Option<&Self>, prompt: &str) -> Self {
+        let before = previous.map_or("", |previous| previous.script.as_str());
+        let script = format!("{before}{prompt}");
+        Self {
+            seq: previous.map_or(0, |previous| previous.seq + 1),
+            prompt: prompt.to_string(),
+            script: crate::spec_review::sha256_hex(script.as_bytes()),
+        }
+    }
+}
+
 /// One saved agent result, for resume matching.
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 struct AgentRecord {
     seq: usize,
     prompt: String,
-    result: Option<String>,
+    /// See [`AgentCall::script`]. Older ledgers have none and match nothing:
+    /// they do not say which script a result belongs to.
+    #[serde(default)]
+    script: String,
+    result: String,
 }
 
-/// The resume ledger: appended per completed agent, matched by order and
-/// prompt on rerun.
+/// The resume ledger: appended per completed agent. A result is replayed to
+/// the same call after the same calls, so the first changed prompt re-executes
+/// everything from there on. `tests/formal/workflow.qnt` models it.
 pub(crate) struct ResumeLedger {
     path: PathBuf,
     records: Vec<AgentRecord>,
-    diverged_at: Option<usize>,
+    replayed: usize,
 }
 
 impl ResumeLedger {
-    fn open(path: PathBuf) -> Self {
+    pub(crate) fn open(path: PathBuf) -> Self {
         let records = std::fs::read_to_string(&path)
             .ok()
             .map(|text| {
@@ -254,32 +283,35 @@ impl ResumeLedger {
         Self {
             path,
             records,
-            diverged_at: None,
+            replayed: 0,
         }
     }
 
-    /// A saved result for this exact position and prompt, unless the run has
-    /// already diverged earlier — after the first mismatch everything reruns.
-    fn lookup(&self, seq: usize, prompt: &str) -> ReplayHit {
-        if self.diverged_at.is_some_and(|at| seq >= at) {
-            return None;
-        }
+    /// The latest saved result for this call.
+    pub(crate) fn lookup(&self, call: &AgentCall) -> Option<&str> {
         self.records
             .iter()
-            .find(|record| record.seq == seq && record.prompt == prompt)
-            .map(|record| record.result.clone())
+            .rfind(|record| record.script == call.script)
+            .map(|record| record.result.as_str())
     }
 
-    fn record(&mut self, seq: usize, prompt: &str, result: Option<String>) {
-        if self.lookup(seq, prompt).is_some() {
-            return;
-        }
-        if self.diverged_at.is_none() && self.records.iter().any(|record| record.seq == seq) {
-            self.diverged_at = Some(seq);
-        }
+    /// [`Self::lookup`] for a call that then does not run.
+    fn replay(&mut self, call: &AgentCall) -> Option<String> {
+        let result = self.lookup(call)?.to_string();
+        self.replayed += 1;
+        Some(result)
+    }
+
+    /// How many calls got a saved result.
+    pub(crate) fn replayed(&self) -> usize {
+        self.replayed
+    }
+
+    fn record(&mut self, call: &AgentCall, result: String) {
         let record = AgentRecord {
-            seq,
-            prompt: prompt.to_string(),
+            seq: call.seq,
+            prompt: call.prompt.clone(),
+            script: call.script.clone(),
             result,
         };
         if let Ok(json) = serde_json::to_string(&record)
@@ -314,9 +346,14 @@ impl WorkflowSlots {
         }
     }
 
-    fn acquire(&self, cancelled: &dyn Fn() -> bool) -> Result<(), String> {
+    /// Wait until a slot is free and `paused` is false.
+    fn acquire(
+        &self,
+        cancelled: &dyn Fn() -> bool,
+        paused: &dyn Fn() -> bool,
+    ) -> Result<(), String> {
         let mut count = lock(&self.count);
-        while *count >= self.cap {
+        while *count >= self.cap || paused() {
             if cancelled() {
                 return Err("cancelled".to_string());
             }
@@ -329,8 +366,16 @@ impl WorkflowSlots {
                 return Err("cancelled".to_string());
             }
         }
+        if cancelled() {
+            return Err("cancelled".to_string());
+        }
         *count += 1;
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn in_use(&self) -> usize {
+        *lock(&self.count)
     }
 
     fn release(&self) {
@@ -355,10 +400,6 @@ pub(crate) type AgentRunner = Arc<
         + Send
         + Sync,
 >;
-
-/// The replay lookup: outer `Some` means a saved record matched, the inner
-/// `Option` is the record's own nullable result.
-type ReplayHit = Option<Option<String>>;
 
 /// Transcript event sink: event name plus payload.
 pub(crate) type EventEmitter = Arc<dyn Fn(&str, Value) + Send + Sync>;
@@ -725,7 +766,7 @@ pub struct WorkflowContext {
 /// The run summary: counts and the final script result.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkflowReport {
-    /// `agent()` calls actually dispatched (replays excluded).
+    /// `agent()` calls that started an agent (replays excluded).
     pub agents_dispatched: usize,
     /// `agent()` results replayed from the resume ledger.
     pub agents_replayed: usize,
@@ -810,26 +851,19 @@ pub(crate) fn run_agent_call(
     slots: &WorkflowSlots,
     ledger: &Arc<Mutex<ResumeLedger>>,
     counter: &Arc<AtomicUsize>,
-    limits: &WorkflowLimits,
-    seq: usize,
-    prompt: &str,
+    call: &AgentCall,
     opts: &Value,
     cancelled: &(dyn Fn() -> bool + Sync),
 ) -> Option<String> {
     use std::sync::atomic::Ordering as AtomicOrdering;
     let run = &context.run;
+    let limits = &context.limits;
+    let (seq, prompt) = (call.seq, call.prompt.as_str());
     let label = opts
         .get("label")
         .and_then(Value::as_str)
         .map(str::to_string);
     if cancelled() {
-        return None;
-    }
-    if counter.fetch_add(1, Ordering::Relaxed) >= limits.agent_cap {
-        (context.emit)(
-            "workflow.error",
-            json!({"message": "agent cap of 1000 reached"}),
-        );
         return None;
     }
     let control = run.register_agent(seq, prompt, label.clone());
@@ -838,7 +872,7 @@ pub(crate) fn run_agent_call(
     let gone = || cancelled() || control.cancel.load(AtomicOrdering::Relaxed);
     // The pause gate: no new agents start while the run is paused; threads
     // already inside an attempt finish normally.
-    while run.pause.load(AtomicOrdering::Relaxed) && !gone() {
+    while run.pause.load(AtomicOrdering::Acquire) && !gone() {
         std::thread::sleep(Duration::from_millis(50));
     }
     if gone() {
@@ -847,15 +881,14 @@ pub(crate) fn run_agent_call(
         });
         return None;
     }
-    if let Some(replayed) = lock(ledger).lookup(seq, prompt) {
+    let replayed = lock(ledger).replay(call);
+    if let Some(replayed) = replayed {
         run.update_agent(seq, |entry| {
             entry.status = WorkflowAgentStatus::Done;
-            entry.result = replayed
-                .clone()
-                .map(|text| text.chars().take(AGENT_RESULT_CAP).collect());
+            entry.result = Some(replayed.chars().take(AGENT_RESULT_CAP).collect());
         });
         (context.emit)("workflow.agent", json!({"seq": seq, "replayed": true}));
-        return replayed;
+        return Some(replayed);
     }
     let options = match parse_agent_options(opts) {
         Ok(options) => options,
@@ -914,13 +947,27 @@ pub(crate) fn run_agent_call(
         }
         std::thread::sleep(Duration::from_millis(50));
     }
-    if slots.acquire(&gone).is_err() {
+    // A pause also holds the agents that waited for a slot when it came.
+    let paused = || run.pause.load(AtomicOrdering::Acquire);
+    if slots.acquire(&gone, &paused).is_err() {
         run.update_agent(seq, |entry| {
             entry.status = WorkflowAgentStatus::Stopped;
         });
         return None;
     }
     let _guard = SlotGuard(slots);
+    let within_cap = counter.try_update(Ordering::Relaxed, Ordering::Relaxed, |started| {
+        (started < limits.agent_cap).then_some(started + 1)
+    });
+    if within_cap.is_err() {
+        let error = format!("agent cap of {} reached", limits.agent_cap);
+        run.update_agent(seq, |entry| {
+            entry.status = WorkflowAgentStatus::Failed;
+            entry.error = Some(error.clone());
+        });
+        (context.emit)("workflow.error", json!({"message": error}));
+        return None;
+    }
     // The child observer: tool-call state for the agent detail, and the
     // first-output signal that releases staggered followers.
     let observer_key = stagger_key.clone();
@@ -1085,7 +1132,10 @@ pub(crate) fn run_agent_call(
             entry.done = true;
         }
     }
-    lock(ledger).record(seq, prompt, outcome.clone());
+    // Only an answer completes a call: a stopped or failed agent runs again.
+    if let Some(text) = &outcome {
+        lock(ledger).record(call, text.clone());
+    }
     outcome
 }
 
@@ -1127,11 +1177,21 @@ impl<'js> rquickjs::IntoJs<'js> for AgentJsResult {
 
 /// Shared state between the eager worker thread and the promise's future.
 #[derive(Default)]
-struct AgentShared {
+pub(crate) struct AgentShared {
     /// `Some` once the worker finished; inner `None` is the JS `null`.
     result: Mutex<WorkerOutcome>,
     /// The executor waker, stored on first pending poll.
     waker: Mutex<Option<std::task::Waker>>,
+}
+
+#[cfg(test)]
+impl AgentShared {
+    /// What the script gets, once the call has settled.
+    #[expect(clippy::option_option, reason = "the inner one is the script's `null`")]
+    pub(crate) fn settled(&self) -> Option<Option<String>> {
+        let result = lock(&self.result);
+        Some(result.as_ref()?.as_ref().map(|outcome| outcome.0.clone()))
+    }
 }
 
 /// The promise backing future: never blocks - completion arrives by waker.
@@ -1157,6 +1217,73 @@ impl std::future::Future for AgentFuture {
         }
         *lock(&self.shared.waker) = Some(cx.waker().clone());
         std::task::Poll::Pending
+    }
+}
+
+/// What the `agent()` calls of one run share.
+pub(crate) struct AgentEngine {
+    pub(crate) context: Arc<WorkflowContext>,
+    pub(crate) slots: Arc<WorkflowSlots>,
+    pub(crate) ledger: Arc<Mutex<ResumeLedger>>,
+    /// Agents started; replays excluded.
+    pub(crate) dispatched: Arc<AtomicUsize>,
+    /// The turn was cancelled or the run stopped.
+    cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
+    last_call: Mutex<Option<AgentCall>>,
+}
+
+impl AgentEngine {
+    pub(crate) fn new(
+        context: WorkflowContext,
+        ledger_path: PathBuf,
+        cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Self {
+        let run = Arc::clone(&context.run);
+        Self {
+            slots: Arc::new(WorkflowSlots::new(context.limits.concurrency)),
+            ledger: Arc::new(Mutex::new(ResumeLedger::open(ledger_path))),
+            dispatched: Arc::default(),
+            cancelled: Arc::new(move || cancelled() || run.stop.load(Ordering::Relaxed)),
+            last_call: Mutex::default(),
+            context: Arc::new(context),
+        }
+    }
+
+    /// The next `agent()` call of the script: runs on its own worker thread,
+    /// which starts now. Calls must come in script order.
+    pub(crate) fn start(&self, prompt: &str, opts: Value) -> Arc<AgentShared> {
+        let call = {
+            let mut last = lock(&self.last_call);
+            let call = AgentCall::after(last.as_ref(), prompt);
+            *last = Some(call.clone());
+            call
+        };
+        let shared = Arc::new(AgentShared::default());
+        let worker_shared = Arc::clone(&shared);
+        let context = Arc::clone(&self.context);
+        let slots = Arc::clone(&self.slots);
+        let ledger = Arc::clone(&self.ledger);
+        let dispatched = Arc::clone(&self.dispatched);
+        let cancelled = Arc::clone(&self.cancelled);
+        let _ = std::thread::Builder::new()
+            .name(format!("eht-wf-agent-{}", call.seq))
+            .spawn(move || {
+                let result = run_agent_call(
+                    &context,
+                    &slots,
+                    &ledger,
+                    &dispatched,
+                    &call,
+                    &opts,
+                    &*cancelled,
+                )
+                .map(JsonOutcome);
+                *lock(&worker_shared.result) = Some(result);
+                if let Some(waker) = lock(&worker_shared.waker).take() {
+                    waker.wake();
+                }
+            });
+        shared
     }
 }
 
@@ -1190,16 +1317,9 @@ pub(crate) fn run_script(
     let ledger_path = context
         .state_dir
         .join(format!("workflow-{}.jsonl", meta.name));
-    let ledger = Arc::new(Mutex::new(ResumeLedger::open(ledger_path)));
-    let counter = Arc::new(AtomicUsize::new(0));
-    let slots = Arc::new(WorkflowSlots::new(limits.concurrency));
-    let context = Arc::new(context);
-    let cancelled = {
-        let outer = cancelled;
-        let run = Arc::clone(&context.run);
-        Arc::new(move || outer() || run.stop.load(std::sync::atomic::Ordering::Relaxed))
-            as Arc<dyn Fn() -> bool + Send + Sync>
-    };
+    let engine = Arc::new(AgentEngine::new(context, ledger_path, cancelled));
+    let context = Arc::clone(&engine.context);
+    let cancelled = Arc::clone(&engine.cancelled);
 
     let handle = std::thread::Builder::new()
         .name("eht-workflow".to_string())
@@ -1219,13 +1339,7 @@ pub(crate) fn run_script(
                         // spawns the moment the script calls agent(), so
                         // Promise.all branches truly run concurrently; the
                         // returned promise only awaits completion.
-                        let seq_counter = Arc::new(AtomicUsize::new(0));
-                        let agent_slots = Arc::clone(&slots);
-                        let agent_ledger = Arc::clone(&ledger);
-                        let agent_counter = Arc::clone(&counter);
-                        let agent_context = Arc::clone(&context);
-                        let agent_cancelled = Arc::clone(&cancelled);
-                        let agent_limits = limits.clone();
+                        let agent_engine = Arc::clone(&engine);
                         let agent_fn = Function::new(
                             ctx.clone(),
                             rquickjs::prelude::Async(
@@ -1235,7 +1349,6 @@ pub(crate) fn run_script(
                                     // thread starts before the future is ever
                                     // polled, so Promise.all branches run
                                     // concurrently no matter the poll order.
-                                    let seq = seq_counter.fetch_add(1, Ordering::Relaxed);
                                     let opts_value = opts
                                         .and_then(|value| {
                                             ctx_json_stringify(&value).and_then(|text| {
@@ -1243,35 +1356,7 @@ pub(crate) fn run_script(
                                             })
                                         })
                                         .unwrap_or_else(|| json!({}));
-                                    let shared = Arc::new(AgentShared::default());
-                                    let worker_shared = Arc::clone(&shared);
-                                    let slots = Arc::clone(&agent_slots);
-                                    let ledger = Arc::clone(&agent_ledger);
-                                    let counter = Arc::clone(&agent_counter);
-                                    let context = Arc::clone(&agent_context);
-                                    let cancelled = Arc::clone(&agent_cancelled);
-                                    let limits = agent_limits.clone();
-                                    let _ = std::thread::Builder::new()
-                                        .name(format!("eht-wf-agent-{seq}"))
-                                        .spawn(move || {
-                                            let cancelled_fn = move || (cancelled)();
-                                            let result = run_agent_call(
-                                                &context,
-                                                &slots,
-                                                &ledger,
-                                                &counter,
-                                                &limits,
-                                                seq,
-                                                &prompt,
-                                                &opts_value,
-                                                &cancelled_fn,
-                                            )
-                                            .map(JsonOutcome);
-                                            *lock(&worker_shared.result) = Some(result);
-                                            if let Some(waker) = lock(&worker_shared.waker).take() {
-                                                waker.wake();
-                                            }
-                                        });
+                                    let shared = agent_engine.start(&prompt, opts_value);
                                     AgentFuture { shared }
                                 },
                             ),
@@ -1367,12 +1452,8 @@ pub(crate) fn run_script(
                     Err(job_error) => Err(format!("workflow job failed: {job_error}")),
                     Ok(inner) => inner,
                 };
-                let agents_dispatched = counter.load(Ordering::Relaxed);
-                let agents_replayed = lock(&ledger)
-                    .records
-                    .len()
-                    .saturating_sub(agents_dispatched)
-                    .min(agents_dispatched);
+                let agents_dispatched = engine.dispatched.load(Ordering::Relaxed);
+                let agents_replayed = lock(&engine.ledger).replayed();
                 let failed = outcome.is_err();
                 let outcome_text = match outcome {
                     Ok(text) => text,
@@ -1860,15 +1941,24 @@ mod tests {
     }
 
     #[test]
-    fn ledger_replays_only_until_divergence() {
+    fn ledger_matches_a_call_and_everything_before_it() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("ledger.jsonl");
-        let mut ledger = ResumeLedger::open(path);
-        ledger.record(0, "a", Some("ra".to_string()));
-        ledger.record(1, "b", Some("rb".to_string()));
-        assert_eq!(ledger.lookup(0, "a"), Some(Some("ra".to_string())));
-        assert_eq!(ledger.lookup(1, "b"), Some(Some("rb".to_string())));
-        assert_eq!(ledger.lookup(1, "changed"), None);
+        let mut ledger = ResumeLedger::open(path.clone());
+        let a = AgentCall::after(None, "a");
+        let b = AgentCall::after(Some(&a), "b");
+        ledger.record(&a, "ra".to_string());
+        ledger.record(&b, "rb".to_string());
+        // As written before the ledger knew the script.
+        let old = r#"{"seq":2,"prompt":"c","result":null}"#;
+        std::fs::write(&path, std::fs::read_to_string(&path).unwrap() + old).unwrap();
+        let ledger = ResumeLedger::open(path);
+        assert_eq!(ledger.lookup(&a), Some("ra"));
+        assert_eq!(ledger.lookup(&b), Some("rb"));
+        assert_eq!(ledger.lookup(&AgentCall::after(Some(&a), "changed")), None);
+        let changed = AgentCall::after(None, "changed");
+        assert_eq!(ledger.lookup(&AgentCall::after(Some(&changed), "b")), None);
+        assert_eq!(ledger.lookup(&AgentCall::after(Some(&b), "c")), None);
     }
 
     #[test]
@@ -2038,6 +2128,176 @@ mod tests {
             follower_saw_output.load(Ordering::Relaxed),
             "the follower started before the leader's first output"
         );
+    }
+
+    /// Gives an agent's answer to a prompt; the error `block` means not yet.
+    type Answer = dyn Fn(&str) -> Result<String, String> + Send + Sync;
+
+    /// Runs workflows that share one resume ledger.
+    struct Resumable {
+        state_dir: tempfile::TempDir,
+        ran: Arc<Mutex<Vec<String>>>,
+        answer: Arc<Answer>,
+    }
+
+    impl Resumable {
+        fn new(answer: impl Fn(&str) -> Result<String, String> + Send + Sync + 'static) -> Self {
+            Self {
+                state_dir: tempfile::tempdir().unwrap(),
+                ran: Arc::default(),
+                answer: Arc::new(answer),
+            }
+        }
+
+        fn context(&self, run: Arc<WorkflowRun>) -> WorkflowContext {
+            let (ran, answer) = (Arc::clone(&self.ran), Arc::clone(&self.answer));
+            WorkflowContext {
+                state_dir: self.state_dir.path().to_path_buf(),
+                run_agent: Arc::new(move |prompt, _model, _stall, cancelled, _observer| {
+                    lock(&ran).push(prompt.to_string());
+                    while answer(prompt) == Err("block".to_string()) {
+                        if cancelled() {
+                            return Err("cancelled".to_string());
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    answer(prompt)
+                }),
+                run,
+                ..test_context(0)
+            }
+        }
+
+        /// Run a script; returns its report and the prompts that really ran.
+        fn run(&self, body: &str) -> (WorkflowReport, Vec<String>) {
+            lock(&self.ran).clear();
+            let report = run(&format!("{META}\n{body}"), self.context(test_run())).unwrap();
+            (report, std::mem::take(&mut *lock(&self.ran)))
+        }
+    }
+
+    #[test]
+    fn an_agent_stopped_by_the_user_runs_again_on_resume() {
+        let blocking = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let blocking2 = Arc::clone(&blocking);
+        let flow = Resumable::new(move |prompt| {
+            if prompt == "slow" && blocking2.load(Ordering::Relaxed) {
+                return Err("block".to_string());
+            }
+            Ok(format!("answer to {prompt}"))
+        });
+        let body =
+            "const a = await agent('quick');\nconst b = await agent('slow');\nreturn [a, b];";
+        let run_handle = test_run();
+        let engine = run_in_background(
+            &format!("{META}\n{body}"),
+            flow.context(Arc::clone(&run_handle)),
+        );
+        assert!(wait_for(|| lock(&flow.ran).len() == 2));
+        run_handle.stop.store(true, Ordering::Relaxed);
+        engine.join().unwrap().unwrap();
+
+        blocking.store(false, Ordering::Relaxed);
+        let (report, ran) = flow.run(body);
+        assert_eq!(ran, ["slow"], "only the stopped agent runs again");
+        assert_eq!(report.outcome, r#"["answer to quick","answer to slow"]"#);
+    }
+
+    #[test]
+    fn a_failed_agent_runs_again_on_resume() {
+        let broken = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let broken2 = Arc::clone(&broken);
+        let flow = Resumable::new(move |prompt| {
+            if broken2.load(Ordering::Relaxed) {
+                return Err("provider is down".to_string());
+            }
+            Ok(format!("answer to {prompt}"))
+        });
+        let body =
+            "const a = await agent('a');\nif (a === null) throw new Error('no answer');\nreturn a;";
+        let (report, _) = flow.run(body);
+        assert_eq!(report.outcome, "no answer");
+        broken.store(false, Ordering::Relaxed);
+        let (report, ran) = flow.run(body);
+        assert_eq!(ran, ["a"]);
+        assert_eq!(report.outcome, r#""answer to a""#);
+    }
+
+    #[test]
+    fn resume_replays_the_answer_given_after_the_script_changed() {
+        let flow = Resumable::new(|prompt| Ok(format!("{prompt} {:?}", Instant::now())));
+        let first = "const a = await agent('a');\nreturn [a, await agent('b')];";
+        let changed = "const a = await agent('x');\nreturn [a, await agent('b')];";
+        let old = flow.run(first).0.outcome;
+        let (WorkflowReport { outcome: new, .. }, ran) = flow.run(changed);
+        assert_eq!(ran, ["x", "b"], "everything after the change runs again");
+        assert_eq!(flow.run(changed), (replayed(2, &new), vec![]));
+        assert_eq!(flow.run(first), (replayed(2, &old), vec![]));
+    }
+
+    fn replayed(agents: usize, outcome: &str) -> WorkflowReport {
+        WorkflowReport {
+            agents_dispatched: 0,
+            agents_replayed: agents,
+            outcome: outcome.to_string(),
+            large: false,
+        }
+    }
+
+    #[test]
+    fn a_changed_prompt_reruns_the_parallel_agents_after_it() {
+        let flow = Resumable::new(|prompt| {
+            if prompt == "x" {
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            Ok(prompt.to_string())
+        });
+        flow.run("return parallel([() => agent('a'), () => agent('b')]);");
+        let (_, mut ran) = flow.run("return parallel([() => agent('x'), () => agent('b')]);");
+        ran.sort();
+        assert_eq!(ran, ["b", "x"]);
+    }
+
+    #[test]
+    fn replays_do_not_count_as_dispatched_agents() {
+        let flow = Resumable::new(|prompt| Ok(prompt.to_string()));
+        flow.run("await agent('a');\nreturn agent('b');");
+        let (report, ran) = flow.run("await agent('a');\nreturn agent('b');");
+        assert_eq!(ran.len(), 0);
+        assert_eq!(report, replayed(2, r#""b""#));
+        let (report, _) = flow.run("await agent('a');\nawait agent('b');\nreturn agent('c');");
+        assert_eq!((report.agents_dispatched, report.agents_replayed), (1, 2));
+    }
+
+    #[test]
+    fn pause_holds_agents_that_wait_for_a_slot() {
+        let release = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let release2 = Arc::clone(&release);
+        let flow = Resumable::new(move |prompt| {
+            if release2.load(Ordering::Relaxed) {
+                Ok(prompt.to_string())
+            } else {
+                Err("block".to_string())
+            }
+        });
+        let run_handle = test_run();
+        let mut context = flow.context(Arc::clone(&run_handle));
+        context.limits.concurrency = 1;
+        let script = format!(
+            "{META}\nreturn parallel([() => agent('a'), () => agent('b', {{model: 'm'}})]);"
+        );
+        let engine = run_in_background(&script, context);
+        assert!(wait_for(
+            || lock(&flow.ran).len() == 1 && run_handle.view().agents.len() == 2
+        ));
+        std::thread::sleep(Duration::from_millis(100));
+        run_handle.pause.store(true, Ordering::Relaxed);
+        release.store(true, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(lock(&flow.ran).len(), 1, "no new agent starts while paused");
+        run_handle.pause.store(false, Ordering::Relaxed);
+        engine.join().unwrap().unwrap();
+        assert_eq!(lock(&flow.ran).len(), 2);
     }
 
     #[test]

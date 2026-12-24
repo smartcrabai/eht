@@ -25,6 +25,8 @@ pub enum Race {
     FinishBeforeInterrupt,
     /// Refuse soft interrupts.
     RefuseInterrupt,
+    /// Have the model ask a question just before it is cancelled.
+    AskBeforeCancel,
 }
 
 pub(super) fn send(writer: &Writer, event: ApiEvent) {
@@ -129,6 +131,20 @@ impl FakeHarnessState {
         ApiEvent::Ok
     }
 
+    /// Call `eht_question` in the open turn.
+    pub(super) fn ask_question(&mut self, question: &str) {
+        if let Some(turn) = &self.turn {
+            self.calls += 1;
+            let event = ApiEvent::ToolCall {
+                session_id: turn.session_id.clone(),
+                call_id: format!("question-{}", self.calls),
+                name: crate::tools::EHT_QUESTION_TOOL.into(),
+                input: serde_json::json!({"question": question, "options": ["yes", "no"]}),
+            };
+            send(&turn.writer, event);
+        }
+    }
+
     fn inject(&mut self) {
         let Some(turn) = self.turn.as_ref().filter(|_| !self.held.is_empty()) else {
             return;
@@ -155,6 +171,29 @@ impl FakeHarness {
     /// End the open turn; soft interrupts it holds stay queued.
     pub fn finish(&self) {
         lock(&self.state).finish();
+    }
+
+    /// End the open turn with a failure.
+    pub fn fail(&self) {
+        self.fail_with("provider rejected request");
+    }
+
+    /// End the open turn with the failure `message`.
+    pub fn fail_with(&self, message: &str) {
+        if let Some(turn) = lock(&self.state).turn.take() {
+            let event = ApiEvent::TurnStopped {
+                session_id: turn.session_id,
+                reason: api::TurnStopReason::Failure,
+                message: message.into(),
+                provider_stop_reason: None,
+            };
+            send(&turn.writer, event);
+        }
+    }
+
+    /// Have the model ask a question in the open turn.
+    pub fn ask_question(&self, question: &str) {
+        lock(&self.state).ask_question(question);
     }
 
     /// Ask for one more permission in the open turn.

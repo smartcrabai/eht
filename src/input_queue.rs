@@ -127,6 +127,11 @@ impl InputQueue {
         self.remove(|_| true)
     }
 
+    #[cfg(test)]
+    pub(crate) fn texts(&self) -> Vec<String> {
+        self.0.iter().map(|input| input.text.clone()).collect()
+    }
+
     fn remove(&mut self, which: impl Fn(&Input) -> bool) -> Vec<String> {
         self.0
             .extract_if(.., |input| which(input))

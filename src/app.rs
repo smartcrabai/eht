@@ -57,7 +57,16 @@ const CANCEL_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long quitting waits for the daemon to be asked to stop the turns.
 const QUIT_CANCEL_TIMEOUT: Duration = Duration::from_secs(2);
 const QUESTION_CONTINUATION_TIMEOUT: Duration = Duration::from_secs(110);
-const QUESTION_CONTINUATION_RESULT: &str = "The user has not answered yet. Call eht_question again with exactly the same arguments to keep waiting; do not ask again or proceed without the answer.";
+
+/// Name of the workflow tool.
+const EHT_WORKFLOW_TOOL: &str = "eht_workflow";
+
+/// Tells the model that the call of `tool` returned without an answer.
+fn no_answer_yet(tool: &str) -> String {
+    format!(
+        "The user has not answered yet. Call {tool} again with exactly the same arguments to keep waiting; do not ask again or proceed without the answer."
+    )
+}
 
 /// `eht.session.created`, created once against the global meter provider.
 static SESSIONS_CREATED: LazyLock<Counter<u64>> = LazyLock::new(|| {
@@ -179,6 +188,17 @@ struct PendingQuestion {
     answer: Arc<QuestionAnswer>,
     /// Set for a permission request of the daemon.
     permission: Option<permission::Permission>,
+    /// Set for a question that a tool asks on its own before it goes on.
+    approval: Option<Approval>,
+}
+
+/// Lets a repeated tool call go on with the question it already asked.
+#[derive(Clone)]
+struct Approval {
+    /// The tool and its arguments.
+    call: String,
+    /// What the tool found out before it asked.
+    log: String,
 }
 
 #[derive(Default)]
@@ -479,6 +499,8 @@ struct Inner {
     sessions: SessionStore,
     workspaces: WorkspaceStore,
     pending: Mutex<HashMap<String, PendingQuestion>>,
+    /// How long one tool call waits for an answer; tests shorten it.
+    question_wait: Mutex<Duration>,
     runs: Mutex<HashMap<String, ActiveRun>>,
     /// Accepted inputs by Session id that the model has not received yet.
     /// Never locked while waiting for `runs`.
@@ -909,30 +931,39 @@ impl Inner {
     /// goes through the question machinery: Yes / Yes, don't ask again /
     /// View script / No. "Don't ask again" is remembered per workflow name
     /// for the lifetime of this app process.
-    /// The pre-run approval question loop; `false` declines. Viewing the
-    /// script publishes it to the browser page and re-asks.
+    /// The pre-run approval question loop; `false` declines and `None` means
+    /// no answer yet. Viewing the script publishes it to the browser page and
+    /// re-asks.
     fn approve_workflow(
         self: &Arc<Self>,
         session_id: &str,
         meta: &crate::workflow::WorkflowMeta,
         script: &str,
-    ) -> Result<bool, String> {
+        args: &Value,
+    ) -> Result<Option<bool>, String> {
+        let call = format!("{EHT_WORKFLOW_TOOL} {args} {script}");
+        let waiting = self.waiting_approval(session_id, &call);
         let remembered = lock(&self.workflow_approved).contains(&meta.name);
-        if remembered {
-            return Ok(true);
+        if remembered && waiting.is_none() {
+            return Ok(Some(true));
         }
         {
-            let mut question_text = format!(
-                "Run workflow '{}' ({})?",
-                meta.name,
-                if meta.description.is_empty() {
-                    "no description"
-                } else {
-                    &meta.description
-                }
+            let mut question_text = waiting.map_or_else(
+                || {
+                    format!(
+                        "Run workflow '{}' ({})?",
+                        meta.name,
+                        if meta.description.is_empty() {
+                            "no description"
+                        } else {
+                            &meta.description
+                        }
+                    )
+                },
+                |(question, _)| question.question,
             );
             loop {
-                let answer = self.ask_question(
+                let answer = self.ask_approval(
                     session_id,
                     Question {
                         question: question_text.clone(),
@@ -943,7 +974,15 @@ impl Inner {
                             "No".to_string(),
                         ]),
                     },
+                    None,
+                    Approval {
+                        call: call.clone(),
+                        log: String::new(),
+                    },
                 )?;
+                let Some(answer) = answer else {
+                    return Ok(None);
+                };
                 match answer.trim() {
                     "Yes" => break,
                     "Yes, don't ask again" => {
@@ -967,11 +1006,11 @@ impl Inner {
                         }
                         question_text.push_str("\n\n(script shown in the browser page)");
                     }
-                    _ => return Ok(false),
+                    _ => return Ok(Some(false)),
                 }
             }
         }
-        Ok(true)
+        Ok(Some(true))
     }
 
     /// Build the engine context for one workflow run.
@@ -1072,8 +1111,10 @@ impl Inner {
         let config = self
             .config_for(session_id, &session.workspace.path)
             .map_err(|error| format!("eht_workflow: {error:#}"))?;
-        if !self.approve_workflow(session_id, &meta, script)? {
-            return Ok(json!({"ok": false, "declined": true}));
+        match self.approve_workflow(session_id, &meta, script, args)? {
+            None => return Ok(json!(no_answer_yet(EHT_WORKFLOW_TOOL))),
+            Some(false) => return Ok(json!({"ok": false, "declined": true})),
+            Some(true) => {}
         }
         let run = crate::workflow::WorkflowRun::new(
             uuid::Uuid::new_v4().to_string(),
@@ -1165,8 +1206,9 @@ impl Inner {
             .get(run_id)
             .cloned()
             .ok_or_else(|| format!("no workflow run {run_id}"))?;
-        run.pause.store(false, Ordering::Relaxed);
+        // In this order, so that no paused agent starts in between.
         run.stop.store(true, Ordering::Relaxed);
+        run.pause.store(false, Ordering::Release);
         Ok(())
     }
 
@@ -1365,7 +1407,7 @@ impl Inner {
         session_id: &str,
         input: &crate::spec_review::SpecInput,
     ) -> Result<Value, String> {
-        use crate::spec_review::{SpecLanguage, base64_encode, verify};
+        use crate::spec_review::{EHT_SPEC_TOOL, SpecLanguage, base64_encode, verify};
 
         let session = self
             .sessions
@@ -1389,48 +1431,58 @@ impl Inner {
             ));
         }
 
-        let review = verify(input.language, &input.source)?;
-        let png = review.png.as_ref().map(|bytes| base64_encode(bytes));
-        let spec_ref = format!("{:?}", input.language).to_lowercase();
-        let session_ref = session.native_ref.clone();
-        let mut payload = json!({
-            "sessionRef": session_ref,
-            "language": spec_ref,
-            "summary": input.summary,
-            "log": review.log,
-        });
-        if let Some(server) = self.browser_server() {
-            payload["browserUrl"] = json!(server.card_url(&session_ref));
-        }
-        self.sink.emit("tool.spec", payload);
+        let call = format!("{EHT_SPEC_TOOL} {input:?}");
+        let (question, png, log) = if let Some((question, log)) =
+            self.waiting_approval(session_id, &call)
+        {
+            (question, None, log)
+        } else {
+            let review = verify(input.language, &input.source)?;
+            let png = review.png.as_ref().map(|bytes| base64_encode(bytes));
+            let spec_ref = format!("{:?}", input.language).to_lowercase();
+            let session_ref = session.native_ref.clone();
+            let mut payload = json!({
+                "sessionRef": session_ref,
+                "language": spec_ref,
+                "summary": input.summary,
+                "log": review.log,
+            });
+            if let Some(server) = self.browser_server() {
+                payload["browserUrl"] = json!(server.card_url(&session_ref));
+            }
+            self.sink.emit("tool.spec", payload);
 
-        let question_text = match input.language {
-            SpecLanguage::Quint => format!(
-                "Approve this Quint specification of the plan?\n\n{}\n\n                 The diagram shows the verified state machine. Choose Approve,                  or type what must change.",
-                input.summary
-            ),
-            // Alloy has no state-machine diagram (ADR-0019): the source is
-            // the review artifact, inlined for the browser page.
-            SpecLanguage::Alloy => format!(
-                "Approve this Alloy specification of the plan?\n\n{}\n\n```\n{}\n```\n\n                 Choose Approve, or type what must change.",
-                input.summary,
-                input.source.chars().take(8192).collect::<String>()
-            ),
-        };
-        let answer = self.ask_question_inner(
-            session_id,
-            Question {
+            let question_text = match input.language {
+                SpecLanguage::Quint => format!(
+                    "Approve this Quint specification of the plan?\n\n{}\n\n                 The diagram shows the verified state machine. Choose Approve,                  or type what must change.",
+                    input.summary
+                ),
+                // Alloy has no state-machine diagram (ADR-0019): the source is
+                // the review artifact, inlined for the browser page.
+                SpecLanguage::Alloy => format!(
+                    "Approve this Alloy specification of the plan?\n\n{}\n\n```\n{}\n```\n\n                 Choose Approve, or type what must change.",
+                    input.summary,
+                    input.source.chars().take(8192).collect::<String>()
+                ),
+            };
+            let question = Question {
                 question: question_text,
                 options: Some(vec!["Approve".to_string()]),
-            },
-            QUESTION_CONTINUATION_TIMEOUT,
-            png,
-        )?;
+            };
+            (question, png, review.log)
+        };
+        let approval = Approval {
+            call,
+            log: log.clone(),
+        };
+        let Some(answer) = self.ask_approval(session_id, question, png, approval)? else {
+            return Ok(json!(no_answer_yet(EHT_SPEC_TOOL)));
+        };
         if answer.trim() == "Approve" {
             Ok(json!({
                 "ok": true,
                 "approved": true,
-                "log": review.log,
+                "log": log,
             }))
         } else {
             Err(format!(
@@ -1449,46 +1501,55 @@ impl Inner {
         session_id: &str,
         proposal: PlanProposal,
     ) -> Result<Value, String> {
-        let session_ref = self.session_ref(session_id);
-        if let Some(server) = self.browser_server() {
-            server.publish(
-                &session_ref,
-                Page::Html(plan_document(&proposal.title, &proposal.html)),
+        let call = format!("{} {proposal:?}", plan_mode::EHT_PLAN_TOOL);
+        let question = if let Some((question, _)) = self.waiting_approval(session_id, &call) {
+            question
+        } else {
+            let session_ref = self.session_ref(session_id);
+            if let Some(server) = self.browser_server() {
+                server.publish(
+                    &session_ref,
+                    Page::Html(plan_document(&proposal.title, &proposal.html)),
+                );
+            }
+            let browser_url = self
+                .browser_server()
+                .map(|server| server.card_url(&session_ref));
+            self.sink.emit(
+                "tool.plan",
+                json!({
+                    "sessionRef": session_ref,
+                    "title": proposal.title,
+                    "html": proposal.html,
+                    "options": proposal.options,
+                    "browserUrl": browser_url,
+                }),
             );
-        }
-        let browser_url = self
-            .browser_server()
-            .map(|server| server.card_url(&session_ref));
-        self.sink.emit(
-            "tool.plan",
-            json!({
-                "sessionRef": session_ref,
-                "title": proposal.title,
-                "html": proposal.html,
-                "options": proposal.options,
-                "browserUrl": browser_url,
-            }),
-        );
-        let mut question_text = format!("Plan: {} — approve?", proposal.title);
-        if let Some(session) = self.sessions.get(session_id)
-            && let Some(opinion) = self.advisor_opinion(
-                session_id,
-                &session.workspace.path,
-                &session.native_ref,
-                "the plan the user is about to approve",
-                &format!("{}\n\n{}", proposal.title, proposal.html),
-            )
-        {
-            use std::fmt::Write as _;
-            let _ = write!(question_text, "\n\nAdvisor (reference only):\n{opinion}");
-        }
-        let answer = self.ask_question(
-            session_id,
+            let mut question_text = format!("Plan: {} — approve?", proposal.title);
+            if let Some(session) = self.sessions.get(session_id)
+                && let Some(opinion) = self.advisor_opinion(
+                    session_id,
+                    &session.workspace.path,
+                    &session.native_ref,
+                    "the plan the user is about to approve",
+                    &format!("{}\n\n{}", proposal.title, proposal.html),
+                )
+            {
+                use std::fmt::Write as _;
+                let _ = write!(question_text, "\n\nAdvisor (reference only):\n{opinion}");
+            }
             Question {
                 question: question_text,
                 options: Some(proposal.options.clone()),
-            },
-        )?;
+            }
+        };
+        let approval = Approval {
+            call,
+            log: String::new(),
+        };
+        let Some(answer) = self.ask_approval(session_id, question, None, approval)? else {
+            return Ok(json!(no_answer_yet(plan_mode::EHT_PLAN_TOOL)));
+        };
         let picked = proposal
             .options
             .iter()
@@ -1700,7 +1761,8 @@ impl Inner {
     /// Waits for an answer in bounded SDK callback slices so the model can
     /// re-enter the same pending question before jcode expires its callback.
     fn ask_question(self: &Arc<Self>, session_id: &str, q: Question) -> Result<String, String> {
-        self.ask_question_with_timeout(session_id, q, QUESTION_CONTINUATION_TIMEOUT)
+        let wait = *lock(&self.question_wait);
+        self.ask_question_with_timeout(session_id, q, wait)
     }
 
     /// The terminal-browser page server, started on first use. `None` when the
@@ -1727,9 +1789,39 @@ impl Inner {
         q: Question,
         timeout: Duration,
     ) -> Result<String, String> {
-        self.ask_question_inner(session_id, q, timeout, None)
+        let answer = self.ask_question_inner(session_id, q, timeout, None, None)?;
+        Ok(answer.unwrap_or_else(|| no_answer_yet(tools::EHT_QUESTION_TOOL)))
     }
 
+    /// Ask on behalf of a tool call; `None` means no answer yet, and the model
+    /// must repeat the call.
+    fn ask_approval(
+        self: &Arc<Self>,
+        session_id: &str,
+        q: Question,
+        image_png: Option<String>,
+        approval: Approval,
+    ) -> Result<Option<String>, String> {
+        let wait = *lock(&self.question_wait);
+        self.ask_question_inner(session_id, q, wait, image_png, Some(approval))
+    }
+
+    /// What an earlier, identical tool call asked, with its log. The question
+    /// may be answered already.
+    fn waiting_approval(&self, session_id: &str, call: &str) -> Option<(Question, String)> {
+        lock(&self.pending).values().find_map(|pending| {
+            let approval = pending.approval.as_ref()?;
+            (pending.session_id == session_id && approval.call == call).then(|| {
+                let question = Question {
+                    question: pending.question.clone(),
+                    options: pending.options.clone(),
+                };
+                (question, approval.log.clone())
+            })
+        })
+    }
+
+    /// Returns `None` when `timeout` passes first; the question stays open.
     /// `image_png` is a base64 review PNG shown above the question in the
     /// browser (PR6); ordinary questions pass `None`.
     fn ask_question_inner(
@@ -1738,13 +1830,23 @@ impl Inner {
         q: Question,
         timeout: Duration,
         image_png: Option<String>,
-    ) -> Result<String, String> {
+        approval: Option<Approval>,
+    ) -> Result<Option<String>, String> {
         let session = self
             .sessions
             .get(session_id)
             .ok_or_else(|| format!("eht_question: unknown session {session_id}"))?;
         let question = q.question;
         let options = q.options;
+        // An interrupt marks the run first and then withdraws what is open, so
+        // a call that was still on its way must not ask any more.
+        let runs = lock(&self.runs);
+        if runs
+            .get(session_id)
+            .is_some_and(|run| run.control.is_cancelled())
+        {
+            return Err("eht_question: cancelled".to_string());
+        }
         let (pending, created) = {
             let mut questions = lock(&self.pending);
             if let Some(existing) = questions
@@ -1768,6 +1870,7 @@ impl Inner {
                     options: options.clone(),
                     answer: Arc::default(),
                     permission: None,
+                    approval,
                 };
                 questions.insert(pending.request_id.clone(), pending.clone());
                 (pending, true)
@@ -1799,6 +1902,7 @@ impl Inner {
             }
             self.sink.emit("tool.question", payload);
         }
+        drop(runs);
 
         match pending.answer.wait_timeout(timeout) {
             Some(result) => {
@@ -1806,9 +1910,9 @@ impl Inner {
                 if let Some(Some(server)) = self.browser_once.get() {
                     server.retract(&pending.request_id);
                 }
-                result
+                result.map(Some)
             }
-            None => Ok(QUESTION_CONTINUATION_RESULT.to_string()),
+            None => Ok(None),
         }
     }
 
@@ -2132,6 +2236,9 @@ impl Inner {
                         );
                     }
                     let ended = self.settle_inputs(session_id, control, client, &events, false);
+                    // The model did not wait for the answers. Another step may
+                    // follow, which knows nothing of the questions.
+                    self.cancel_questions_for_session(session_id, SessionStatus::Running);
                     let follows = control.follows(ended.running_again);
                     let step = if follows {
                         None
@@ -2176,6 +2283,9 @@ impl Inner {
                         self.emit_stream_error(native_ref, message);
                     }
                     let ended = self.settle_inputs(session_id, control, client, &events, true);
+                    // Nor may one stay open for the next step or in the way
+                    // of the question `recover` asks.
+                    self.cancel_questions_for_session(session_id, SessionStatus::Running);
                     let follows = control.follows(ended.running_again);
                     if !follows && let (Some(fallback), Some(message)) = (&mut fallback, &report) {
                         let recovery = self.recover(
@@ -2284,7 +2394,7 @@ impl Inner {
             return None;
         }
         let run = runs.remove(session_id)?;
-        self.withdraw_permissions(session_id);
+        self.withdraw_questions(session_id);
         report();
         if status == SessionStatus::Error || run.control.is_cancelled() {
             self.return_inputs(session_id, InputQueue::take_all);
@@ -3015,6 +3125,7 @@ impl Inner {
             workflows: std::sync::Arc::new(Mutex::new(std::collections::HashMap::new())),
             subagent_slots: crate::subagent::SubagentSlots::new(2),
             pending: Mutex::new(HashMap::new()),
+            question_wait: Mutex::new(QUESTION_CONTINUATION_TIMEOUT),
             runs: Mutex::new(HashMap::new()),
             inputs: Mutex::new(HashMap::new()),
             restoring: Mutex::new(HashSet::new()),
@@ -3377,7 +3488,7 @@ fn build_tools(inner: &Arc<Inner>, session_id: &str, config: &Config) -> Vec<Eht
         let wf = Arc::clone(inner);
         let wf_session = session_id.to_string();
         list.push(EhtTool {
-            name: "eht_workflow".to_string(),
+            name: EHT_WORKFLOW_TOOL.to_string(),
             description: concat!(
                 "Run a dynamic workflow: JavaScript orchestrating concurrent `agent()` ",
                 "subagent calls. The script starts with `export const meta` and is ",
@@ -3529,6 +3640,8 @@ fn handle_state_update(
                     ));
                 }
                 *lock(&run.updated_this_turn) = true;
+                // An earlier `done` of this turn no longer holds.
+                *lock(&run.last_status) = None;
                 return Err(feedback);
             }
             // The advisor reviews the completed run for reference before it
@@ -3627,7 +3740,12 @@ mod tests {
     #[cfg(unix)]
     mod permission;
     #[cfg(unix)]
+    mod questions;
+    #[cfg(unix)]
+    mod session_mbt;
+    #[cfg(unix)]
     mod steering;
+    mod workflow_mbt;
 
     use super::*;
     use crate::testharness::FakeHarness;
@@ -3748,10 +3866,17 @@ mod tests {
 
     #[cfg(unix)]
     fn app_on(fake: &FakeHarness) -> Arc<EhtApp> {
+        app_with_sink(fake, Arc::new(Recorder::default()))
+    }
+
+    /// Like the real app, and unlike `new_for_tests_with_client`, this one
+    /// connects anew for every turn.
+    #[cfg(unix)]
+    fn app_with_sink(fake: &FakeHarness, sink: Arc<Recorder>) -> Arc<EhtApp> {
         let socket = fake.socket().to_path_buf();
         let connect: JcodeConnector = Arc::new(move || Ok(crate::testharness::connect_to(&socket)));
         Arc::new(EhtApp {
-            inner: Arc::new(Inner::new(Arc::new(Recorder::default()), connect, None)),
+            inner: Arc::new(Inner::new(sink, connect, None)),
         })
     }
 

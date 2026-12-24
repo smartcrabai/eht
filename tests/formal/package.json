@@ -1,0 +1,13 @@
+{
+  "name": "eht-formal-spec",
+  "private": true,
+  "scripts": {
+    "typecheck": "for spec in *.qnt; do quint typecheck $spec || exit 1; done",
+    "test": "quint test workflow.qnt --seed=211 && quint test tui_session.qnt --seed=211",
+    "run": "for spec in workflow tui_session; do quint run $spec.qnt --invariant=safety --max-steps=30 --max-samples=5000 --seed=211 || exit 1; done",
+    "mbt": "cargo test --locked --lib _mbt:: -- --ignored --nocapture"
+  },
+  "devDependencies": {
+    "@informalsystems/quint": "0.35.0"
+  }
+}

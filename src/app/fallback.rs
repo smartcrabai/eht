@@ -19,9 +19,7 @@ use jcode_sdk::api::ApiEvent;
 use jcode_sdk::{EventStream, JcodeClient};
 use serde_json::json;
 
-use super::{
-    EVENT_POLL_INTERVAL, Inner, QUESTION_CONTINUATION_RESULT, RunControl, configure_session_tools,
-};
+use super::{EVENT_POLL_INTERVAL, Inner, RunControl, configure_session_tools};
 use crate::tools::{EhtTool, Question};
 use crate::{models, types::Session};
 
@@ -471,17 +469,15 @@ impl Inner {
             "{failed}: {}. Not switching by itself: a tool could run twice.",
             class.label()
         );
+        let wait = *super::lock(&self.question_wait);
         loop {
-            let answer = self.ask_question(
-                session_id,
-                Question {
-                    question: question.clone(),
-                    options: Some(vec![go.clone(), STOP_CHOICE.to_string()]),
-                },
-            );
-            match answer {
-                Ok(answer) if answer == QUESTION_CONTINUATION_RESULT => {}
-                Ok(answer) => return answer == go,
+            let question = Question {
+                question: question.clone(),
+                options: Some(vec![go.clone(), STOP_CHOICE.to_string()]),
+            };
+            match self.ask_question_inner(session_id, question, wait, None, None) {
+                Ok(Some(answer)) => return answer == go,
+                Ok(None) => {}
                 Err(_) => return false,
             }
         }

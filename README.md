@@ -67,7 +67,9 @@ EHT's custom tools. Plan Mode uses an explicit safe allowlist and disables all
 write-class tools, including `replace`; this is not claimed to match the old
 `--tool-profile minimal`. Before jcode's fixed 120-second SDK callback deadline,
 EHT returns a continuation instruction; the modal remains open and the model
-must re-call `eht_question` with the same arguments until the user answers.
+must re-call `eht_question` with the same arguments until the user answers. The
+approvals of plans, specs and workflows wait the same way. A question that is
+still open when the turn ends is withdrawn.
 SDK cancellation requests harness cancellation, not the former process-group
 `SIGKILL`, so EHT cannot guarantee forceful termination of tool subprocesses.
 See [ADR-0015](docs/adr/0015-jcode-sdk.md) for details.
@@ -327,6 +329,15 @@ cargo run -- [workspace]
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+```
+
+`tests/formal/workflow.qnt` and `tests/formal/tui_session.qnt` are also replayed
+against the implementation; this needs Node.js 22:
+
+```sh
+cd tests/formal
+npm ci
+npm run mbt
 ```
 
 ## Build

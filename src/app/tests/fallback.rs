@@ -378,3 +378,27 @@ fn a_config_change_during_a_request_leaves_its_candidates() {
     assert_eq!(f.models_sent(), ["first", "second"]);
     f.app.shutdown();
 }
+
+#[test]
+fn a_question_the_failed_turn_left_open_does_not_block_asking_to_continue() {
+    let f = fixture();
+    *lock(&f.app.inner.question_wait) = std::time::Duration::from_millis(20);
+    f.app.send_prompt(&f.session.id, "hold").unwrap();
+    wait_until(|| f.models_sent().len() == 1);
+    f.fake.ask_question("first?");
+    f.question(1);
+    f.fake.fail_with(RATE_LIMIT);
+    let asked = f.question(2);
+    assert!(
+        asked.to_string().contains("Continue with second"),
+        "{asked}"
+    );
+    f.answer(&asked, "Continue with second");
+    // The fake daemon holds the prompt again.
+    wait_until(|| f.models_sent().len() == 2);
+    f.fake.finish();
+    wait_until(|| f.status() == SessionStatus::Idle);
+    assert_eq!(f.models_sent(), ["first", "second"]);
+    assert!(lock(&f.app.inner.pending).is_empty());
+    f.app.shutdown();
+}

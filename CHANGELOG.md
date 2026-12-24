@@ -6,7 +6,7 @@
 
 - **eht 0.4.0 and earlier run a folder's commands as soon as you open it, without asking. Upgrade.** Running `eht` in a repository you cloned starts every MCP server in its `.jcode/mcp.json`, `.mcp.json` or `.claude/mcp.json` with your permissions and the jcode daemon's environment, because jcode starts them without approval ([jcode#1176](https://github.com/1jehuang/jcode/issues/1176)). The `hooks.pre_tool`, `hooks.post_tool` and `modes.finish` commands of its `.eht/config.yaml` also run unasked.
 - eht now lists these commands and asks before it opens such a folder, and asks again when any of those files changes ([folder trust](README.md#folder-trust)). Run without a terminal, it refuses an unapproved folder.
-- eht now starts `jcode serve` and `jcode api-bridge` in a directory of its own, so the daemon no longer loads the MCP servers of the directory you happened to be in. A daemon that is already running keeps what it loaded: after upgrading, run `jcode server reload` or restart it.
+- eht now starts `jcode serve` and `jcode api-bridge` in a directory of its own, so the daemon no longer loads the MCP servers of the directory you happened to be in. **After upgrading, quit eht and jcode and run `jcode server stop --force`** (it ends live sessions): a daemon that eht 0.4.0 or earlier started in an untrusted directory keeps that directory's MCP servers. `jcode server reload` is not enough, as it leaves the daemon running when the jcode binary has not changed.
 
 ### Sign in from the terminal UI
 

@@ -62,9 +62,9 @@ pub struct FakeHarnessState {
     pub runtime_provider: Option<String>,
     /// Models set per session.
     pub models_set: Vec<String>,
-    /// Reasoning efforts set, in order; `""` clears.
+    /// Reasoning efforts set, in order; a blank one clears.
     pub efforts_set: Vec<String>,
-    /// Test hook: refuse an empty reasoning effort.
+    /// Test hook: refuse to clear the reasoning effort.
     pub refuse_effort_clear: bool,
     /// How the next messages on a model fail, by model.
     pub failures: std::collections::HashMap<String, std::collections::VecDeque<FakeFailure>>,
@@ -383,7 +383,14 @@ impl FakeHarness {
                             }
                             ApiRequest::SetReasoningEffort { effort, .. } => {
                                 let mut state = lock(&server_state);
-                                let event = if effort.is_empty() && state.refuse_effort_clear {
+                                // jcode's bridge takes no empty effort.
+                                let event = if effort.is_empty() {
+                                    ApiEvent::Error {
+                                        code: api::ErrorCode::InvalidRequest,
+                                        message: "set_reasoning_effort needs a non-empty `effort`"
+                                            .into(),
+                                    }
+                                } else if effort.trim().is_empty() && state.refuse_effort_clear {
                                     ApiEvent::Error {
                                         code: api::ErrorCode::Internal,
                                         message: "cannot clear".into(),

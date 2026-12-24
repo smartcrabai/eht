@@ -704,7 +704,7 @@ impl Inner {
         // Without a runtime answer, a Provider chosen by name is the one a
         // turn is held to; `auto` names none.
         let provider = providers.get(&session.id).unwrap_or(&session.provider);
-        empty_effort_clears(provider)
+        clears_with_blank(provider)
     }
 
     /// The effective mode of one Session: explicit override, else the
@@ -3405,9 +3405,13 @@ fn configure_session_tools(
     Ok(())
 }
 
-/// Whether an empty effort is known to clear an override on this runtime
-/// Provider (jcode v1.10.1: the Claude and `OpenAI` providers).
-fn empty_effort_clears(provider: &str) -> bool {
+/// Sent to clear an effort override. jcode's harness API rejects an empty
+/// string; the Claude and `OpenAI` providers trim a space to nothing.
+const CLEAR_EFFORT: &str = " ";
+
+/// Whether [`CLEAR_EFFORT`] is known to clear an override on this runtime
+/// Provider.
+fn clears_with_blank(provider: &str) -> bool {
     ["claude", "anthropic", "anthropicapi", "openai", "openaiapi"]
         .iter()
         .any(|known| provider_matches_runtime(known, provider))
@@ -3431,9 +3435,9 @@ fn apply_effort(
             .get_runtime_info(native_ref)
             .ok()
             .and_then(|runtime| runtime.provider)
-            .is_some_and(|provider| empty_effort_clears(&provider))
+            .is_some_and(|provider| clears_with_blank(&provider))
     {
-        match client.set_reasoning_effort(native_ref, "") {
+        match client.set_reasoning_effort(native_ref, CLEAR_EFFORT) {
             Ok(()) => {
                 inner.sessions.set_effort_sent(&session.id, false)?;
             }
@@ -5652,7 +5656,7 @@ mod tests {
         // The override is gone from the config: the next turn clears it.
         std::fs::remove_file(dir.path().join(".eht/config.yaml")).unwrap();
         send_and_settle(&fake, &app, &session.id);
-        assert_eq!(lock(&fake.state).efforts_set, ["high", ""]);
+        assert_eq!(lock(&fake.state).efforts_set, ["high", CLEAR_EFFORT]);
     }
 
     #[cfg(unix)]
@@ -5675,10 +5679,18 @@ mod tests {
             send_and_settle(&fake, &app, id);
             assert_eq!(app.cycle_effort(id).unwrap(), None, "{provider}");
             send_and_settle(&fake, &app, id);
-            assert_eq!(lock(&fake.state).efforts_set, ["high", ""], "{provider}");
+            assert_eq!(
+                lock(&fake.state).efforts_set,
+                ["high", CLEAR_EFFORT],
+                "{provider}"
+            );
             assert!(!stored(&app, id).effort_sent);
             send_and_settle(&fake, &app, id);
-            assert_eq!(lock(&fake.state).efforts_set, ["high", ""], "{provider}");
+            assert_eq!(
+                lock(&fake.state).efforts_set,
+                ["high", CLEAR_EFFORT],
+                "{provider}"
+            );
         }
     }
 

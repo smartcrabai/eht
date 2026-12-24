@@ -105,6 +105,7 @@ jcode-sdk = { git = "https://github.com/1jehuang/jcode", tag = "v1.10.1" }
 libc = "0.2"
 
 [dev-dependencies]
+quint-connect = "0.1.2"
 
 [profile.release]
 codegen-units = 1

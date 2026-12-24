@@ -47,6 +47,7 @@ impl Inner {
                 client: client.clone(),
                 request_id: request_id.to_string(),
             }),
+            approval: None,
         };
         // An interrupt marks the run first and then withdraws what is open.
         let runs = lock(&self.runs);
@@ -125,12 +126,11 @@ impl Inner {
         Ok(())
     }
 
-    /// Withdraw the permission requests of a turn that ends.
-    pub(super) fn withdraw_permissions(&self, session_id: &str) {
+    /// Withdraw what a turn that ends still asks: nobody waits for the answer
+    /// any more.
+    pub(super) fn withdraw_questions(&self, session_id: &str) {
         let withdrawn: Vec<_> = lock(&self.pending)
-            .extract_if(|_, question| {
-                question.session_id == session_id && question.permission.is_some()
-            })
+            .extract_if(|_, question| question.session_id == session_id)
             .collect();
         for (_, question) in withdrawn {
             self.reject_pending_question(&question);

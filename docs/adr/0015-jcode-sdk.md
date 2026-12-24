@@ -34,7 +34,10 @@ The SDK's custom-tool callback has a fixed 120-second deadline. EHT preserves
 long human waits by returning a continuation result before that deadline; the
 result instructs the model to call `eht_question` again with the same
 arguments. EHT keeps the same question modal and answer state across calls,
-including answers received between calls.
+including answers received between calls. The approvals that `eht_plan`,
+`eht_spec`, and `eht_workflow` ask for work the same way: the repeated call goes
+on with the question it already asked. A question ends with its turn, because no
+later call would fetch the answer.
 
 SDK session creation has no provider-selection field, and the SDK provider catalog is not authenticated status. The retained auth-status probe can show signed-in providers but cannot bind one to an SDK-created session; EHT therefore cannot promise the old provider picker or per-session provider-binding behavior. Model changes and reasoning effort can be applied through SDK session APIs; they do not change an already-running turn. The SDK has no API to clear a persisted reasoning override, so EHT rejects resetting an explicit effort to the inherited default and leaves the explicit `None` choice available.
 

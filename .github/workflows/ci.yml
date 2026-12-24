@@ -36,3 +36,20 @@ jobs:
 
       - name: Test
         run: cargo test --workspace --locked
+
+      - name: Setup Node
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: '22'
+
+      - name: Install Quint
+        run: npm ci
+        working-directory: tests/formal
+
+      - name: Check the formal models
+        run: npm run typecheck && npm test && npm run run
+        working-directory: tests/formal
+
+      - name: Replay the formal models
+        run: npm run mbt
+        working-directory: tests/formal

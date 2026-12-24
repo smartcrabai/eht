@@ -84,6 +84,8 @@ pub struct FakeHarnessState {
     pub permissions: Vec<(String, jcode_sdk::api::PermissionDecision)>,
     /// Providers whose API key was saved.
     pub saved_keys: Vec<String>,
+    /// Providers the runtime was told to reload the credential of.
+    pub auth_changes: Vec<String>,
     /// Arguments of the logout commands run.
     pub logouts: Vec<Vec<String>>,
     /// Test hook: refuse API keys, repeating the key in the error.
@@ -412,6 +414,10 @@ impl FakeHarness {
                                     frame.id,
                                     ApiEvent::Sessions { sessions },
                                 );
+                            }
+                            ApiRequest::NotifyAuthChanged { provider } => {
+                                lock(&server_state).auth_changes.push(provider);
+                                reply(&mut *lock(&writer), frame.id, ApiEvent::Ok);
                             }
                             ApiRequest::SetApiKey { provider, api_key } => {
                                 let mut state = lock(&server_state);

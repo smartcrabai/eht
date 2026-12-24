@@ -99,12 +99,13 @@ impl Composer {
         self.history.back().map(String::as_str)
     }
 
-    /// Take the text for sending and remember it in the history.
-    pub(crate) fn submit(&mut self) -> String {
+    /// Take the text for sending and remember it in the history, unless
+    /// `keep` says that it must not be.
+    pub(crate) fn submit(&mut self, keep: impl FnOnce(&str) -> bool) -> String {
         let text = std::mem::take(&mut self.text);
         self.clear();
         let text = text.trim();
-        if !text.is_empty() && self.history.back().is_none_or(|last| last != text) {
+        if !text.is_empty() && self.history.back().is_none_or(|last| last != text) && keep(text) {
             self.remember(text.to_string());
         }
         text.to_string()
@@ -517,7 +518,7 @@ mod tests {
         let mut composer = Composer::default();
         for n in 0..=MAX_HISTORY {
             composer.insert(&format!("entry {n}"));
-            assert_eq!(composer.submit(), format!("entry {n}"));
+            assert_eq!(composer.submit(|_| true), format!("entry {n}"));
         }
         composer.insert("draft");
         press(&mut composer, &[KeyCode::Up; MAX_HISTORY + 5]);
@@ -531,7 +532,7 @@ mod tests {
     #[test]
     fn editing_a_recalled_entry_keeps_the_replaced_draft_in_the_history() {
         let mut composer = Composer::from("old");
-        composer.submit();
+        composer.submit(|_| true);
         composer.insert("draft");
         press(&mut composer, &[KeyCode::Up, KeyCode::Char('!')]);
         assert_eq!(shown(&composer), "old!|");

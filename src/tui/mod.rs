@@ -4,9 +4,12 @@
 //! [`model::Model`]; key presses become [`model::Action`]s that run on worker
 //! threads, because several backend calls block (the auth probe, cancellation).
 
+mod auth_worker;
 mod choices;
 pub mod composer;
 mod files;
+#[cfg(all(test, unix))]
+mod login_tests;
 pub mod model;
 pub mod view;
 
@@ -27,6 +30,7 @@ use ratatui::crossterm::execute;
 use serde_json::{Value, json};
 
 use crate::app::{EhtApp, EventSink};
+use auth_worker::AuthWorkers;
 use model::{Action, Model};
 
 /// Whether `terminal-browser` is on `PATH`; checked once.
@@ -195,9 +199,11 @@ pub fn run(
         Startup::Resume(id) => dispatch(app, tx, Action::ResumeSession(id)),
         Startup::ListAndExit => {}
     }
-    let result = event_loop(&mut terminal, app, &mut model, tx, rx);
+    let mut auth = AuthWorkers::new();
+    let result = event_loop(&mut terminal, app, &mut model, &mut auth, tx, rx);
     let _ = leave_modes(&mut io::stdout());
     ratatui::restore();
+    auth.shutdown();
     result
 }
 
@@ -205,6 +211,7 @@ fn event_loop(
     terminal: &mut DefaultTerminal,
     app: &Arc<EhtApp>,
     model: &mut Model,
+    auth: &mut AuthWorkers,
     tx: &Sender<Frame>,
     rx: &Receiver<Frame>,
 ) -> Result<()> {
@@ -216,6 +223,12 @@ fn event_loop(
     while !model.quit {
         while let Ok((name, payload)) = rx.try_recv() {
             dirty |= apply_frame(model, &name, &payload);
+        }
+        while let Some(event) = auth.try_recv() {
+            if let Some(action) = model.on_auth(event) {
+                route(app, tx, auth, action);
+            }
+            dirty = true;
         }
         dirty |= model.files.arrived();
         dirty |= model.expire_quit(Instant::now());
@@ -247,15 +260,16 @@ fn event_loop(
             wait = Duration::ZERO;
             let (action, changed) = handle_event(model, event::read()?);
             if let Some(action) = action {
-                dispatch(app, tx, action);
+                route(app, tx, auth, action);
             }
             dirty |= changed;
             if let Some(text) = model.clipboard.take() {
+                let label = model
+                    .clipboard_label
+                    .take()
+                    .unwrap_or("the latest response");
                 match write_clipboard(&mut io::stdout(), &text) {
-                    Ok(()) => {
-                        model.notice =
-                            Some("Sent the latest response to the clipboard".to_string());
-                    }
+                    Ok(()) => model.notice = Some(format!("Sent {label} to the clipboard")),
                     Err(error) => model.command_diagnostic(format!("could not copy: {error}")),
                 }
                 dirty = true;
@@ -335,6 +349,14 @@ fn apply_frame(model: &mut Model, name: &str, payload: &Value) -> bool {
         _ => model.apply_event(name, payload),
     }
     revision != model.revision
+}
+
+/// Hand an action to the worker that runs it.
+fn route(app: &Arc<EhtApp>, tx: &Sender<Frame>, auth: &mut AuthWorkers, action: Action) {
+    match action {
+        Action::Auth(action) => auth.run(action),
+        action => dispatch(app, tx, action),
+    }
 }
 
 /// Run one action on a worker thread; failures come back as a notice.
@@ -435,6 +457,8 @@ pub(crate) fn execute(app: &EhtApp, action: Action) -> Result<Option<Frame>> {
             spawn_browser(&url);
             None
         }
+        // `route` hands these to the login workers instead.
+        Action::Auth(_) => None,
         Action::SetMode { session_id, mode } => {
             app.set_mode(&session_id, &mode)?;
             Some(("tui.notice".to_string(), json!(format!("Mode set: {mode}"))))

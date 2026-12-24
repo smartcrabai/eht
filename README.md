@@ -86,6 +86,9 @@ eht logout <provider>
 eht auth status
 ```
 
+In the terminal UI, `/login`, `/logout` and `/auth` do the same without leaving
+the chat ([Signing in from the chat](#signing-in-from-the-chat)).
+
 EHT stores nothing of its own: these commands use jcode's credential store
 (ADR-0014, ADR-0026), so existing `jcode login` sign-ins keep working, and
 other tools that use your jcode logins are affected by a change made here. EHT
@@ -116,11 +119,30 @@ The same goes for OAuth tokens: after logging out of `openai` or `claude`,
 `openai-auth.bak` or `auth.bak` in `$JCODE_HOME` (default `~/.jcode`) can still
 hold them. `eht logout` prints the path; logout does not revoke them upstream.
 
+### Signing in from the chat
+
+- `/login` opens a list of providers, marked `(logged in)` where a login
+  exists. Type to filter, then Enter. `/login <provider>` starts directly.
+  Neither needs a Session, and both work while the agent is working.
+- A panel above the message box shows the sign-in URL and, for GitHub Copilot,
+  the device code. Ctrl+Y sends the URL to your clipboard.
+- A pasted code or URL and an API key are never drawn, and are not kept in the
+  message history. Ctrl+U clears what you entered.
+- Replacing a login asks `[y/N]` first; Enter keeps the old one.
+- Esc or Ctrl+C cancels the login only: the running turn goes on. If the
+  sign-in was already under way, EHT says that it may have been saved; check
+  `/auth`. Quitting cancels a login too.
+- While the panel is open you cannot type messages. Tab moves between it and a
+  waiting question.
+- `/logout` lists what can be removed, `/logout <provider>` asks right away,
+  and `/auth` shows the status in the chat.
+
 ### Over SSH
 
 Run `eht login` on the remote machine, open the printed URL in your local
 browser and paste the code, or for OpenAI the address of the page the browser
-failed to load (`http://localhost:...`), back into the terminal.
+failed to load (`http://localhost:...`), back into the terminal. In the
+terminal UI, Ctrl+Y copies the URL to your local clipboard (OSC 52).
 
 EHT retains the `jcode --no-update auth status --json` probe to display
 authenticated providers; the SDK's provider catalog does not report which
@@ -277,6 +299,9 @@ an edit, or the latest output of a running command. Ctrl-E shows the stored
 output of every tool as it is. After a failed turn, Up in the empty composer
 recalls the message.
 
+`/login`, `/logout` and `/auth` are described under
+[Signing in from the chat](#signing-in-from-the-chat).
+
 `/model`, `/effort`, `/mode`, `/plan` and `/show` without an argument open a
 list of their arguments; `/show` asks for the category and then the mode. The
 `/model` list holds the models of the logged-in providers and marks the current
@@ -293,6 +318,7 @@ back to the composer to type prompts or commands while the dock stays open.
 | Anywhere | Tab / Shift-Tab cycle through the composer and open panes (forward / backward). Page Up / Page Down and the mouse wheel scroll the transcript, and End returns to its latest line. Ctrl-C interrupts the active turn (keeping the composer draft) or, when nothing runs, clears the draft; a second Ctrl-C within 2 seconds quits. Ctrl-E toggles folded output, and Ctrl-D quits when both the composer and question-answer buffers are empty. Quitting restores the terminal, then waits up to 2 seconds for jcode to take the cancellation of a running turn. |
 | Composer | Enter submits a prompt or command. `?` in an empty message shows the same help as `/help`; anywhere else it is text. Ctrl-J inserts a newline. Up / Down move between lines, then through earlier inputs. In the open suggestion list of `/` commands or `@` files, Up / Down select, and Tab completes. Enter runs the selected command, or completes it if it still needs an argument; a command that has a list opens it. Esc closes that list, or else interrupts the active turn. |
 | Argument list | Up / Down select, typing narrows the list, Enter applies the choice, and Esc closes it without interrupting the turn. Ctrl-C closes it and acts as a first press. A question or permission request that arrives leaves the keys on the list; press Tab to answer it. |
+| Login or logout | Esc or Ctrl-C cancels it without interrupting the turn. `y` accepts a `[y/N]` question; `n` or Enter declines. Enter submits the hidden input, Ctrl-U clears it, Ctrl-Y copies the sign-in URL, and Up / Down scroll. |
 | Question or approval | Up / Down select an option or scroll a question without options. Shift-Page Up / Shift-Page Down scroll the question pane. Enter submits the selection or a typed answer. `1` through `9` send the corresponding option immediately when the question-answer buffer is empty, even with a composer draft. |
 | Permission request | As above, with Allow, Allow always and Deny, and without typed answers. It does not take the focus from a composer draft; press Tab to answer it. |
 | Workflows | Up / Down select or scroll. Enter / Right drill down or expand agent detail. Left / Esc go back, and Esc closes the pane at the run list. `j` / `k` scroll agent detail, `f` cycles the agent filter, `p` pauses or resumes the run, `s` saves its script, `x` stops the run or selected agent, and `r` restarts the selected agent. |

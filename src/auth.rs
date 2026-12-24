@@ -3,6 +3,9 @@
 //! jcode's credential store is the only one: OAuth and device codes go through
 //! the SDK's [`AuthClient`], API keys and logout through the runtime. Keys,
 //! codes and tokens are never printed, logged or put into errors.
+//!
+//! The terminal UI's `/login`, `/logout` and `/auth` run the same rules and
+//! flows: only how a flow talks to the user differs ([`LoginUi`]).
 
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::PathBuf;
@@ -13,7 +16,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use jcode_sdk::api::{ErrorCode, RuntimeCommand};
 use jcode_sdk::{
     AuthClient, AuthFlow, AuthInputKind, AuthOptions, AuthPrompt, AuthResult, ErrorKind,
-    LoginMethod, LoginProvider,
+    JcodeClient, LoginMethod, LoginProvider,
 };
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind, KeyModifiers,
@@ -28,7 +31,20 @@ const SHARED_STORE: &str = "This credential store is shared: other tools that us
 /// Providers `eht logout` cannot remove: the runtime has no entry point.
 const NO_LOGOUT: [&str; 5] = ["gemini", "antigravity", "google", "copilot", "jcode"];
 
-fn auth_client() -> AuthClient {
+/// How the command line names the status command.
+const CLI_STATUS: &str = "`eht auth status`";
+
+/// A key, code or pasted URL on its way to jcode; `Debug` never shows it.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct Secret(pub(crate) String);
+
+impl std::fmt::Debug for Secret {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[redacted]")
+    }
+}
+
+pub(crate) fn auth_client() -> AuthClient {
     AuthClient::new(AuthOptions {
         binary: jcode::binary().into(),
         ..AuthOptions::default()
@@ -41,19 +57,29 @@ fn auth_client() -> AuthClient {
 ///
 /// Returns an error when the jcode CLI cannot report its authentication state.
 pub fn status() -> Result<()> {
-    let providers = jcode::auth_status()?;
-    let configured: Vec<&ProviderStatus> = providers.iter().filter(|p| is_configured(p)).collect();
-    if configured.is_empty() {
-        println!("Not logged in to any provider. Run: eht login");
-    }
-    for p in configured {
-        println!("{:<20} {:<12} {}", p.id, p.status, p.display_name);
+    for line in status_lines(&jcode::auth_status()?, "eht login") {
+        println!("{line}");
     }
     Ok(())
 }
 
+/// One line for each Provider with a credential.
+pub(crate) fn status_lines(providers: &[ProviderStatus], login_command: &str) -> Vec<String> {
+    let lines: Vec<String> = providers
+        .iter()
+        .filter(|p| is_configured(p))
+        .map(|p| format!("{:<20} {:<12} {}", p.id, p.status, p.display_name))
+        .collect();
+    if lines.is_empty() {
+        return vec![format!(
+            "Not logged in to any provider. Run: {login_command}"
+        )];
+    }
+    lines
+}
+
 /// A credential exists, even if it no longer works.
-fn is_configured(provider: &ProviderStatus) -> bool {
+pub(crate) fn is_configured(provider: &ProviderStatus) -> bool {
     provider.status.trim() != "not_configured"
 }
 
@@ -67,7 +93,7 @@ pub fn login(provider: Option<&str>) -> Result<()> {
     let client = auth_client();
     let statuses = jcode::auth_status().ok();
     let provider = match provider {
-        Some(input) => resolve_login(&client, input)?,
+        Some(input) => resolve_login(&client, input, "`eht login`")?,
         None => pick_provider(&client, statuses.as_deref().unwrap_or_default())?,
     };
     if provider.method != LoginMethod::ApiKey && !std::io::stdin().is_terminal() {
@@ -77,21 +103,29 @@ pub fn login(provider: Option<&str>) -> Result<()> {
             provider.id
         );
     }
-    // An unreadable status counts as logged in: ask before overwriting.
-    let logged_out = statuses
-        .iter()
-        .flatten()
-        .any(|p| p.id == provider.id && !is_configured(p));
-    if !logged_out {
-        confirm(&format!(
-            "Replace the stored login for {}, if there is one? {SHARED_STORE}",
-            provider.display_name
-        ))?;
+    if may_be_logged_in(statuses.as_deref(), provider.id) {
+        confirm(&replace_question(&provider))?;
     }
     match provider.method {
         LoginMethod::ApiKey => login_with_key(&provider),
         LoginMethod::OAuth | LoginMethod::DeviceCode => login_in_browser(&client, &provider),
     }
+}
+
+/// Whether a login could overwrite a credential. An unreadable status, and a
+/// Provider the status does not name, count as logged in.
+pub(crate) fn may_be_logged_in(statuses: Option<&[ProviderStatus]>, id: &str) -> bool {
+    !statuses
+        .into_iter()
+        .flatten()
+        .any(|p| p.id == id && !is_configured(p))
+}
+
+pub(crate) fn replace_question(provider: &LoginProvider) -> String {
+    format!(
+        "Replace the stored login for {}, if there is one? {SHARED_STORE}",
+        provider.display_name
+    )
 }
 
 /// Why `eht login` leaves a Provider out, for those jcode itself lists.
@@ -108,24 +142,35 @@ fn login_refusal(id: &str) -> Option<&'static str> {
     }
 }
 
-fn resolve_login(client: &AuthClient, input: &str) -> Result<LoginProvider> {
+pub(crate) fn resolve_login(
+    client: &AuthClient,
+    input: &str,
+    list_command: &str,
+) -> Result<LoginProvider> {
     // The input is not echoed back: it could be a key typed in the wrong place.
-    let provider = client.resolve_provider(input).context(
-        "unsupported provider. Run `eht login` to pick from the list; others may work with \
-         `jcode login`",
-    )?;
+    let provider = client.resolve_provider(input).with_context(|| {
+        format!(
+            "unsupported provider. Run {list_command} to pick from the list; others may work \
+             with `jcode login`"
+        )
+    })?;
     match login_refusal(provider.id) {
         Some(reason) => bail!(reason),
         None => Ok(provider),
     }
 }
 
-fn pick_provider(client: &AuthClient, statuses: &[ProviderStatus]) -> Result<LoginProvider> {
-    let providers: Vec<LoginProvider> = client
+/// The Providers a login is offered for.
+pub(crate) fn login_providers(client: &AuthClient) -> Vec<LoginProvider> {
+    client
         .providers()
         .into_iter()
         .filter(|p| login_refusal(p.id).is_none())
-        .collect();
+        .collect()
+}
+
+fn pick_provider(client: &AuthClient, statuses: &[ProviderStatus]) -> Result<LoginProvider> {
+    let providers = login_providers(client);
     for (index, p) in providers.iter().enumerate() {
         let mark = if statuses.iter().any(|s| s.id == p.id && is_configured(s)) {
             " (logged in)"
@@ -174,9 +219,9 @@ fn login_with_key(provider: &LoginProvider) -> Result<()> {
         let mut line = String::new();
         loop {
             match terminal.poll(&mut line)? {
-                Input::Submit => break line,
-                Input::Cancel => bail!("cancelled; nothing changed"),
-                Input::Waiting => {}
+                Edit::Submit => break line,
+                Edit::Cancel => bail!("cancelled; nothing changed"),
+                Edit::Waiting => {}
             }
         }
     } else {
@@ -184,6 +229,16 @@ fn login_with_key(provider: &LoginProvider) -> Result<()> {
         std::io::stdin().lock().read_line(&mut line)?;
         line
     };
+    println!("{}", save_api_key(&client, provider, &key)?);
+    Ok(())
+}
+
+/// Store `key` for `provider`; returns what to tell the user.
+pub(crate) fn save_api_key(
+    client: &JcodeClient,
+    provider: &LoginProvider,
+    key: &str,
+) -> Result<String> {
     let key = key.trim();
     if key.is_empty() {
         bail!("no API key entered; nothing changed");
@@ -192,8 +247,113 @@ fn login_with_key(provider: &LoginProvider) -> Result<()> {
         .set_api_key(provider.id, key)
         .map_err(|error| anyhow!(error.to_string().replace(key, "[redacted]")))
         .context("could not save the API key")?;
-    println!("Saved the API key for {}.", provider.display_name);
-    Ok(())
+    Ok(format!("Saved the API key for {}.", provider.display_name))
+}
+
+/// What a waiting browser or device login asks of the user.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Wait {
+    /// Approval of the device code on the provider's page.
+    Device,
+    /// The browser redirect, or a pasted code or URL.
+    Paste {
+        /// The redirect can arrive by itself.
+        listener: bool,
+    },
+}
+
+/// What the user did while a login waits.
+pub(crate) enum Input {
+    Waiting,
+    /// The hidden input was entered.
+    Submit(String),
+    Cancel,
+}
+
+/// How [`browser_login`] talks to the user.
+pub(crate) trait LoginUi {
+    /// How this surface names the status command.
+    fn status_command(&self) -> &'static str;
+    /// Before the flow asks jcode for its URL, which can block for long:
+    /// keep a clone of `flow` to cancel that.
+    fn started(&mut self, _flow: &AuthFlow) -> Result<()> {
+        Ok(())
+    }
+    /// Show where to sign in. Called before the browser is opened.
+    fn show(&mut self, prompt: &AuthPrompt) -> Result<()>;
+    /// Say what is waited for now.
+    fn waiting(&mut self, wait: Wait) -> Result<()>;
+    /// The browser redirect arrived and its token exchange has started.
+    fn redirected(&mut self) {}
+    /// Waiting for the redirect gave up; pasting still works.
+    fn callback_timed_out(&mut self, _reason: &str) {}
+    /// The pasted value is being exchanged.
+    fn signing_in(&mut self) -> Result<()>;
+    /// Wait briefly for what the user does next.
+    fn poll(&mut self) -> Result<Input>;
+}
+
+/// The command line: prints, and reads the hidden input in raw mode.
+#[derive(Default)]
+struct CliLogin {
+    /// Raw mode, from the moment there is something to show.
+    terminal: Option<HiddenInput>,
+    line: String,
+}
+
+impl CliLogin {
+    fn terminal(&mut self) -> Result<&HiddenInput> {
+        if self.terminal.is_none() {
+            self.terminal = Some(HiddenInput::start()?);
+        }
+        self.terminal.as_ref().context("no terminal")
+    }
+}
+
+impl LoginUi for CliLogin {
+    fn status_command(&self) -> &'static str {
+        CLI_STATUS
+    }
+
+    fn show(&mut self, prompt: &AuthPrompt) -> Result<()> {
+        let terminal = self.terminal()?;
+        terminal.print(&format!("Open this URL to sign in:\n{}\n", prompt.auth_url))?;
+        if let Some(code) = &prompt.user_code {
+            terminal.print(&format!("Enter this code there: {code}\n"))?;
+        }
+        Ok(())
+    }
+
+    fn waiting(&mut self, wait: Wait) -> Result<()> {
+        let terminal = self.terminal()?;
+        match wait {
+            Wait::Device => terminal.print("Waiting for approval (Ctrl+C to cancel)...\n"),
+            Wait::Paste { listener } => {
+                if listener {
+                    terminal.print(
+                        "Waiting for the browser. If it cannot reach this machine, paste the \
+                         URL it was sent to.\n",
+                    )?;
+                }
+                terminal.print("Paste here and press Enter (input hidden, Ctrl+C to cancel): ")
+            }
+        }
+    }
+
+    fn signing_in(&mut self) -> Result<()> {
+        self.terminal()?.print("\nSigning in...\n")
+    }
+
+    fn poll(&mut self) -> Result<Input> {
+        let terminal = self.terminal.as_ref().context("no terminal")?;
+        Ok(match terminal.poll(&mut self.line)? {
+            Edit::Waiting => Input::Waiting,
+            // Enter on nothing submits nothing.
+            Edit::Submit if self.line.is_empty() => Input::Waiting,
+            Edit::Submit => Input::Submit(std::mem::take(&mut self.line)),
+            Edit::Cancel => Input::Cancel,
+        })
+    }
 }
 
 /// What a worker thread reports.
@@ -205,37 +365,56 @@ enum Done {
 }
 
 fn login_in_browser(client: &AuthClient, provider: &LoginProvider) -> Result<()> {
-    let flow = client.begin(provider.id, None)?;
-    let result = flow
-        .start()
-        .map_err(anyhow::Error::from)
-        .and_then(|prompt| finish_login(&flow, &prompt));
-    // Removes jcode's pending login state; a no-op for the stored credential.
-    let result = match result {
-        Ok(result) => result,
-        Err(error) => {
-            let _ = flow.cancel();
-            return Err(error);
-        }
+    let result = {
+        // Dropped before the outcome is printed: that leaves raw mode.
+        let mut ui = CliLogin::default();
+        browser_login(client, provider, &mut ui)?
     };
-    println!("Logged in to {}.", provider.display_name);
-    if result.validation_warning {
-        println!(
-            "Warning: the credential was saved, but jcode could not verify it. Check with \
-             `eht auth status` before relying on it."
-        );
+    for line in logged_in_lines(provider, result, CLI_STATUS) {
+        println!("{line}");
     }
     Ok(())
 }
 
+/// What a completed browser or device login says.
+pub(crate) fn logged_in_lines(
+    provider: &LoginProvider,
+    result: AuthResult,
+    status_command: &str,
+) -> Vec<String> {
+    let mut lines = vec![format!("Logged in to {}.", provider.display_name)];
+    if result.validation_warning {
+        lines.push(format!(
+            "Warning: the credential was saved, but jcode could not verify it. Check with \
+             {status_command} before relying on it."
+        ));
+    }
+    lines
+}
+
+/// An OAuth or device-code login. Blocks until it is over, so never run it on
+/// a UI thread.
+pub(crate) fn browser_login(
+    client: &AuthClient,
+    provider: &LoginProvider,
+    ui: &mut dyn LoginUi,
+) -> Result<AuthResult> {
+    let flow = client.begin(provider.id, None)?;
+    let result = ui.started(&flow).and_then(|()| {
+        let prompt = flow.start()?;
+        finish_login(&flow, &prompt, ui)
+    });
+    // Removes jcode's pending login state; a no-op for the stored credential.
+    if result.is_err() {
+        let _ = flow.cancel();
+    }
+    result
+}
+
 /// Show the URL and wait for the browser redirect, the pasted value or the
 /// device approval, whichever this login uses.
-fn finish_login(flow: &AuthFlow, prompt: &AuthPrompt) -> Result<AuthResult> {
-    let terminal = HiddenInput::start()?;
-    terminal.print(&format!("Open this URL to sign in:\n{}\n", prompt.auth_url))?;
-    if let Some(code) = &prompt.user_code {
-        terminal.print(&format!("Enter this code there: {code}\n"))?;
-    }
+fn finish_login(flow: &AuthFlow, prompt: &AuthPrompt, ui: &mut dyn LoginUi) -> Result<AuthResult> {
+    ui.show(prompt)?;
     crate::browser::open(&prompt.auth_url);
 
     let (tx, rx) = mpsc::channel();
@@ -247,11 +426,12 @@ fn finish_login(flow: &AuthFlow, prompt: &AuthPrompt) -> Result<AuthResult> {
     let mut pasted = false;
     let mut redirected = false;
     if device {
-        terminal.print("Waiting for approval (Ctrl+C to cancel)...\n")?;
+        ui.waiting(Wait::Device)?;
         let (flow, tx) = (flow.clone(), tx.clone());
         std::thread::spawn(move || tx.send(Done::Submitted(flow.complete_device())));
     } else {
-        if flow.has_callback_listener() {
+        let listener = flow.has_callback_listener();
+        if listener {
             let (flow, tx) = (flow.clone(), tx.clone());
             std::thread::spawn(move || {
                 let progress = tx.clone();
@@ -260,20 +440,19 @@ fn finish_login(flow: &AuthFlow, prompt: &AuthPrompt) -> Result<AuthResult> {
                 });
                 tx.send(Done::Callback(result))
             });
-            terminal.print(
-                "Waiting for the browser. If it cannot reach this machine, paste the URL it \
-                 was sent to.\n",
-            )?;
         }
-        terminal.print("Paste here and press Enter (input hidden, Ctrl+C to cancel): ")?;
+        ui.waiting(Wait::Paste { listener })?;
     }
 
-    let mut line = String::new();
+    // Set once the user cancels, to read what has already been reported first.
+    let mut cancelling = false;
     loop {
         match rx.try_recv() {
             Ok(Done::Redirected) => {
                 redirected = true;
                 exchanges += 1;
+                ui.redirected();
+                continue;
             }
             Ok(Done::Callback(Ok(result)) | Done::Submitted(Ok(result))) => return Ok(result),
             Ok(Done::Submitted(Err(error))) => {
@@ -290,22 +469,30 @@ fn finish_login(flow: &AuthFlow, prompt: &AuthPrompt) -> Result<AuthResult> {
                     }
                 // A pasted value decides for itself, and after a timeout the
                 // URL can still be pasted.
-                } else if !pasted && error.kind != ErrorKind::Timeout {
-                    return Err(error.into());
+                } else if !pasted {
+                    if error.kind != ErrorKind::Timeout {
+                        return Err(error.into());
+                    }
+                    ui.callback_timed_out(&error.to_string());
                 }
             }
             Err(_) => {}
         }
-        match terminal.poll(&mut line)? {
-            Input::Cancel if exchanges > 0 => {
-                bail!("cancelled. The sign-in may already have been saved; check `eht auth status`")
+        if cancelling {
+            if exchanges > 0 {
+                bail!(
+                    "cancelled. The sign-in may already have been saved; check {}",
+                    ui.status_command()
+                );
             }
-            Input::Cancel => bail!("cancelled; nothing changed"),
-            Input::Submit if !device && !pasted && !redirected && !line.is_empty() => {
+            bail!("cancelled; nothing changed");
+        }
+        match ui.poll()? {
+            Input::Cancel => cancelling = true,
+            Input::Submit(value) if !device && !pasted && !redirected => {
                 pasted = true;
                 exchanges += 1;
-                terminal.print("\nSigning in...\n")?;
-                let value = std::mem::take(&mut line);
+                ui.signing_in()?;
                 let (flow, tx) = (flow.clone(), tx.clone());
                 std::thread::spawn(move || {
                     let code = kind == AuthInputKind::AuthCode
@@ -318,15 +505,42 @@ fn finish_login(flow: &AuthFlow, prompt: &AuthPrompt) -> Result<AuthResult> {
                     }))
                 });
             }
-            Input::Submit | Input::Waiting => {}
+            Input::Submit(_) | Input::Waiting => {}
         }
     }
 }
 
-enum Input {
+/// What one terminal event did to a hidden input.
+pub(crate) enum Edit {
     Waiting,
     Submit,
     Cancel,
+}
+
+/// Collect `event` into `line`, which is never shown. Keys, codes and URLs
+/// hold no whitespace, so wrapped pastes are joined.
+pub(crate) fn edit_hidden(line: &mut String, event: &Event) -> Edit {
+    let visible = |c: &char| !c.is_whitespace() && !c.is_control();
+    match event {
+        Event::Paste(text) => line.extend(text.chars().filter(visible)),
+        Event::Key(key) if key.kind != KeyEventKind::Release => {
+            let control = key.modifiers.contains(KeyModifiers::CONTROL);
+            match key.code {
+                KeyCode::Char('c' | 'd') if control => return Edit::Cancel,
+                // A pasted newline is Ctrl+J where bracketed paste is off.
+                KeyCode::Char('j') if control => return Edit::Submit,
+                KeyCode::Char('u') if control => line.clear(),
+                KeyCode::Char(c) if !control && visible(&c) => line.push(c),
+                KeyCode::Backspace => {
+                    line.pop();
+                }
+                KeyCode::Enter => return Edit::Submit,
+                _ => {}
+            }
+        }
+        _ => {}
+    }
+    Edit::Waiting
 }
 
 /// Raw mode: nothing typed or pasted is shown, and Ctrl+C arrives as a key.
@@ -350,33 +564,12 @@ impl HiddenInput {
         Ok(())
     }
 
-    /// Wait briefly for input, collecting it into `line`. Keys, codes and URLs
-    /// hold no whitespace, so wrapped pastes are joined.
-    fn poll(&self, line: &mut String) -> Result<Input> {
-        let visible = |c: &char| !c.is_whitespace() && !c.is_control();
+    /// Wait briefly for input, collecting it into `line`.
+    fn poll(&self, line: &mut String) -> Result<Edit> {
         if !event::poll(Duration::from_millis(50))? {
-            return Ok(Input::Waiting);
+            return Ok(Edit::Waiting);
         }
-        match event::read()? {
-            Event::Paste(text) => line.extend(text.chars().filter(visible)),
-            Event::Key(key) if key.kind != KeyEventKind::Release => {
-                let control = key.modifiers.contains(KeyModifiers::CONTROL);
-                match key.code {
-                    KeyCode::Char('c' | 'd') if control => return Ok(Input::Cancel),
-                    // A pasted newline is Ctrl+J where bracketed paste is off.
-                    KeyCode::Char('j') if control => return Ok(Input::Submit),
-                    KeyCode::Char('u') if control => line.clear(),
-                    KeyCode::Char(c) if !control && visible(&c) => line.push(c),
-                    KeyCode::Backspace => {
-                        line.pop();
-                    }
-                    KeyCode::Enter => return Ok(Input::Submit),
-                    _ => {}
-                }
-            }
-            _ => {}
-        }
-        Ok(Input::Waiting)
+        Ok(edit_hidden(line, &event::read()?))
     }
 }
 
@@ -395,30 +588,51 @@ impl Drop for HiddenInput {
 /// Returns an error for a Provider that cannot be logged out, a declined
 /// confirmation, a jcode too old to log out, or an incomplete removal.
 pub fn logout(input: &str) -> Result<()> {
-    let id = match auth_client().resolve_provider(input) {
+    let id = logout_target(&auth_client(), input, jcode::auth_status, CLI_STATUS)?;
+    confirm(&logout_question(&id))?;
+    remove_credential(&id, &mut |line| println!("{line}"))
+}
+
+/// The id to log out of for `input`; refuses a Provider that cannot be.
+/// `statuses` is asked only for a name jcode cannot log in to from a script.
+pub(crate) fn logout_target(
+    client: &AuthClient,
+    input: &str,
+    statuses: impl FnOnce() -> Result<Vec<ProviderStatus>>,
+    status_command: &str,
+) -> Result<String> {
+    let id = match client.resolve_provider(input) {
         Some(provider) => provider.id.to_string(),
         // jcode can remove more than it can log in to from a script.
-        None => jcode::auth_status()?
+        None => statuses()?
             .into_iter()
             .find(|p| p.id == input)
             .map(|p| p.id)
-            .context("unknown provider; see `eht auth status`")?,
+            .with_context(|| format!("unknown provider; see {status_command}"))?,
     };
-    if NO_LOGOUT.contains(&id.as_str()) {
+    if !can_log_out(&id) {
         bail!(
             "jcode has no way to remove the {id} credential; revoke or remove it with the \
              application or account that owns it"
         );
     }
-    let everything = match id.as_str() {
+    Ok(id)
+}
+
+pub(crate) fn can_log_out(id: &str) -> bool {
+    !NO_LOGOUT.contains(&id)
+}
+
+pub(crate) fn logout_question(id: &str) -> String {
+    let everything = match id {
         "claude" | "openai" => " This removes all of its accounts and the saved API key.",
         _ => "",
     };
-    confirm(&format!("Log out of {id}?{everything} {SHARED_STORE}"))?;
-    remove_credential(&id)
+    format!("Log out of {id}?{everything} {SHARED_STORE}")
 }
 
-fn remove_credential(id: &str) -> Result<()> {
+/// Remove the credential of `id`, reporting what happened to `say`.
+pub(crate) fn remove_credential(id: &str, say: &mut dyn FnMut(String)) -> Result<()> {
     let client = jcode::connect_shared_runtime()?;
     // Runtime commands run in a session; give this one an empty directory.
     let dir = tempfile::tempdir()?;
@@ -437,8 +651,10 @@ fn remove_credential(id: &str) -> Result<()> {
         ),
         other => other?,
     };
-    println!("{}", output.message);
-    print_leftover_backup(id);
+    say(output.message);
+    if let Some(note) = leftover_backup(id) {
+        say(note);
+    }
     client.notify_auth_changed(id)?;
     let errors = output.data["errors"].as_array();
     if let Some(errors) = errors.filter(|errors| !errors.is_empty()) {
@@ -453,23 +669,21 @@ fn remove_credential(id: &str) -> Result<()> {
 
 /// jcode copies a credential file to `.bak` before rewriting it, so removed
 /// OAuth tokens stay in the copy. Only report it: the file is jcode's.
-fn print_leftover_backup(id: &str) {
+fn leftover_backup(id: &str) -> Option<String> {
     let name = match id {
         "openai" => "openai-auth.bak",
         "claude" => "auth.bak",
-        _ => return,
+        _ => return None,
     };
     let jcode_home = std::env::var_os("JCODE_HOME")
         .map(PathBuf::from)
         .or_else(|| home::home_dir().map(|home| home.join(".jcode")));
-    if let Some(path) = jcode_home
+    let path = jcode_home
         .map(|dir| dir.join(name))
-        .filter(|path| path.exists())
-    {
-        println!(
-            "jcode keeps a backup copy that can still hold the removed tokens: {}\n\
-             Delete it if they must be gone.",
-            path.display()
-        );
-    }
+        .filter(|path| path.exists())?;
+    Some(format!(
+        "jcode keeps a backup copy that can still hold the removed tokens: {}\n\
+         Delete it if they must be gone.",
+        path.display()
+    ))
 }

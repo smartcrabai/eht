@@ -36,6 +36,7 @@ pub fn draw(frame: &mut Frame<'_>, model: &Model) {
     let queued_height = u16::try_from(queued.len()).unwrap_or(u16::MAX);
     let fixed_height = heading_height + queued_height + suggestions_height + composer_height + 3;
     let dock_limit = (area.height / 2).min(area.height.saturating_sub(fixed_height));
+    let (login, login_height, dock_limit) = login_dock(model, area, fixed_height, dock_limit);
     let choices = dock::choices(model, area.width);
     let choices_height = choices.as_ref().map_or(0, |choices| {
         let shared = workflow.is_some() || question.is_some();
@@ -68,6 +69,7 @@ pub fn draw(frame: &mut Frame<'_>, model: &Model) {
         wf,
         ask,
         pick,
+        sign_in,
         suggest,
         input,
         footer,
@@ -79,6 +81,7 @@ pub fn draw(frame: &mut Frame<'_>, model: &Model) {
         Constraint::Length(workflow_height),
         Constraint::Length(question_height),
         Constraint::Length(choices_height),
+        Constraint::Length(login_height),
         Constraint::Length(suggestions_height),
         Constraint::Length(composer_height),
         Constraint::Length(1),
@@ -110,9 +113,29 @@ pub fn draw(frame: &mut Frame<'_>, model: &Model) {
     if let Some(choices) = choices {
         choices.draw(frame, pick);
     }
+    if let Some(login) = login {
+        login.draw(frame, sign_in);
+    }
     draw_suggestions(frame, &suggestions, model.input.selected, suggest);
     draw_input(frame, model, composer, cursor, input);
     draw_status(frame, model, footer);
+}
+
+/// The login dock, its rows, and what that leaves of `dock_limit` to the other
+/// docks. A sign-in URL wraps over many rows of a narrow terminal, so the login
+/// takes what it needs and leaves one row of the transcript.
+fn login_dock(
+    model: &Model,
+    area: Rect,
+    fixed_height: u16,
+    dock_limit: u16,
+) -> (Option<dock::Dock<'_>>, u16, u16) {
+    let login = dock::login(model, area.width);
+    let room = area.height.saturating_sub(fixed_height);
+    let height = login
+        .as_ref()
+        .map_or(0, |login| login.height(area.width).min(room));
+    (login, height, dock_limit.min(room - height))
 }
 
 fn draw_heading(frame: &mut Frame<'_>, model: &Model, area: Rect) {
@@ -487,7 +510,9 @@ fn draw_input(
 ) {
     let editing = model.focus == Focus::Input;
     if model.input.is_empty() {
-        lines[0].spans.push(if editing {
+        lines[0].spans.push(if model.login.is_some() {
+            "Login in progress · Esc cancels it".dark_gray()
+        } else if editing {
             "Message eht  ( / commands · @ files )".dark_gray()
         } else {
             "Tab to message eht".dark_gray()

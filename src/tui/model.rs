@@ -18,6 +18,8 @@ use serde_json::Value;
 use super::choices::{ChoiceList, ListKind, SHOW_CATEGORIES};
 use super::composer::{Composer, Query};
 use super::files::FileIndex;
+
+pub(crate) mod login;
 use crate::app::SessionView;
 use crate::event::{TokenUsage, ToolBlock, ToolState};
 use crate::models::Choice;
@@ -25,6 +27,7 @@ use crate::types::{
     AUTO_PROVIDER, ReasoningEffort, SessionStatus, VisibilityCategory, VisibilityMode,
     VisibilitySettings,
 };
+pub use login::AuthAction;
 
 /// Transcript bytes kept per Session; older entries are dropped first so a
 /// long-running Session cannot grow the process without bound.
@@ -87,6 +90,8 @@ pub enum Action {
     WorkflowRestartAgent(String, usize),
     /// `s`: save the run's script as a named workflow file.
     WorkflowSave(String),
+    /// `/login`, `/logout` and `/auth`; runs on the login workers.
+    Auth(AuthAction),
 }
 
 /// What one transcript entry holds.
@@ -247,6 +252,8 @@ pub enum Focus {
     Question,
     /// The list of a command's arguments.
     Choices,
+    /// The open `/login` or `/logout`.
+    Login,
 }
 
 #[derive(Debug, Default, PartialEq, Eq, Deserialize)]
@@ -297,6 +304,8 @@ pub struct Model {
     pub(crate) files: FileIndex,
     /// Text the run loop must hand to the terminal's clipboard.
     pub(crate) clipboard: Option<String>,
+    /// What `clipboard` holds, when it is not the latest response.
+    pub(crate) clipboard_label: Option<&'static str>,
     pub notice: Option<String>,
     pub visibility: VisibilitySettings,
     /// Shows folded Rolling output in full.
@@ -317,8 +326,13 @@ pub struct Model {
     /// Model ids by the `/model` argument that reaches them, from the lists
     /// loaded so far; a profile the user named is not otherwise recognised.
     shown_names: HashMap<String, String>,
-    /// Numbers the `/model` loads, to drop a reply nothing waits for.
+    /// Numbers the `/model` loads and the logins, to drop a reply nothing
+    /// waits for.
     last_request: u64,
+    /// The open `/login` or `/logout`.
+    pub(crate) login: Option<login::Panel>,
+    /// The login or logout whose worker is still running.
+    auth_running: Option<u64>,
     /// Set by Ctrl+C: another one before this instant quits.
     pub(crate) quit_armed: Option<Instant>,
     pub quit: bool,
@@ -336,11 +350,14 @@ pub(crate) struct Suggestion<'a> {
 }
 
 /// Commands offered after `/`: name, arguments, description.
-const COMMANDS: [(&str, &str, &str); 13] = [
+const COMMANDS: [(&str, &str, &str); 16] = [
+    ("auth", "", "show the login status"),
     ("browse", "", "open the latest card in terminal-browser"),
     ("copy", "", "copy the latest response"),
     ("effort", "[level]", "set the reasoning effort"),
     ("help", "", "list commands and keys"),
+    ("login", "[provider]", "sign in to a provider"),
+    ("logout", "[provider]", "remove a provider's login"),
     ("mode", "[interactive|plangoal]", "set the session mode"),
     ("model", "[id]", "set the model"),
     ("new", "[provider]", "start a new session"),
@@ -356,7 +373,7 @@ const COMMANDS: [(&str, &str, &str); 13] = [
     ("workflows", "", "show workflow runs"),
 ];
 
-const HELP: &str = "/new [provider]  /open <dir>  /workflows  /browse  /copy  /model [id]  /effort [level]  /mode [interactive|plangoal]  /plan [on|off]  /show [tool|output|thought hidden|rolling|full]  /quit · a command without its argument opens a list · Enter: send · Ctrl-J: newline · Up/Down: history · Tab: complete / or @, else focus input/panel/question · Esc: interrupt · Ctrl-C: interrupt or clear, twice to quit · Ctrl-E: expand · wheel/PgUp/PgDn: scroll · End: latest · Ctrl-D: quit · ? in an empty message: this help";
+const HELP: &str = "/new [provider]  /open <dir>  /workflows  /browse  /copy  /model [id]  /effort [level]  /mode [interactive|plangoal]  /plan [on|off]  /login [provider]  /logout [provider]  /auth  /show [tool|output|thought hidden|rolling|full]  /quit · a command without its argument opens a list · Enter: send · Ctrl-J: newline · Up/Down: history · Tab: complete / or @, else focus input/panel/question · Esc: interrupt · Ctrl-C: interrupt or clear, twice to quit · Ctrl-E: expand · wheel/PgUp/PgDn: scroll · End: latest · Ctrl-D: quit · ? in an empty message: this help";
 
 impl Model {
     #[must_use]
@@ -484,6 +501,7 @@ impl Model {
             Focus::Question => !self.questions.is_empty(),
             Focus::Workflows => self.workflows.open,
             Focus::Choices => self.choices.is_some(),
+            Focus::Login => self.login.is_some(),
         };
         !elsewhere && self.input.is_empty()
     }
@@ -668,7 +686,11 @@ impl Model {
                     // a permission.
                     // An open list keeps the keys, so that its Enter cannot
                     // answer.
-                    if self.choices.is_none() && (!question.permission || self.input.is_empty()) {
+                    // Nor may a key being typed for a login.
+                    if self.choices.is_none()
+                        && self.login.is_none()
+                        && (!question.permission || self.input.is_empty())
+                    {
                         self.focus = Focus::Question;
                     }
                     self.questions.push(question);
@@ -948,7 +970,9 @@ impl Model {
             self.question_answer.clear();
         }
         if self.questions.is_empty() && self.focus == Focus::Question {
-            self.focus = if self.choices.is_some() {
+            self.focus = if self.login.is_some() {
+                Focus::Login
+            } else if self.choices.is_some() {
                 Focus::Choices
             } else {
                 Focus::Input
@@ -990,12 +1014,24 @@ impl Model {
         if self.focus == Focus::Choices
             && let Some(list) = self.choices.as_mut()
         {
+            // The filter is on screen, and a key is what gets pasted at a
+            // login: a Provider name is typed.
+            if list.kind.is_auth() {
+                return;
+            }
             list.edit_filter(|filter| filter.extend(text.chars().filter(|c| !c.is_control())));
             self.revision += 1;
             return;
         }
         let question = self.questions.first();
-        if self.focus == Focus::Question && question.is_some_and(|q| !q.permission) {
+        let answering = self.focus == Focus::Question && question.is_some_and(|q| !q.permission);
+        // While a login is open, a paste goes to it or to a focused answer:
+        // never to the composer.
+        if self.login.is_some() && !answering {
+            self.paste_into_panel(text);
+            return;
+        }
+        if answering {
             self.question_answer.insert(text);
             self.question_scroll = None;
         } else {
@@ -1153,19 +1189,12 @@ impl Model {
             .take()
             .is_some_and(|until| Instant::now() < until);
         match key.code {
-            KeyCode::Char('c') if ctrl => {
-                if armed {
-                    self.quit = true;
-                    return None;
-                }
-                self.quit_armed = Some(Instant::now() + QUIT_WINDOW);
-                if self.choices.is_some() {
-                    self.close_list();
-                }
-                return self.interrupt();
-            }
+            KeyCode::Char('c') if ctrl => return self.on_ctrl_c(armed),
             KeyCode::Char('d')
-                if ctrl && self.input.is_empty() && self.question_answer.is_empty() =>
+                if ctrl
+                    && self.focus != Focus::Login
+                    && self.input.is_empty()
+                    && self.question_answer.is_empty() =>
             {
                 self.quit = true;
                 return None;
@@ -1219,9 +1248,13 @@ impl Model {
             Focus::Question if !self.questions.is_empty() => return self.on_question_key(key),
             Focus::Workflows if self.workflows.open => return self.on_workflows_key(key),
             Focus::Choices if self.choices.is_some() => return self.on_list_key(key),
+            Focus::Login if self.login.is_some() => return self.on_login_key(key),
             _ => {}
         }
         if key.code == KeyCode::Esc {
+            if self.login_open() {
+                return self.cancel_login();
+            }
             return self.interrupt_turn();
         }
         if key.code == KeyCode::Char('?')
@@ -1242,11 +1275,30 @@ impl Model {
         None
     }
 
+    /// Ctrl+C. `armed`: the second press in a row quits. With a login open
+    /// it cancels the login only; else it interrupts or clears.
+    fn on_ctrl_c(&mut self, armed: bool) -> Option<Action> {
+        if armed {
+            self.quit = true;
+            return None;
+        }
+        self.quit_armed = Some(Instant::now() + QUIT_WINDOW);
+        if self.login_open() {
+            return self.cancel_login();
+        }
+        if self.choices.is_some() {
+            self.close_list();
+        }
+        self.interrupt()
+    }
+
     /// Cycle keyboard focus through the open surfaces: input, the workflows
     /// pane and the argument list when open, the question pane while a
     /// question waits.
     fn cycle_focus(&mut self, backwards: bool) {
-        let mut surfaces = vec![Focus::Input];
+        // The composer is out of reach while a login is open, so that a key
+        // cannot end up in it.
+        let mut surfaces = vec![self.home_focus()];
         if self.workflows.open {
             surfaces.push(Focus::Workflows);
         }
@@ -1296,9 +1348,19 @@ impl Model {
         load
     }
 
+    /// Where the keys go when a list or pane closes: the composer is out of
+    /// reach while a login is open.
+    fn home_focus(&self) -> Focus {
+        if self.login.is_some() {
+            Focus::Login
+        } else {
+            Focus::Input
+        }
+    }
+
     fn close_list(&mut self) {
         self.choices = None;
-        self.focus = Focus::Input;
+        self.focus = self.home_focus();
         self.revision += 1;
     }
 
@@ -1308,7 +1370,7 @@ impl Model {
         if self
             .choices
             .as_ref()
-            .is_none_or(|list| list.session_id.as_deref() == session)
+            .is_none_or(|list| list.kind.is_auth() || list.session_id.as_deref() == session)
         {
             return;
         }
@@ -1347,6 +1409,9 @@ impl Model {
     /// Keys of the argument list; while it loads only Esc does something.
     fn on_list_key(&mut self, key: KeyEvent) -> Option<Action> {
         if key.code == KeyCode::Esc {
+            if self.login_open() {
+                return self.cancel_login();
+            }
             self.close_list();
             return None;
         }
@@ -1378,6 +1443,7 @@ impl Model {
         let value = list.selected()?.value.clone();
         let (kind, session_id) = (list.kind, list.session_id.clone());
         let command = match kind {
+            ListKind::Login | ListKind::Logout => return self.choose_provider(kind, &value),
             ListKind::Show => {
                 let category = SHOW_CATEGORIES.into_iter().find(|c| *c == value)?;
                 self.choices = Some(ChoiceList::new(ListKind::ShowMode(category), session_id));
@@ -1477,13 +1543,14 @@ impl Model {
 
     #[allow(clippy::too_many_lines)] // one match arm per key; splitting scatters the contract
     fn on_workflows_key(&mut self, key: KeyEvent) -> Option<Action> {
+        let home = self.home_focus();
         let panel = &mut self.workflows;
         match key.code {
             KeyCode::Esc => {
                 match panel.level {
                     WfLevel::Runs => {
                         panel.open = false;
-                        self.focus = Focus::Input;
+                        self.focus = home;
                     }
                     WfLevel::Phases => panel.level = WfLevel::Runs,
                     WfLevel::Agents => panel.level = WfLevel::Phases,
@@ -1631,7 +1698,7 @@ impl Model {
             self.notice = Some("No Session yet: /new creates one".to_string());
             return None;
         }
-        let line = self.input.submit();
+        let line = self.input.submit(login::may_remember);
         let line = line.as_str();
         if line.is_empty() {
             return None;
@@ -1673,6 +1740,9 @@ impl Model {
             }
             session.clone()
         };
+        if login::is_auth_command(name) {
+            return self.auth_command(name, &rest);
+        }
         match (name, rest.as_slice()) {
             ("quit" | "q", []) => {
                 self.quit = true;
@@ -1734,6 +1804,7 @@ impl Model {
                     self.notice = Some("No response to copy yet".to_string());
                 }
                 self.clipboard = latest;
+                self.clipboard_label = None;
                 None
             }
             ("model", [model]) => {
@@ -1777,7 +1848,14 @@ impl Model {
                 Some(Action::SetVisibility(category, mode))
             }
             _ => {
-                self.notice = Some(format!("Unknown command /{command} · /help"));
+                // A mistyped `/login` may carry a key: an unknown command
+                // is named without its arguments.
+                let shown = if login::is_command(name) {
+                    command
+                } else {
+                    name
+                };
+                self.notice = Some(format!("Unknown command /{shown} · /help"));
                 None
             }
         }
@@ -2878,7 +2956,7 @@ mod tests {
         assert!(model.workflows.open);
         assert_eq!(model.input, "");
         // `/quit` follows `/plan on|off` in the list.
-        assert!(run("/", 9).1.quit);
+        assert!(run("/", 12).1.quit);
         // An optional argument does not keep a command from running.
         assert!(matches!(
             run("/ne", 0).0,

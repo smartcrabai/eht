@@ -11,7 +11,9 @@ use ratatui::{
 };
 
 use super::{Focus, Model};
+use crate::auth::{self, Wait};
 use crate::models::Choice;
+use crate::tui::model::login::Stage;
 
 pub(super) struct Dock<'a> {
     title: Option<Line<'a>>,
@@ -144,13 +146,13 @@ fn hint_lines(hints: &[&str], width: u16) -> Vec<Line<'static>> {
 }
 
 /// One row of the argument list; a long name is cut, not its login or mark.
-fn choice_row(choice: &Choice, selected: bool, width: u16) -> Line<'static> {
+fn choice_row(choice: &Choice, selected: bool, mark: &'static str, width: u16) -> Line<'static> {
     let mut login = if choice.provider.is_empty() {
         String::new()
     } else {
         format!(" · {}", choice.provider)
     };
-    let mark = if choice.current { " (current)" } else { "" };
+    let mark = if choice.current { mark } else { "" };
     let width = usize::from(width).saturating_sub(2 + mark.len());
     let name_width = super::unicode_width(&choice.name);
     if name_width + super::unicode_width(&login) > width {
@@ -192,11 +194,22 @@ pub(super) fn choices(model: &Model, width: u16) -> Option<Dock<'_>> {
     let mut lines: Vec<_> = list
         .matches()
         .enumerate()
-        .map(|(index, choice)| choice_row(choice, index == list.cursor, width))
+        .map(|(index, choice)| {
+            let mark = if list.kind.is_auth() {
+                " (logged in)"
+            } else {
+                " (current)"
+            };
+            choice_row(choice, index == list.cursor, mark, width)
+        })
         .collect();
     let loading = list.loading.is_some();
     if loading {
-        lines = vec![Line::from("  Loading models…")];
+        lines = vec![Line::from(if list.kind.is_auth() {
+            "  Checking logins…"
+        } else {
+            "  Loading models…"
+        })];
     } else if lines.is_empty() {
         lines.push(Line::from("  No match · Backspace edits the filter").dark_gray());
     }
@@ -238,7 +251,8 @@ pub(super) fn question(model: &Model, width: u16) -> Option<Dock<'_>> {
     } else {
         Some(heading)
     };
-    let keys_on_list = model.choices.is_some() && model.focus != Focus::Question;
+    let keys_on_list =
+        (model.choices.is_some() || model.login.is_some()) && model.focus != Focus::Question;
     let option_start = lines.len();
     lines.extend(
         question
@@ -302,6 +316,109 @@ pub(super) fn question(model: &Model, width: u16) -> Option<Dock<'_>> {
         title,
         cursor,
         ..Dock::new("", lines, selected, model.question_scroll)
+    })
+}
+
+/// The `/login` or `/logout` in progress. The hidden input is never drawn,
+/// only whether it holds something.
+pub(super) fn login(model: &Model, width: u16) -> Option<Dock<'_>> {
+    let panel = model.login.as_ref()?;
+    let title = match panel.provider {
+        Some(provider) => format!("Log in to {}", provider.display_name),
+        None => "Log out".to_string(),
+    };
+    let entered = |label: &str| {
+        let state = if panel.input.0.is_empty() {
+            ""
+        } else {
+            "entered, not shown"
+        };
+        Line::from(format!("{label} (input hidden): {state}"))
+    };
+    // Below the lines, so that it stays on screen while a long URL scrolls.
+    let mut field = None;
+    let mut lines: Vec<Line<'_>> = Vec::new();
+    let mut hints: Vec<&str> = Vec::new();
+    match &panel.stage {
+        Stage::Checking => {
+            lines.push("Checking the current login…".into());
+            hints.push("Esc cancel");
+        }
+        Stage::ConfirmReplace | Stage::ConfirmLogout(_) => {
+            let question = match (&panel.stage, &panel.provider) {
+                (Stage::ConfirmLogout(id), _) => auth::logout_question(id),
+                (_, Some(provider)) => auth::replace_question(provider),
+                (_, None) => String::new(),
+            };
+            lines.push(question.into());
+            field = Some(Line::from("Continue? [y/N]"));
+            hints.extend(["y yes", "Enter/n no", "Esc cancel"]);
+        }
+        Stage::Starting => {
+            lines.push("Requesting the sign-in URL…".into());
+            hints.push("Esc cancel");
+        }
+        Stage::Waiting { url, code, wait } => {
+            lines.push("Open this URL to sign in:".into());
+            lines.push(url.as_str().cyan().into());
+            if let Some(code) = code {
+                lines.push(Line::from(vec![
+                    "Enter this code there: ".into(),
+                    code.as_str().bold(),
+                ]));
+            }
+            match wait {
+                Some(Wait::Device) => lines.push("Waiting for approval…".into()),
+                Some(Wait::Paste { listener }) => {
+                    lines.push(
+                        if *listener {
+                            "Waiting for the browser. If it cannot reach this machine, paste \
+                             the URL it was sent to."
+                        } else {
+                            "Then paste what the page shows."
+                        }
+                        .into(),
+                    );
+                    field = Some(entered("Paste here"));
+                    hints.extend(["Enter submit", "Ctrl+U clear"]);
+                }
+                None => {}
+            }
+            hints.extend(["Ctrl+Y copy URL", "Esc cancel"]);
+        }
+        Stage::Key => {
+            lines.push("Type or paste the key.".into());
+            field = Some(entered("API key"));
+            hints.extend(["Enter save", "Ctrl+U clear", "Esc cancel"]);
+        }
+        Stage::SigningIn { url } => {
+            lines.push(if url.is_some() {
+                "Signing in…".into()
+            } else {
+                "Saving the key…".into()
+            });
+            if url.is_some() {
+                hints.push("Ctrl+Y copy URL");
+            }
+            hints.push("Esc cancel");
+        }
+        Stage::Ended(reason) => {
+            lines.push(reason.as_str().into());
+            hints.push("Esc close");
+        }
+    }
+    if let Some(note) = &panel.note {
+        lines.push(note.as_str().yellow().into());
+    }
+    if model.focus != Focus::Login {
+        hints = vec!["Tab to return to the login"];
+    }
+    let selected = lines.len().saturating_sub(1);
+    let mut below: Vec<_> = field.into_iter().collect();
+    below.extend(hint_lines(&hints, width));
+    Some(Dock {
+        hints: below,
+        ..Dock::new(title, lines, selected, Some(panel.scroll))
     })
 }
 

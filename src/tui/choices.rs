@@ -14,6 +14,10 @@ pub(crate) enum ListKind {
     Show,
     /// The second step of `/show`: the mode of that category.
     ShowMode(&'static str),
+    /// The Providers of `/login`.
+    Login,
+    /// The Providers `/logout` can remove.
+    Logout,
 }
 
 pub(crate) const SHOW_CATEGORIES: [&str; 3] = ["tool", "output", "thought"];
@@ -27,13 +31,21 @@ impl ListKind {
             Self::Plan => "/plan".to_string(),
             Self::Show => "/show".to_string(),
             Self::ShowMode(category) => format!("/show {category}"),
+            Self::Login => "/login".to_string(),
+            Self::Logout => "/logout".to_string(),
         }
+    }
+
+    /// A list of Providers: it belongs to no Session, marks the logged-in
+    /// ones, and Esc on it cancels the login.
+    pub(crate) fn is_auth(self) -> bool {
+        matches!(self, Self::Login | Self::Logout)
     }
 
     /// The arguments to choose from; `/model` asks jcode for its own.
     fn fixed(self) -> &'static [&'static str] {
         match self {
-            Self::Model => &[],
+            Self::Model | Self::Login | Self::Logout => &[],
             Self::Effort => &["none", "minimal", "low", "medium", "high", "xhigh", "max"],
             Self::Mode => &["interactive", "plangoal"],
             Self::Plan => &["on", "off"],
@@ -83,6 +95,14 @@ impl ChoiceList {
         self.items = items;
         let current = self.matches().position(|item| item.current);
         self.cursor = current.unwrap_or(0);
+    }
+
+    /// Take the loaded Providers; their mark is not a current choice, so the
+    /// highlight starts at the first row.
+    pub(crate) fn fill_unmarked(&mut self, items: Vec<Choice>) {
+        self.loading = None;
+        self.items = items;
+        self.cursor = 0;
     }
 
     /// The rows that contain the filter, ignoring case.

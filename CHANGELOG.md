@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Sign in from the terminal UI
+
+- `/login` signs in without leaving the chat: pick a provider from a list, or name it with `/login <provider>`. The panel shows the sign-in URL and device code, and takes a pasted code or API key without drawing it. Ctrl+Y copies the URL, for SSH.
+- `/logout [provider]` removes a login after a confirmation, and `/auth` shows the status.
+- Esc or Ctrl+C cancels a login and leaves the running turn alone.
+- An unknown command is reported without its arguments and, if it has any, not kept in history, so a key after a mistyped `/login` does not stay on screen.
+
 ## 0.4.0 - 2026-12-24
 
 ### State files move out of the workspace

@@ -98,9 +98,10 @@ module workflow {
     }
   }
 
-  // The child's model fallback has nothing left to try, so the task, which may
-  // be half done, is not sent again (ADR-0027, subagent.qnt). Its own retries and
-  // switches happen within one attempt and change nothing here.
+  // The child showed text or ran a tool, and its model fallback cannot finish it:
+  // the task is not sent again (ADR-0027, subagent.qnt). A child that did nothing
+  // fails as `retry` and `giveUp` do. Fallback's own retries and switches happen
+  // within one attempt and change nothing here.
   action abandon(agent: int): bool = {
     val old = current.agents[agent]
     all {
@@ -216,6 +217,8 @@ module workflow {
   run abandonedAgentIsNotRetriedTest = init.then(call("a")).then(abandon(0))
     .expect(safety and statuses(["failed"]) and current.agents[0].attempts == 1)
     .then(rerun).then(call("a")).expect(safety and statuses(["running"]))
+  run agentThatDidNothingIsRetriedTest = init.then(call("a")).then(retry(0))
+    .expect(safety and statuses(["running"]) and current.agents[0].attempts == 2)
   run agentCapTest = init.then(call("a")).then(complete(0)).then(call("a")).then(complete(1))
     .then(call("a")).then(call("a"))
     .expect(safety and statuses(["done", "done", "running", "failed"]))

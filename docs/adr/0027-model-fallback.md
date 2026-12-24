@@ -41,8 +41,9 @@ restricted either.
 - When a child that did something cannot go on, the parent gets an error that
   says so, with the partial report. A workflow script gets `null`, and the
   `eht_workflow` result lists the error under `partial`.
-- A workflow does not run an agent again once fallback gave up on it: neither
-  its five retries nor its usage-limit probes. Stall and schema retries of
-  attempts that fallback did not give up on are as before.
+- A workflow does not run an agent again when fallback cannot finish a child
+  that did something: neither its five retries nor its usage-limit probes. A
+  child that did nothing is retried and probed as before, and each new child
+  still passes over resting models.
 
 `tests/formal/subagent.qnt` models it.

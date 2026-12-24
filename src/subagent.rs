@@ -204,7 +204,8 @@ pub enum ChildObservation {
         /// Where this model's text starts.
         report_from: usize,
     },
-    /// Fallback gave up: running the task again would not help.
+    /// The child did something and fallback cannot finish it: the task must not
+    /// run again.
     GaveUp,
     /// A tool call changed state.
     Tool {
@@ -305,9 +306,7 @@ fn prepare_child<'a>(
     observer: &dyn Fn(ChildObservation),
 ) -> Result<Option<Attempts<'a>>, String> {
     if let Some(models) = fallback
-        && models
-            .start(child_ref)
-            .inspect_err(|_| observer(ChildObservation::GaveUp))?
+        && models.start(child_ref)?
     {
         let attempts = Attempts {
             models,
@@ -398,10 +397,7 @@ fn drive_child(
                 Err(why) if attempts.acted => {
                     return Err(partial_progress(observer, &why, &text));
                 }
-                Err(why) => {
-                    observer(ChildObservation::GaveUp);
-                    return Err(why);
-                }
+                Err(why) => return Err(why),
             }
         }
         match event {

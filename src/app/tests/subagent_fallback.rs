@@ -501,6 +501,58 @@ fn a_workflow_never_reruns_an_agent_that_fallback_gave_up_on() {
 }
 
 #[test]
+fn a_workflow_retries_an_agent_that_did_nothing() {
+    // No other model fixes this one, and the next attempt goes through.
+    let f = fixture(CONFIG);
+    f.fail("c1", "something went wrong");
+    let run = f.workflow("return await agent('child task');");
+    let result = f.execute(&run).join().unwrap();
+    assert_eq!(result["outcome"], "\"child report\"");
+    assert_eq!(f.messages(), pairs(&[("c1", TASK), ("c1", TASK)]));
+    f.app.shutdown();
+
+    // Every model rests: all five retries are spent, and nothing is sent.
+    let f = fixture(CONFIG);
+    for model in ["c1", "c2", "c3"] {
+        f.app.inner.cooldowns.start(model);
+    }
+    let run = f.workflow("return await agent('child task');");
+    let result = f.execute(&run).join().unwrap();
+    assert_eq!(result["outcome"], "null");
+    assert_eq!(result.get("partial"), None);
+    let agent = run.view().agents.remove(0);
+    assert_eq!((agent.status.as_str(), agent.attempts), ("failed", 5));
+    assert_eq!(f.messages(), pairs(&[]));
+    f.app.shutdown();
+}
+
+#[test]
+fn a_usage_limit_before_any_output_still_pauses_the_workflow() {
+    let limit = "usage limit reached retry-after-ms: 1";
+    let f = fixture(ALONE);
+    // The first attempt and the five retries of the parent's rules.
+    for _ in 0..6 {
+        f.fail("c1", limit);
+    }
+    let run = f.workflow("return await agent('child task');");
+    let config = f.app.inner.load_config(f.workspace.path()).unwrap();
+    let mut context =
+        f.app
+            .inner
+            .workflow_context(&run, f.workspace.path(), &f.session.id, &config);
+    context.limits.usage_probe = Duration::from_millis(10);
+    let (script, meta) = crate::workflow::validate_script(&run.script).unwrap();
+    crate::workflow::run_script(&script, &json!({}), context, &meta, Arc::new(|| false)).unwrap();
+    let pauses = f.sink.payloads("workflow.run");
+    assert_eq!(pauses.len(), 1, "{pauses:?}");
+    assert_eq!(pauses[0]["data"]["usage_limit"], true);
+    // `c1` now rests, so what follows the pause sends nothing.
+    assert_eq!(f.messages().len(), 6);
+    assert_eq!(run.view().agents[0].status, "failed");
+    f.app.shutdown();
+}
+
+#[test]
 fn stop_restart_and_pause_work_while_a_workflow_agent_waits() {
     let script = "return await agent('child task');";
 

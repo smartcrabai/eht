@@ -990,8 +990,8 @@ pub(crate) fn run_agent_call(
     // first-output signal that releases staggered followers.
     let observer_key = stagger_key.clone();
     let observer_run = Arc::clone(run);
-    // Set when fallback has nothing more to try; with where the last model's
-    // text starts, for a structured answer.
+    // Set when the child did something that fallback cannot finish; with where the
+    // last model's text starts, for a structured answer.
     let gave_up = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let report_from = Arc::new(AtomicUsize::new(0));
     let observer_gave_up = Arc::clone(&gave_up);
@@ -1087,8 +1087,8 @@ pub(crate) fn run_agent_call(
                     last_error = error;
                     break;
                 }
-                // The child's own retries and models are used up, and the task
-                // may be half done: never send it again.
+                // The task is half done and fallback cannot finish it: never send
+                // it again. A child that did nothing is retried as ever.
                 if gave_up.load(AtomicOrdering::Relaxed) {
                     (context.emit)("workflow.error", json!({"message": error.clone()}));
                     last_error = error;

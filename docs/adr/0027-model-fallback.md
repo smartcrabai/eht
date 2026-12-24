@@ -23,3 +23,26 @@ uses too.
 - A list entry may carry `:<effort>`. Each attempt uses its own model's effort,
   unless the user chose one with `/effort`; a model that refuses the effort is
   skipped like one jcode refuses. Entries are compared by id alone.
+
+## Child sessions
+
+`eht_subagent` children and workflow agents go by the same rules, on
+`models.subagent_fallback` (unset: `models.fallback`; empty: never switch), and
+share the cooldown table with the Session. The advisor does not. EHT restricts
+no `models.subagent` value to an allowlist, so the fallback list is not
+restricted either.
+
+- A child cannot ask, so after output or a tool it continues without asking:
+  the same child session, the next model, a request to go on. The task is never
+  sent to it again.
+- A stopped, cancelled or timed-out child does not switch. One timeout covers
+  all attempts.
+- A child that waited for a retry gives up if its model began to rest meanwhile.
+- When a child that did something cannot go on, the parent gets an error that
+  says so, with the partial report. A workflow script gets `null`, and the
+  `eht_workflow` result lists the error under `partial`.
+- A workflow does not run an agent again once fallback gave up on it: neither
+  its five retries nor its usage-limit probes. Stall and schema retries of
+  attempts that fallback did not give up on are as before.
+
+`tests/formal/subagent.qnt` models it.

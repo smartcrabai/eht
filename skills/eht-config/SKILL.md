@@ -39,6 +39,7 @@ models:
 | `models.fallback` | list of model specs | off | Models a turn continues on, in order, when its model is rate limited, overloaded, unreachable, missing or refuses the request. List models of another provider: jcode holds a rate-limited provider for some minutes and fails all of its models. |
 | `models.plan` | model spec | `models.default` | Model of PlanGoal planning turns. When this or `models.default` is set, planning turns use it. |
 | `models.subagent` | model spec | see meaning | Model of `eht_subagent` children and of workflow agents that name none. Unset: subagents use the Session's model, workflow agents jcode's default. |
+| `models.subagent_fallback` | list of model specs | `models.fallback` | The same for `eht_subagent` children and workflow agents (not the advisor). `[]` means children never switch. |
 | `models.advisor` | model spec | off | Turns on a read-only advisor that reviews the plan before approval and the work before completion. |
 | `models.reasoning_effort` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` | jcode's default | Reasoning effort of a Session's turns where the model spec in use names none; child agents do not take it. Support depends on the model. |
 | `hooks.pre_tool` | command or list | none | Gate run before each of EHT's own `eht_*` tools (not jcode's built-in tools). |
@@ -78,7 +79,7 @@ models:
 - For an id that would be read wrongly, write `{model: ..., reasoning_effort: ...}`: `model` is taken verbatim and `reasoning_effort` is optional.
 - jcode only gets the id.
 
-The effort of a turn is the first of: the user's choice in this Session (`/effort` or Shift-Tab), the suffix of the model spec in use, `models.reasoning_effort`, the provider's default. `/model x:low` replaces an earlier `/effort`. Subagents, workflow agents and the advisor take only the suffix of their own model spec (a subagent without `models.subagent`: of the parent's), never that choice or `models.reasoning_effort`. A fallback model that refuses its effort is skipped.
+The effort of a turn is the first of: the user's choice in this Session (`/effort` or Shift-Tab), the suffix of the model spec in use, `models.reasoning_effort`, the provider's default. `/model x:low` replaces an earlier `/effort`. Subagents, workflow agents and the advisor take only the suffix of their own model spec (a subagent without `models.subagent`: of the parent's), never that choice or `models.reasoning_effort`. A fallback model that refuses its effort is skipped. Each attempt of a child takes only the suffix of its own spec.
 
 `/model` and the `model` option of a workflow `agent()` read the same specs.
 
@@ -101,6 +102,15 @@ models:
 ```
 
 List models of another provider than the default's: jcode holds a rate-limited provider for some minutes and fails all of its models. After the turn has shown text or run a tool, EHT asks before it continues on the next model. A login failure never switches. A model that failed is skipped for 30 minutes, then the next turn starts on the default again.
+
+Subagents and workflow agents go by the same rules and share that skip list with the Session. A child has nobody to ask, so after it has shown text or run a tool it continues on the next model by itself, in the same child session. Without `models.subagent_fallback` they use `models.fallback`:
+
+```yaml
+models:
+  fallback: [gpt-5.5]
+  subagent: claude-haiku-4-5
+  subagent_fallback: [gpt-5.5-mini:low]   # [] would keep children on their model
+```
 
 Cheaper subagents, a stronger planner and an advisor:
 

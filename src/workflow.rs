@@ -508,6 +508,8 @@ pub struct WorkflowAgentView {
     pub error: Option<String>,
     /// Recent tool calls, oldest first, capped.
     pub tool_calls: Vec<WorkflowToolCallView>,
+    /// The fallback model it runs on, when not its own.
+    pub model: Option<String>,
 }
 
 pub(crate) struct WorkflowAgentEntry {
@@ -531,6 +533,8 @@ pub(crate) struct WorkflowAgentEntry {
     pub tool_calls: Vec<(String, WorkflowToolCallView)>,
     /// User controls shared with the worker.
     pub control: Arc<AgentControl>,
+    /// The fallback model of the current attempt.
+    pub model: Option<String>,
 }
 
 impl WorkflowAgentEntry {
@@ -549,6 +553,7 @@ impl WorkflowAgentEntry {
                 .iter()
                 .map(|(_, call)| call.clone())
                 .collect(),
+            model: self.model.clone(),
         }
     }
 }
@@ -682,6 +687,7 @@ impl WorkflowRun {
         let control = Arc::new(AgentControl::default());
         let entry = WorkflowAgentEntry {
             tool_calls: Vec::new(),
+            model: None,
             seq,
             phase: self.phase(),
             label,
@@ -821,6 +827,7 @@ fn run_one_attempt(
     options: &AgentOptions,
     cancelled: &(dyn Fn() -> bool + Sync),
     observer: &(dyn Fn(crate::subagent::ChildObservation) + Sync),
+    report_from: &AtomicUsize,
 ) -> Result<String, String> {
     let effective_prompt = match &options.schema {
         Some(schema) => format!(
@@ -836,7 +843,10 @@ fn run_one_attempt(
         observer,
     )?;
     if let Some(schema) = &options.schema {
+        // After a switch the answer may be the last model's text alone.
+        let last = text.get(report_from.load(Ordering::Relaxed)..);
         let parsed: Value = serde_json::from_str(text.trim())
+            .or_else(|error| last.map_or(Err(error), |last| serde_json::from_str(last.trim())))
             .map_err(|e| format!("agent answer is not JSON: {e}"))?;
         let validator = jsonschema::validator_for(schema)
             .map_err(|e| format!("agent schema does not compile: {e}"))?;
@@ -980,7 +990,20 @@ pub(crate) fn run_agent_call(
     // first-output signal that releases staggered followers.
     let observer_key = stagger_key.clone();
     let observer_run = Arc::clone(run);
+    // Set when fallback has nothing more to try; with where the last model's
+    // text starts, for a structured answer.
+    let gave_up = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let report_from = Arc::new(AtomicUsize::new(0));
+    let observer_gave_up = Arc::clone(&gave_up);
+    let observer_report_from = Arc::clone(&report_from);
     let observer = move |observation: crate::subagent::ChildObservation| match observation {
+        crate::subagent::ChildObservation::Switched { model, report_from } => {
+            observer_report_from.store(report_from, AtomicOrdering::Relaxed);
+            observer_run.update_agent(seq, |entry| entry.model = Some(model));
+        }
+        crate::subagent::ChildObservation::GaveUp => {
+            observer_gave_up.store(true, AtomicOrdering::Relaxed);
+        }
         crate::subagent::ChildObservation::OutputBegan => {
             let mut map = lock(&observer_run.stagger);
             if let Some(entry) = map.get_mut(&observer_key)
@@ -1034,8 +1057,18 @@ pub(crate) fn run_agent_call(
         run.update_agent(seq, |entry| {
             entry.status = WorkflowAgentStatus::Running;
             entry.attempts += 1;
+            entry.model = None;
         });
-        match run_one_attempt(context, prompt, &options, &attempt_cancelled, &observer) {
+        report_from.store(0, AtomicOrdering::Relaxed);
+        gave_up.store(false, AtomicOrdering::Relaxed);
+        match run_one_attempt(
+            context,
+            prompt,
+            &options,
+            &attempt_cancelled,
+            &observer,
+            &report_from,
+        ) {
             Ok(text) => {
                 outcome = Some(text);
                 break;
@@ -1051,6 +1084,13 @@ pub(crate) fn run_agent_call(
                     continue;
                 }
                 if control.cancel.load(AtomicOrdering::Relaxed) || cancelled() {
+                    last_error = error;
+                    break;
+                }
+                // The child's own retries and models are used up, and the task
+                // may be half done: never send it again.
+                if gave_up.load(AtomicOrdering::Relaxed) {
+                    (context.emit)("workflow.error", json!({"message": error.clone()}));
                     last_error = error;
                     break;
                 }

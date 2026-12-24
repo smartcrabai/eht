@@ -57,6 +57,7 @@ impl Fixture {
             .push_back(FakeFailure {
                 message: message.to_string(),
                 partial,
+                tool: false,
             });
     }
 

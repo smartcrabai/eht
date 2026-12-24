@@ -60,8 +60,12 @@ pub struct FakeHarnessState {
     pub skill_prompts: usize,
     /// Optional provider label replacing the default runtime info label.
     pub runtime_provider: Option<String>,
-    /// Models set per session.
+    /// Models set, in order, across sessions.
     pub models_set: Vec<String>,
+    /// The model each session is on.
+    session_models: std::collections::HashMap<String, String>,
+    /// The receiving session of every message, in order.
+    pub message_sessions: Vec<String>,
     /// Reasoning efforts set, in order; a blank one clears.
     pub efforts_set: Vec<String>,
     /// Test hook: refuse to clear the reasoning effort.
@@ -109,6 +113,8 @@ pub struct FakeHarnessState {
     /// Test hook: fail `get_runtime_info`, and with it the model list.
     pub refuse_runtime_info: bool,
     turn: Option<turns::HeldTurn>,
+    /// What the model says when asked to go on after a failure.
+    pub continuation_reply: Option<String>,
     /// Test hook: keep every turn open until told to end it, instead of
     /// answering by the prompt's text.
     pub hold_every_turn: bool,
@@ -119,7 +125,7 @@ pub struct FakeHarnessState {
     pub forgets_unsent: bool,
     /// Connections attached per session that jcode would hold in memory.
     pub(crate) live: std::collections::HashMap<String, usize>,
-    /// Sessions created while forgetting, to number them.
+    /// Sessions created, to number them.
     created: usize,
     /// The accepted connections, to cut them in a restart.
     connections: Vec<std::os::unix::net::UnixStream>,
@@ -133,6 +139,8 @@ pub struct FakeFailure {
     pub message: String,
     /// Stream some text before failing.
     pub partial: bool,
+    /// Run a tool before failing.
+    pub tool: bool,
 }
 
 #[cfg(unix)]
@@ -367,15 +375,15 @@ impl FakeHarness {
                             ),
                             ApiRequest::CreateSession { .. } => {
                                 let mut state = lock(&server_state);
+                                state.created += 1;
                                 let id = if state.forgets_unsent {
-                                    state.created += 1;
                                     let id = format!("fresh-{}", state.created);
                                     state.detach(&mut attached);
                                     state.live.insert(id.clone(), 1);
                                     attached = Some(id.clone());
                                     id
                                 } else {
-                                    format!("child-{}", state.sent_sessions.len())
+                                    format!("child-{}", state.created)
                                 };
                                 drop(state);
                                 reply(
@@ -551,7 +559,7 @@ impl FakeHarness {
                                 lock(&server_state).configuration = Some(tools);
                                 reply(&mut *lock(&writer), frame.id, ApiEvent::Ok);
                             }
-                            ApiRequest::SetModel { model, .. } => {
+                            ApiRequest::SetModel { session_id, model } => {
                                 let mut state = lock(&server_state);
                                 let event = if state.refused_models.contains(&model) {
                                     ApiEvent::Error {
@@ -559,6 +567,7 @@ impl FakeHarness {
                                         message: format!("unknown model {model}"),
                                     }
                                 } else {
+                                    state.session_models.insert(session_id, model.clone());
                                     state.models_set.push(model);
                                     ApiEvent::Ok
                                 };
@@ -574,8 +583,12 @@ impl FakeHarness {
                                     let mut state = lock(&server_state);
                                     state.sent_sessions.push(session_id.clone());
                                     state.delivered.push(content.clone());
-                                    let model =
-                                        state.models_set.last().cloned().unwrap_or_default();
+                                    state.message_sessions.push(session_id.clone());
+                                    let model = state
+                                        .session_models
+                                        .get(&session_id)
+                                        .cloned()
+                                        .unwrap_or_default();
                                     let disabled = state
                                         .configuration
                                         .as_ref()
@@ -614,6 +627,20 @@ impl FakeHarness {
                                             session_id: session_id.clone(),
                                             text: "partial".to_string(),
                                             message_id: Some("message-partial".to_string()),
+                                        });
+                                    }
+                                    if failure.tool {
+                                        events.push(ApiEvent::ToolExec {
+                                            session_id: session_id.clone(),
+                                            call_id: "tool-1".to_string(),
+                                            name: "bash".to_string(),
+                                        });
+                                        events.push(ApiEvent::ToolDone {
+                                            session_id: session_id.clone(),
+                                            call_id: "tool-1".to_string(),
+                                            name: "bash".to_string(),
+                                            output: "ran".to_string(),
+                                            error: None,
                                         });
                                     }
                                     events.push(ApiEvent::TurnStopped {
@@ -876,7 +903,13 @@ impl FakeHarness {
                                         .unwrap();
                                     }
                                     _ => {
-                                        let text = if content == "second turn" {
+                                        let continuation = content
+                                            .is_empty()
+                                            .then(|| lock(&server_state).continuation_reply.clone())
+                                            .flatten();
+                                        let text = if let Some(reply) = &continuation {
+                                            reply
+                                        } else if content == "second turn" {
                                             "second"
                                         } else {
                                             "planned"

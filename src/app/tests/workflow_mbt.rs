@@ -11,6 +11,7 @@ use quint_connect::{Driver, State, Step, quint_run, switch};
 use serde::Deserialize;
 
 use super::*;
+use crate::subagent::ChildObservation;
 use crate::workflow::{
     AgentCall, AgentEngine, AgentShared, ResumeLedger, WorkflowContext, WorkflowLimits, WorkflowRun,
 };
@@ -52,6 +53,8 @@ enum Reply {
     Error,
     /// This attempt and all later ones fail.
     Errors,
+    /// This attempt fails and the child's fallback has nothing left.
+    Abandon,
 }
 
 /// The attempts that wait for the trace, by agent, and the replies to them.
@@ -76,6 +79,7 @@ fn child(
     children: &Mutex<Children>,
     model: Option<&str>,
     cancelled: &dyn Fn() -> bool,
+    observer: &(dyn Fn(ChildObservation) + Sync),
 ) -> Result<String, String> {
     let agent = model.and_then(|model| model.parse().ok()).unwrap();
     if !matches!(lock(children).replies.get(&agent), Some(Reply::Errors)) {
@@ -89,6 +93,11 @@ fn child(
         match children.replies.get(&agent).cloned() {
             Some(Reply::Answer(answer)) => return Ok(answer.to_string()),
             Some(Reply::Errors) => return Err("no answer".to_string()),
+            Some(Reply::Abandon) => {
+                children.replies.remove(&agent);
+                observer(ChildObservation::GaveUp);
+                return Err("no answer".to_string());
+            }
             Some(Reply::Error) => {
                 children.replies.remove(&agent);
                 return Err("no answer".to_string());
@@ -118,8 +127,9 @@ fn start_run(
     let context = WorkflowContext {
         workspace: state_dir.to_path_buf(),
         state_dir: state_dir.to_path_buf(),
-        run_agent: Arc::new(move |_prompt, model, _stall, cancelled, _observer| {
-            child(&replies, model.map(|spec| spec.model.as_str()), cancelled)
+        run_agent: Arc::new(move |_prompt, model, _stall, cancelled, observer| {
+            let model = model.map(|spec| spec.model.as_str());
+            child(&replies, model, cancelled, observer)
         }),
         emit: Arc::new(|_, _| {}),
         run: Arc::clone(&run),
@@ -284,6 +294,7 @@ impl WorkflowDriver {
             },
             retry(agent: usize) => world.reply(agent, Reply::Error),
             giveUp(agent: usize) => world.reply(agent, Reply::Errors),
+            abandon(agent: usize) => world.reply(agent, Reply::Abandon),
             restart(agent: usize) => {
                 world.control([agent], |app| app.workflow_restart_agent(RUN_ID, agent))?;
             },

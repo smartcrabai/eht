@@ -98,6 +98,17 @@ module workflow {
     }
   }
 
+  // The child's model fallback has nothing left to try, so the task, which may
+  // be half done, is not sent again (ADR-0027, subagent.qnt). Its own retries and
+  // switches happen within one attempt and change nothing here.
+  action abandon(agent: int): bool = {
+    val old = current.agents[agent]
+    all {
+      agent.in(current.running()),
+      change(current.update(agent, old.with("status", "failed"))),
+    }
+  }
+
   // The keys of the `/workflows` pane. `r` does not consume a retry.
   action restart(agent: int): bool = {
     val old = current.agents[agent]
@@ -129,7 +140,9 @@ module workflow {
     { nondet prompt = PROMPTS.oneOf() call(prompt) },
     {
       nondet agent = current.agents.indices().oneOf()
-      any { complete(agent), retry(agent), giveUp(agent), restart(agent), stopAgent(agent) }
+      any {
+        complete(agent), retry(agent), giveUp(agent), abandon(agent), restart(agent), stopAgent(agent),
+      }
     },
     pause, unpause, stopRun, rerun,
   }
@@ -150,6 +163,7 @@ module workflow {
       { nondet agent = current.running().oneOf() complete(agent) },
       { nondet agent = current.running().oneOf() retry(agent) },
       { nondet agent = current.running().oneOf() all { dice <= 3, giveUp(agent) } },
+      { nondet agent = current.running().oneOf() all { dice <= 3, abandon(agent) } },
       { nondet agent = current.running().oneOf() restart(agent) },
       { nondet agent = current.having(Set("queued", "running")).oneOf()
         all { dice <= 3, stopAgent(agent) } },
@@ -199,6 +213,9 @@ module workflow {
   run pauseHoldsWaitingAgentsTest = init.then(call("a")).then(call("a")).then(call("a"))
     .then(pause).then(complete(0)).expect(safety and statuses(["done", "running", "queued"]))
     .then(unpause).expect(safety and statuses(["done", "running", "running"]))
+  run abandonedAgentIsNotRetriedTest = init.then(call("a")).then(abandon(0))
+    .expect(safety and statuses(["failed"]) and current.agents[0].attempts == 1)
+    .then(rerun).then(call("a")).expect(safety and statuses(["running"]))
   run agentCapTest = init.then(call("a")).then(complete(0)).then(call("a")).then(complete(1))
     .then(call("a")).then(call("a"))
     .expect(safety and statuses(["done", "done", "running", "failed"]))

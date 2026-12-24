@@ -589,6 +589,110 @@ pub fn verify(language: SpecLanguage, source: &str) -> Result<Review, String> {
     }
 }
 
+/// instead of adding a dependency for one encode.
+#[must_use]
+pub fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = u32::from(chunk[0]);
+        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
+        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
+        let n = (b0 << 16) | (b1 << 8) | b2;
+        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
+        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[(n >> 6) as usize & 63] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[n as usize & 63] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
+/// Name of the spec-review tool.
+pub const EHT_SPEC_TOOL: &str = "eht_spec";
+
+/// Model-facing input of `eht_spec`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SpecInput {
+    /// Quint or Alloy.
+    pub language: SpecLanguage,
+    /// Self-contained spec source.
+    pub source: String,
+    /// One-line summary of what the spec proves.
+    pub summary: String,
+}
+
+/// The `eht_spec` tool definition; the handler owns validation, verification,
+/// and the user review.
+#[must_use]
+pub fn spec_tool(
+    on_spec: impl Fn(SpecInput) -> Result<serde_json::Value, String> + Send + Sync + 'static,
+) -> crate::tools::EhtTool {
+    crate::tools::EhtTool {
+        name: EHT_SPEC_TOOL.to_string(),
+        description: "Verify a formal specification of the plan and present it for user approval. \
+             Write a self-contained Quint state machine (no imports) whose states carry \
+             `diagram = [state |-> \"Name\", via |-> \"action\"]` annotations and at least one \
+             passing test, or an Alloy model with run/check commands. The tool typechecks, \
+             tests, and renders the spec, then asks the user. Approved means the plan may \
+             proceed; any other answer is revision feedback — fix the spec and resubmit."
+            .to_string(),
+        input_schema: serde_json::json!({
+            "type": "object",
+            "properties": {
+                "language": {
+                    "type": "string",
+                    "enum": ["quint", "alloy"],
+                    "description": "The specification language."
+                },
+                "source": {
+                    "type": "string",
+                    "description": "Self-contained spec source."
+                },
+                "summary": {
+                    "type": "string",
+                    "description": "One-line summary of what the spec proves."
+                }
+            },
+            "required": ["language", "source", "summary"]
+        }),
+        handler: std::sync::Arc::new(move |input| {
+            let fields = input
+                .as_object()
+                .ok_or_else(|| "eht_spec: input must be an object".to_string())?;
+            let language = fields
+                .get("language")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| "eht_spec: language must be a string".to_string())
+                .and_then(SpecLanguage::parse)?;
+            let source = fields
+                .get("source")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "eht_spec: source must be a nonempty string".to_string())?
+                .to_string();
+            let summary = fields
+                .get("summary")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "eht_spec: summary must be a nonempty string".to_string())?
+                .to_string();
+            on_spec(SpecInput {
+                language,
+                source,
+                summary,
+            })
+        }),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used)]
@@ -725,110 +829,5 @@ run { some c: Counter | no c.current } for 3
             error.contains("at least one passing test") || error.contains("test"),
             "{error}"
         );
-    }
-}
-
-/// RFC 4648 base64, no padding differences — small enough to keep in-tree
-/// instead of adding a dependency for one encode.
-#[must_use]
-pub fn base64_encode(bytes: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    for chunk in bytes.chunks(3) {
-        let b0 = u32::from(chunk[0]);
-        let b1 = u32::from(*chunk.get(1).unwrap_or(&0));
-        let b2 = u32::from(*chunk.get(2).unwrap_or(&0));
-        let n = (b0 << 16) | (b1 << 8) | b2;
-        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
-        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 {
-            ALPHABET[(n >> 6) as usize & 63] as char
-        } else {
-            '='
-        });
-        out.push(if chunk.len() > 2 {
-            ALPHABET[n as usize & 63] as char
-        } else {
-            '='
-        });
-    }
-    out
-}
-
-/// Name of the spec-review tool.
-pub const EHT_SPEC_TOOL: &str = "eht_spec";
-
-/// Model-facing input of `eht_spec`.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SpecInput {
-    /// Quint or Alloy.
-    pub language: SpecLanguage,
-    /// Self-contained spec source.
-    pub source: String,
-    /// One-line summary of what the spec proves.
-    pub summary: String,
-}
-
-/// The `eht_spec` tool definition; the handler owns validation, verification,
-/// and the user review.
-#[must_use]
-pub fn spec_tool(
-    on_spec: impl Fn(SpecInput) -> Result<serde_json::Value, String> + Send + Sync + 'static,
-) -> crate::tools::EhtTool {
-    crate::tools::EhtTool {
-        name: EHT_SPEC_TOOL.to_string(),
-        description: "Verify a formal specification of the plan and present it for user approval. \
-             Write a self-contained Quint state machine (no imports) whose states carry \
-             `diagram = [state |-> \"Name\", via |-> \"action\"]` annotations and at least one \
-             passing test, or an Alloy model with run/check commands. The tool typechecks, \
-             tests, and renders the spec, then asks the user. Approved means the plan may \
-             proceed; any other answer is revision feedback — fix the spec and resubmit."
-            .to_string(),
-        input_schema: serde_json::json!({
-            "type": "object",
-            "properties": {
-                "language": {
-                    "type": "string",
-                    "enum": ["quint", "alloy"],
-                    "description": "The specification language."
-                },
-                "source": {
-                    "type": "string",
-                    "description": "Self-contained spec source."
-                },
-                "summary": {
-                    "type": "string",
-                    "description": "One-line summary of what the spec proves."
-                }
-            },
-            "required": ["language", "source", "summary"]
-        }),
-        handler: std::sync::Arc::new(move |input| {
-            let fields = input
-                .as_object()
-                .ok_or_else(|| "eht_spec: input must be an object".to_string())?;
-            let language = fields
-                .get("language")
-                .and_then(serde_json::Value::as_str)
-                .ok_or_else(|| "eht_spec: language must be a string".to_string())
-                .and_then(SpecLanguage::parse)?;
-            let source = fields
-                .get("source")
-                .and_then(serde_json::Value::as_str)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| "eht_spec: source must be a nonempty string".to_string())?
-                .to_string();
-            let summary = fields
-                .get("summary")
-                .and_then(serde_json::Value::as_str)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| "eht_spec: summary must be a nonempty string".to_string())?
-                .to_string();
-            on_spec(SpecInput {
-                language,
-                source,
-                summary,
-            })
-        }),
     }
 }

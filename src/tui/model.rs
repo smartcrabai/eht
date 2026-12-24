@@ -69,6 +69,10 @@ pub enum Action {
         session_id: String,
         effort: ReasoningEffort,
     },
+    /// Tab: the other mode.
+    CycleMode(String),
+    /// Shift+Tab: the next step of the effort ring.
+    CycleEffort(String),
     SetVisibility(VisibilityCategory, VisibilityMode),
     Answer {
         request_id: String,
@@ -260,7 +264,6 @@ pub enum Focus {
 pub(crate) struct RuntimeView {
     pub provider: Option<String>,
     pub model: Option<String>,
-    pub effort: Option<String>,
     #[serde(rename = "planMode")]
     pub plan_mode: Option<bool>,
     /// Said beside the model in the footer.
@@ -373,7 +376,7 @@ const COMMANDS: [(&str, &str, &str); 16] = [
     ("workflows", "", "show workflow runs"),
 ];
 
-const HELP: &str = "/new [provider]  /open <dir>  /workflows  /browse  /copy  /model [id]  /effort [level]  /mode [interactive|plangoal]  /plan [on|off]  /login [provider]  /logout [provider]  /auth  /show [tool|output|thought hidden|rolling|full]  /quit · a command without its argument opens a list · Enter: send · Ctrl-J: newline · Up/Down: history · Tab: complete / or @, else focus input/panel/question · Esc: interrupt · Ctrl-C: interrupt or clear, twice to quit · Ctrl-E: expand · wheel/PgUp/PgDn: scroll · End: latest · Ctrl-D: quit · ? in an empty message: this help";
+const HELP: &str = "/new [provider]  /open <dir>  /workflows  /browse  /copy  /model [id]  /effort [level]  /mode [interactive|plangoal]  /plan [on|off]  /login [provider]  /logout [provider]  /auth  /show [tool|output|thought hidden|rolling|full]  /quit · a command without its argument opens a list · Enter: send · Ctrl-J: newline · Up/Down: history · Tab: complete / or @, move focus while a panel, list or question is open, else switch mode · Shift-Tab: move focus back, else reasoning effort (default, low, medium, high) · Esc: interrupt · Ctrl-C: interrupt or clear, twice to quit · Ctrl-E: expand · wheel/PgUp/PgDn: scroll · End: latest · Ctrl-D: quit · ? in an empty message: this help";
 
 impl Model {
     #[must_use]
@@ -1182,6 +1185,11 @@ impl Model {
         if key.kind == KeyEventKind::Release {
             return None;
         }
+        // The keyboard protocol may report Shift+Tab as a shifted Tab.
+        let mut key = key;
+        if key.code == KeyCode::Tab && key.modifiers.contains(KeyModifiers::SHIFT) {
+            key.code = KeyCode::BackTab;
+        }
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         // Every key disarms; only Ctrl+C arms again.
         let armed = self
@@ -1239,7 +1247,11 @@ impl Model {
                 return None;
             }
             KeyCode::Tab | KeyCode::BackTab => {
-                self.cycle_focus(key.code == KeyCode::BackTab);
+                let backwards = key.code == KeyCode::BackTab;
+                if self.nothing_open() && (key.modifiers - KeyModifiers::SHIFT).is_empty() {
+                    return self.switch_setting(backwards);
+                }
+                self.cycle_focus(backwards);
                 return None;
             }
             _ => {}
@@ -1290,6 +1302,30 @@ impl Model {
             self.close_list();
         }
         self.interrupt()
+    }
+
+    /// No suggestion, question, permission request, pane, list or login.
+    fn nothing_open(&self) -> bool {
+        self.suggestions().is_empty()
+            && self.questions.is_empty()
+            && !self.workflows.open
+            && self.choices.is_none()
+            && !self.login_open()
+    }
+
+    /// Tab switches the mode, Shift+Tab the reasoning effort.
+    fn switch_setting(&mut self, effort: bool) -> Option<Action> {
+        let Some(session) = self.current() else {
+            // A narrow footer cuts a notice off; the transcript wraps it.
+            self.command_diagnostic("No Session selected".to_string());
+            return None;
+        };
+        let id = session.id.clone();
+        Some(if effort {
+            Action::CycleEffort(id)
+        } else {
+            Action::CycleMode(id)
+        })
     }
 
     /// Cycle keyboard focus through the open surfaces: input, the workflows
@@ -2161,6 +2197,19 @@ mod tests {
         assert_eq!(model.input, "");
     }
 
+    #[test]
+    fn a_typed_or_pasted_space_separates_the_words_of_the_filter() {
+        let mut model = with_sessions(&[("a", "idle")]);
+        let request = loading(&mut model);
+        model.apply_event("tui.models", &models(request));
+        type_draft(&mut model, "a anthro");
+        assert_eq!(model.choices.as_ref().unwrap().filter, "a anthro");
+        assert_eq!(highlighted(&model), Some("claude-api:claude-a"));
+        model.on_paste(" zz");
+        assert_eq!(model.choices.as_ref().unwrap().filter, "a anthro zz");
+        assert_eq!(highlighted(&model), None);
+    }
+
     /// `cancelLoadingTest`
     #[test]
     fn a_reply_no_list_waits_for_is_dropped() {
@@ -2642,6 +2691,83 @@ mod tests {
         model.on_key(KeyEvent::new(KeyCode::Esc, KeyModifiers::empty()));
         assert!(!model.workflows.open);
         assert_eq!(model.focus, Focus::Input);
+    }
+
+    /// Tab and both forms of Shift+Tab: legacy and keyboard protocol.
+    const SWITCH_KEYS: [(KeyCode, KeyModifiers); 3] = [
+        (KeyCode::Tab, KeyModifiers::NONE),
+        (KeyCode::BackTab, KeyModifiers::SHIFT),
+        (KeyCode::Tab, KeyModifiers::SHIFT),
+    ];
+
+    fn switches(model: &mut Model) -> [Option<Action>; 3] {
+        SWITCH_KEYS.map(|(code, modifiers)| model.on_key(KeyEvent::new(code, modifiers)))
+    }
+
+    #[test]
+    fn tab_switches_the_mode_and_shift_tab_the_effort_when_nothing_is_open() {
+        for status in ["idle", "running"] {
+            let mut model = with_sessions(&[("a", status)]);
+            type_draft(&mut model, "half a message");
+            let effort = Some(Action::CycleEffort("a".into()));
+            assert_eq!(
+                switches(&mut model),
+                [Some(Action::CycleMode("a".into())), effort.clone(), effort]
+            );
+            assert_eq!(model.input, "half a message");
+            assert_eq!(model.focus, Focus::Input);
+        }
+        let mut model = with_sessions(&[]);
+        assert_eq!(switches(&mut model), [None, None, None]);
+        assert_eq!(model.notice.as_deref(), Some("No Session selected"));
+    }
+
+    #[test]
+    fn tab_does_not_switch_with_suggestions_or_an_open_surface() {
+        let mut model = with_sessions(&[("a", "idle")]);
+        type_draft(&mut model, "/mo");
+        for (code, modifiers) in &SWITCH_KEYS[1..] {
+            assert_eq!(model.on_key(KeyEvent::new(*code, *modifiers)), None);
+        }
+        assert_eq!(model.input, "/mo");
+        assert_eq!(model.on_key(key(KeyCode::Tab)), None);
+        assert_eq!(model.input, "/mode ");
+
+        for surface in ["question", "permission", "workflows", "list", "login"] {
+            let mut model = with_sessions(&[("a", "idle")]);
+            type_draft(&mut model, "draft");
+            match surface {
+                "question" => ask(&mut model, false),
+                "permission" => ask(&mut model, true),
+                "workflows" => {
+                    model.command("workflows");
+                }
+                "list" => {
+                    model.command("effort");
+                }
+                _ => {
+                    model.command("login");
+                }
+            }
+            // Open counts also with the keys in the composer.
+            for focus in [model.focus, Focus::Input] {
+                model.focus = focus;
+                assert_eq!(switches(&mut model), [None, None, None], "{surface}");
+            }
+            assert_eq!(model.input, "draft", "{surface}");
+        }
+    }
+
+    #[test]
+    fn a_shifted_tab_moves_the_focus_back() {
+        for (code, modifiers) in &SWITCH_KEYS[1..] {
+            let mut model = with_sessions(&[("a", "idle")]);
+            model.command("workflows");
+            ask(&mut model, false);
+            model.focus = Focus::Input;
+            model.on_key(KeyEvent::new(*code, *modifiers));
+            assert_eq!(model.focus, Focus::Question);
+        }
     }
 
     #[test]

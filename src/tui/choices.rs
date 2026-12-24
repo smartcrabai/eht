@@ -105,12 +105,20 @@ impl ChoiceList {
         self.cursor = 0;
     }
 
-    /// The rows that contain the filter, ignoring case.
+    /// The rows that contain every word of the filter in their name or
+    /// provider, ignoring case.
     pub(crate) fn matches(&self) -> impl Iterator<Item = &Choice> {
-        let filter = self.filter.to_lowercase();
+        let words: Vec<_> = self
+            .filter
+            .split_whitespace()
+            .map(str::to_lowercase)
+            .collect();
         self.items.iter().filter(move |item| {
-            item.name.to_lowercase().contains(&filter)
-                || item.provider.to_lowercase().contains(&filter)
+            let name = item.name.to_lowercase();
+            let provider = item.provider.to_lowercase();
+            words
+                .iter()
+                .all(|word| name.contains(word) || provider.contains(word))
         })
     }
 
@@ -131,5 +139,45 @@ impl ChoiceList {
     pub(crate) fn edit_filter(&mut self, edit: impl FnOnce(&mut String)) {
         edit(&mut self.filter);
         self.cursor = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(filter: &str) -> Vec<String> {
+        let mut list = ChoiceList::new(ListKind::Model, None);
+        list.fill(
+            [
+                ("claude-opus-5-6", "Anthropic"),
+                ("claude-sonnet-5-6", "Anthropic"),
+                ("gpt-5.5", "OpenAI"),
+            ]
+            .map(|(name, provider)| Choice {
+                name: name.into(),
+                provider: provider.into(),
+                ..Choice::default()
+            })
+            .into(),
+        );
+        list.edit_filter(|text| text.push_str(filter));
+        list.matches().map(|choice| choice.name.clone()).collect()
+    }
+
+    #[test]
+    fn every_word_of_the_filter_must_match_the_name_or_the_provider() {
+        for filter in [
+            "opus 5-6",
+            "5-6 opus",
+            "OpUs 5-6",
+            "  opus   5-6  ",
+            "opus anthropic",
+        ] {
+            assert_eq!(names(filter), ["claude-opus-5-6"], "{filter:?}");
+        }
+        assert_eq!(names("5-6"), ["claude-opus-5-6", "claude-sonnet-5-6"]);
+        assert_eq!(names("   ").len(), 3);
+        assert_eq!(names("opus zz"), Vec::<String>::new());
     }
 }

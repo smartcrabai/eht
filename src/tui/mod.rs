@@ -30,6 +30,7 @@ use ratatui::crossterm::execute;
 use serde_json::{Value, json};
 
 use crate::app::{EhtApp, EventSink};
+use crate::types::ReasoningEffort;
 use auth_worker::AuthWorkers;
 use model::{Action, Model};
 
@@ -391,6 +392,7 @@ pub(crate) fn accept(app: &EhtApp, action: &Action) {
     }
 }
 
+#[expect(clippy::too_many_lines, reason = "one arm per action")]
 pub(crate) fn execute(app: &EhtApp, action: Action) -> Result<Option<Frame>> {
     let notice = |text: String| Some(("tui.notice".to_string(), json!(text)));
     Ok(match action {
@@ -444,6 +446,15 @@ pub(crate) fn execute(app: &EhtApp, action: Action) -> Result<Option<Frame>> {
                 "Effort {} applies from the next turn",
                 effort.as_str()
             ))
+        }
+        Action::CycleMode(session_id) => {
+            let mode = app.cycle_mode(&session_id)?;
+            notice(format!("Mode set: {mode}"))
+        }
+        Action::CycleEffort(session_id) => {
+            let effort = app.cycle_effort(&session_id)?;
+            let effort = effort.map_or("default", ReasoningEffort::as_str);
+            notice(format!("Effort {effort} applies from the next turn"))
         }
         Action::SetVisibility(category, mode) => {
             app.set_visibility(category, mode);

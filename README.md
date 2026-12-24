@@ -174,7 +174,8 @@ are session-scoped to EHT and are not exposed to plain jcode TUI sessions.
   `/model <id>:<effort>` replaces it. Subagents, workflow agents and the advisor
   do not take `/effort`. Supported values depend on the provider and model;
   changes affect future work, not an already-running turn. When no effort
-  applies any more, EHT removes the override it set.
+  applies any more, EHT removes the override it set, on the Claude and OpenAI
+  providers; elsewhere the last one stays.
 
 ## Configuration
 

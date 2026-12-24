@@ -19,7 +19,8 @@ use jcode_sdk::api::ApiEvent;
 use jcode_sdk::{EventStream, JcodeClient};
 use serde_json::json;
 
-use super::{EVENT_POLL_INTERVAL, Inner, RunControl, configure_session_tools};
+use super::{EVENT_POLL_INTERVAL, Inner, RunControl, apply_effort, configure_session_tools};
+use crate::config::Config;
 use crate::models::{self, ModelSpec};
 use crate::tools::{EhtTool, Question};
 use crate::types::{ReasoningEffort, Session};
@@ -46,8 +47,8 @@ pub(super) struct Fallback {
     chain: Vec<String>,
     /// The effort of each entry's spec, in the same order.
     efforts: Vec<Option<ReasoningEffort>>,
-    /// The configured effort, for an entry whose spec names none.
-    default_effort: Option<ReasoningEffort>,
+    /// The config the turn started with.
+    config: Config,
     current: usize,
     next: usize,
     /// Retries already spent on the current model.
@@ -79,12 +80,12 @@ impl Fallback {
     pub(super) fn new(
         session_id: &str,
         primary: ModelSpec,
-        configured: &[ModelSpec],
-        default_effort: Option<ReasoningEffort>,
+        config: &Config,
         prompt: &str,
         tools: Arc<[EhtTool]>,
         plan_mode: bool,
     ) -> Option<Self> {
+        let configured = config.models.fallback.as_deref().unwrap_or_default();
         let mut chain = vec![primary.model];
         let mut efforts = vec![primary.effort];
         for spec in configured {
@@ -97,7 +98,7 @@ impl Fallback {
             session_id: session_id.to_string(),
             chain,
             efforts,
-            default_effort,
+            config: config.clone(),
             current: 0,
             next: 1,
             attempts: 0,
@@ -253,13 +254,15 @@ impl Inner {
                 Ok(())
             };
             let applied = set.map_err(anyhow::Error::from).and_then(|()| {
-                self.apply_effort(
-                    client,
-                    &session.id,
-                    native_ref,
-                    fallback.efforts[fallback.current],
-                    fallback.default_effort,
-                )
+                // Read anew: an earlier attempt changed what was sent.
+                let Some(stored) = self.sessions.get(&session.id) else {
+                    return Ok(());
+                };
+                let attempt = Session {
+                    model_effort: fallback.efforts[fallback.current],
+                    ..stored
+                };
+                apply_effort(self, client, native_ref, &attempt, &fallback.config)
             });
             let Err(error) = applied else {
                 return Ok(());

@@ -73,7 +73,10 @@ impl Fixture {
     }
 
     fn footer_effort(&self) -> Option<ReasoningEffort> {
-        self.app.list_sessions()[0].effort
+        let view = self.app.list_sessions().remove(0);
+        view.reasoning_effort
+            .or(view.model_effort)
+            .or(view.config_effort)
     }
 }
 
@@ -104,14 +107,14 @@ fn a_new_session_uses_the_spec_then_the_config_then_nothing() {
         let chosen = f.app.list_sessions()[0].clone();
         assert_eq!(chosen.model.as_deref(), Some(model), "{config}");
         assert_eq!(chosen.reasoning_effort, None, "{config}");
-        assert_eq!(chosen.effort.map(ReasoningEffort::as_str), Some(effort));
+        assert_eq!(f.footer_effort().map(ReasoningEffort::as_str), Some(effort));
         assert_eq!(f.turn(), [on(model, effort)], "{config}");
         f.app.shutdown();
     }
     let f = fixture("models:\n  default: a\n");
     assert_eq!(f.turn(), [on("a", "")]);
     // Nothing was set, so there is nothing to remove either.
-    assert_eq!(lock(&f.fake.state).efforts_set, []);
+    assert_eq!(lock(&f.fake.state).efforts_set, Vec::<String>::new());
     f.app.shutdown();
 }
 
@@ -131,15 +134,32 @@ fn the_users_effort_survives_a_model_switch_until_a_suffix() {
     f.model("d");
     assert_eq!(f.footer_effort(), None);
     assert_eq!(f.turn(), [on("d", "")]);
-    assert_eq!(
-        lock(&f.fake.state).efforts_set.last().unwrap().1,
-        "",
-        "the override must be removed"
-    );
-    // A Provider without efforts refuses the removal; the turn goes on.
-    lock(&f.fake.state).refused_efforts = vec![String::new()];
-    assert_eq!(f.turn().len(), 1);
+    assert_eq!(lock(&f.fake.state).efforts_set.last().unwrap(), " ");
+    // Removed once: the next turn has nothing left to remove.
+    let sent = lock(&f.fake.state).efforts_set.len();
+    f.turn();
+    assert_eq!(lock(&f.fake.state).efforts_set.len(), sent);
     f.app.shutdown();
+}
+
+#[test]
+fn a_failure_to_remove_an_effort_never_fails_a_turn() {
+    // jcode refuses, or the Provider is one the removal is not known to work on.
+    for (provider, refuse) in [("Claude", true), ("Gemini", false)] {
+        let f = fixture("models:\n  default: a:low\n");
+        f.turn();
+        f.model("b");
+        {
+            let mut state = lock(&f.fake.state);
+            state.runtime_provider = Some(provider.to_string());
+            state.refuse_effort_clear = refuse;
+        }
+        // The runtime still holds the old one.
+        assert_eq!(f.turn(), [on("b", "low")], "{provider}");
+        assert_eq!(lock(&f.fake.state).efforts_set, ["low"], "{provider}");
+        assert!(f.app.require_session(&f.session.id).unwrap().effort_sent);
+        f.app.shutdown();
+    }
 }
 
 #[test]

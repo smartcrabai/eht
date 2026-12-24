@@ -214,7 +214,11 @@ impl SessionStore {
     /// Returns an error for an unknown id, or when the index cannot be written.
     pub fn set_native_ref(&self, session_id: &str, native_ref: &str) -> Result<Session> {
         let native_ref = native_ref.to_owned();
-        self.mutate(session_id, move |session| session.native_ref = native_ref)
+        self.mutate(session_id, move |session| {
+            // Another native session holds none of the old one's overrides.
+            session.effort_sent &= session.native_ref == native_ref;
+            session.native_ref = native_ref;
+        })
     }
 
     /// Record whether the native session still lacks a prompt.
@@ -263,13 +267,13 @@ impl SessionStore {
         self.mutate(session_id, move |session| session.model_effort = effort)
     }
 
-    /// Record that the native session carries an effort EHT set.
+    /// Record whether the native session holds an effort override.
     ///
     /// # Errors
     ///
     /// Returns an error for an unknown id, or when the index cannot be written.
-    pub(crate) fn set_effort_sent(&self, session_id: &str) -> Result<Session> {
-        self.mutate(session_id, |session| session.effort_sent = true)
+    pub fn set_effort_sent(&self, session_id: &str, sent: bool) -> Result<Session> {
+        self.mutate(session_id, move |session| session.effort_sent = sent)
     }
 
     /// Remember the runtime's model of a Session without one of its own.
@@ -324,7 +328,20 @@ impl SessionStore {
             }
         };
         let corrupt = || anyhow!("Corrupt session index: {}", file.display());
-        let loaded: Vec<Session> = serde_json::from_str(&raw).map_err(|_| corrupt())?;
+        let mut entries: Vec<serde_json::Value> =
+            serde_json::from_str(&raw).map_err(|_| corrupt())?;
+        // An index written before `effortSent` says nothing about it: a
+        // stored effort was sent with every turn, so a Session that had a
+        // prompt holds it.
+        for entry in entries.iter_mut().filter_map(|e| e.as_object_mut()) {
+            let held = !entry.contains_key("effortSent")
+                && entry.get("reasoningEffort").is_some_and(|e| !e.is_null())
+                && entry.get("unsent") != Some(&serde_json::Value::Bool(true));
+            if held {
+                entry.insert("effortSent".into(), true.into());
+            }
+        }
+        let loaded: Vec<Session> = serde_json::from_value(entries.into()).map_err(|_| corrupt())?;
         let expected = normalize(&workspace.path);
         for session in &loaded {
             if !session.workspace.path.is_absolute()
@@ -522,7 +539,13 @@ mod tests {
         assert_eq!(loaded[0].model.as_deref(), Some("llama3:8b"));
         assert_eq!(loaded[0].reasoning_effort, Some(ReasoningEffort::High));
         assert_eq!(loaded[0].model_effort, None);
-        assert!(!loaded[0].effort_sent);
+        // A prompted Session had its stored effort sent.
+        assert!(loaded[0].effort_sent);
+        // Another native session holds no override; the same one still does.
+        let store = new_store();
+        store.load(&workspace).unwrap();
+        assert!(store.set_native_ref("a", "n").unwrap().effort_sent);
+        assert!(!store.set_native_ref("a", "fresh").unwrap().effort_sent);
     }
 
     #[test]

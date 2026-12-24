@@ -143,9 +143,14 @@ pub struct SessionView {
     pub model: Option<String>,
     pub fast_mode: bool,
     pub reasoning_effort: Option<ReasoningEffort>,
-    /// The effort the next turn asks for; `None` is the Provider's default.
-    pub effort: Option<ReasoningEffort>,
     pub capabilities: CapabilityFlags,
+    /// The effort of the model spec in use, which applies without
+    /// `reasoning_effort`.
+    #[serde(default)]
+    pub model_effort: Option<ReasoningEffort>,
+    /// `models.reasoning_effort`, which applies without either.
+    #[serde(default)]
+    pub config_effort: Option<ReasoningEffort>,
 }
 
 impl SessionView {
@@ -171,8 +176,9 @@ impl From<Session> for SessionView {
             model: s.model,
             fast_mode: s.fast_mode,
             reasoning_effort: s.reasoning_effort,
-            effort: s.reasoning_effort.or(s.model_effort),
             capabilities: JCODE_CAPABILITIES,
+            model_effort: s.model_effort,
+            config_effort: None,
         }
     }
 }
@@ -1766,60 +1772,28 @@ impl Inner {
         Ok(())
     }
 
-    fn default_effort(&self, workspace: &std::path::Path) -> Option<ReasoningEffort> {
-        self.load_config(workspace).ok()?.models.reasoning_effort
-    }
-
-    /// The configured effort shows too, before any turn has applied it.
-    fn session_view(session: Session, default: Option<ReasoningEffort>) -> SessionView {
-        let mut view = SessionView::from(session);
-        view.effort = view.effort.or(default);
-        view
-    }
-
-    /// Puts the effort that applies on the native session: the user's
-    /// `/effort`, else the model spec's, else the configured one. Without any,
-    /// an effort EHT set earlier is removed.
-    fn apply_effort(
-        &self,
-        client: &JcodeClient,
-        session_id: &str,
-        native_ref: &str,
-        spec: Option<ReasoningEffort>,
-        default: Option<ReasoningEffort>,
-    ) -> Result<()> {
-        let Some(session) = self.sessions.get(session_id) else {
-            return Ok(());
-        };
-        if let Some(effort) = session.reasoning_effort.or(spec).or(default) {
-            client.set_reasoning_effort(native_ref, effort.as_str())?;
-            if !session.effort_sent {
-                self.sessions.set_effort_sent(session_id)?;
-            }
-        } else if session.effort_sent {
-            // jcode keeps one effort per provider, so the flag stays: another
-            // provider may still hold one. Providers without efforts refuse.
-            let _ = client.set_reasoning_effort(native_ref, "");
-        }
-        Ok(())
-    }
-
-    fn session_views(&self) -> Vec<SessionView> {
-        let mut defaults = HashMap::new();
-        self.sessions
-            .list()
+    /// The sidebar shape of `sessions`, with what the config files say now.
+    /// Reads them without `runs`, which callers of `emit_sessions` may hold.
+    fn session_views(&self, sessions: Vec<Session>) -> Vec<SessionView> {
+        let mut configs = HashMap::new();
+        sessions
             .into_iter()
             .map(|session| {
-                let default = *defaults
+                let config = configs
                     .entry(session.workspace.path.clone())
-                    .or_insert_with(|| self.default_effort(&session.workspace.path));
-                Self::session_view(session, default)
+                    .or_insert_with_key(|path| self.load_config(path).ok());
+                SessionView {
+                    config_effort: config
+                        .as_ref()
+                        .and_then(|config| config.models.reasoning_effort),
+                    ..SessionView::from(session)
+                }
             })
             .collect()
     }
 
     fn emit_sessions(&self) {
-        let views = self.session_views();
+        let views = self.session_views(self.sessions.list());
         let sessions = serde_json::to_value(views).unwrap_or_else(|_| Value::Array(Vec::new()));
         self.sink.emit("sessions", json!({ "sessions": sessions }));
     }
@@ -2769,7 +2743,7 @@ impl EhtApp {
     /// Sidebar Session list.
     #[must_use]
     pub fn list_sessions(&self) -> Vec<SessionView> {
-        self.inner.session_views()
+        self.inner.session_views(self.inner.sessions.list())
     }
 
     /// Creates a persistent SDK Session in the shared jcode runtime. EHT keeps
@@ -2831,8 +2805,10 @@ impl EhtApp {
         self.inner.emit_sessions();
         SESSIONS_CREATED.add(1, &[KeyValue::new("provider", provider.to_string())]);
         tracing::info!(session_id = %session.id, native_ref = %session.native_ref, "SDK session created");
-        let default = models.reasoning_effort;
-        Ok(Inner::session_view(session, default))
+        Ok(SessionView {
+            config_effort: models.reasoning_effort,
+            ..SessionView::from(session)
+        })
     }
 
     /// Attaches to the native SDK session before exposing it as resumed, and
@@ -3096,8 +3072,7 @@ impl EhtApp {
                 .sessions
                 .set_run_options(session_id, fast_mode, reasoning_effort)?;
         self.inner.emit_sessions();
-        let default = self.inner.default_effort(&session.workspace.path);
-        Ok(Inner::session_view(session, default))
+        Ok(self.inner.session_views(vec![session]).remove(0))
     }
 
     /// Stores an answer for the currently waiting callback, or buffers it
@@ -3377,6 +3352,52 @@ fn configure_session_tools(
     Ok(())
 }
 
+/// What removes an effort override: jcode's harness refuses an empty string and
+/// its providers trim this one to nothing.
+const CLEAR_EFFORT: &str = " ";
+
+/// Whether [`CLEAR_EFFORT`] is known to clear an override on this runtime
+/// Provider (the Claude and `OpenAI` providers).
+fn empty_effort_clears(provider: &str) -> bool {
+    ["claude", "anthropic", "anthropicapi", "openai", "openaiapi"]
+        .iter()
+        .any(|known| provider_matches_runtime(known, provider))
+}
+
+/// Put the effort that applies on the native session: the Session's choice,
+/// else the model spec's, else the config's. With none, an override sent earlier
+/// is cleared where that works; a failure to clear is only logged.
+fn apply_effort(
+    inner: &Inner,
+    client: &JcodeClient,
+    native_ref: &str,
+    session: &Session,
+    config: &Config,
+) -> Result<()> {
+    if let Some(effort) = session
+        .reasoning_effort
+        .or(session.model_effort)
+        .or(config.models.reasoning_effort)
+    {
+        client.set_reasoning_effort(native_ref, effort.as_str())?;
+        inner.sessions.set_effort_sent(&session.id, true)?;
+    } else if session.effort_sent
+        && client
+            .get_runtime_info(native_ref)
+            .ok()
+            .and_then(|runtime| runtime.provider)
+            .is_some_and(|provider| empty_effort_clears(&provider))
+    {
+        match client.set_reasoning_effort(native_ref, CLEAR_EFFORT) {
+            Ok(()) => {
+                inner.sessions.set_effort_sent(&session.id, false)?;
+            }
+            Err(error) => tracing::warn!(%error, "could not clear the reasoning effort"),
+        }
+    }
+    Ok(())
+}
+
 /// Attach/create, configure, and run one SDK turn. All blocking calls happen on
 /// the app's existing worker-thread boundary.
 #[expect(
@@ -3402,6 +3423,7 @@ fn drive_turn(
         let (client, stored) = inner.attach_native(session_id)?;
         let session = Session {
             native_ref: stored.native_ref,
+            effort_sent: stored.effort_sent,
             ..session.clone()
         };
         (client, session, stored.model)
@@ -3447,13 +3469,7 @@ fn drive_turn(
     }
     // With fallback, each attempt applies its own model's effort.
     if configured.is_empty() {
-        inner.apply_effort(
-            &client,
-            session_id,
-            &native_ref,
-            session.model_effort,
-            config.models.reasoning_effort,
-        )?;
+        apply_effort(inner, &client, &native_ref, &session, config)?;
     }
     let mut runtime = client.get_runtime_info(&native_ref)?;
     if session.provider != AUTO_PROVIDER
@@ -3480,8 +3496,7 @@ fn drive_turn(
         Fallback::new(
             session_id,
             primary,
-            configured,
-            config.models.reasoning_effort,
+            config,
             prompt,
             Arc::clone(&tools),
             plan_mode,
@@ -3494,13 +3509,7 @@ fn drive_turn(
         note = fallback.note();
     } else if !configured.is_empty() {
         // The runtime names no model, so there is nothing to fall back from.
-        inner.apply_effort(
-            &client,
-            session_id,
-            &native_ref,
-            session.model_effort,
-            config.models.reasoning_effort,
-        )?;
+        apply_effort(inner, &client, &native_ref, &session, config)?;
         runtime = client.get_runtime_info(&native_ref)?;
     }
     configure_session_tools(&client, &native_ref, &tools, plan_mode)?;

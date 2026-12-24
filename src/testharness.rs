@@ -66,10 +66,14 @@ pub struct FakeHarnessState {
     pub failures: std::collections::HashMap<String, std::collections::VecDeque<FakeFailure>>,
     /// Models that `set_model` refuses.
     pub refused_models: Vec<String>,
-    /// Every effort set: (session, effort); empty removes it.
-    pub efforts_set: Vec<(String, String)>,
-    /// Efforts that `set_reasoning_effort` refuses; `""` is the removal.
+    /// Reasoning efforts set, in order; `" "` clears.
+    pub efforts_set: Vec<String>,
+    /// Test hook: refuse to clear the reasoning effort.
+    pub refuse_effort_clear: bool,
+    /// Efforts that `set_reasoning_effort` refuses.
     pub refused_efforts: Vec<String>,
+    /// The effort each session holds.
+    session_efforts: std::collections::HashMap<String, String>,
     /// The effort of the receiving session at every message, in order.
     pub message_efforts: Vec<String>,
     /// Every message: (model, content, tools disabled when it arrived).
@@ -382,13 +386,25 @@ impl FakeHarness {
                             }
                             ApiRequest::SetReasoningEffort { session_id, effort } => {
                                 let mut state = lock(&server_state);
-                                let event = if state.refused_efforts.contains(&effort) {
+                                let cleared = effort.trim().is_empty();
+                                let event = if effort.is_empty() {
+                                    // As jcode's harness API does.
+                                    ApiEvent::Error {
+                                        code: api::ErrorCode::InvalidRequest,
+                                        message: "effort must not be empty".into(),
+                                    }
+                                } else if state.refused_efforts.contains(&effort)
+                                    || (cleared && state.refuse_effort_clear)
+                                {
                                     ApiEvent::Error {
                                         code: api::ErrorCode::Internal,
                                         message: format!("unsupported effort {effort}"),
                                     }
                                 } else {
-                                    state.efforts_set.push((session_id, effort));
+                                    state.efforts_set.push(effort.clone());
+                                    state
+                                        .session_efforts
+                                        .insert(session_id, effort.trim().to_string());
                                     ApiEvent::Ok
                                 };
                                 drop(state);
@@ -566,10 +582,9 @@ impl FakeHarness {
                                         .messages
                                         .push((model.clone(), content.clone(), disabled));
                                     let effort = state
-                                        .efforts_set
-                                        .iter()
-                                        .rfind(|(session, _)| *session == session_id)
-                                        .map(|(_, effort)| effort.clone())
+                                        .session_efforts
+                                        .get(&session_id)
+                                        .cloned()
                                         .unwrap_or_default();
                                     state.message_efforts.push(effort);
                                     if state.hold_every_turn

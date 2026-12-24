@@ -567,7 +567,12 @@ fn status_effort(model: &Model) -> &str {
         .or_else(|| {
             model
                 .current()
-                .and_then(|session| session.reasoning_effort.or(session.effort))
+                .and_then(|session| {
+                    session
+                        .reasoning_effort
+                        .or(session.model_effort)
+                        .or(session.config_effort)
+                })
                 .map(ReasoningEffort::as_str)
         })
         .or_else(|| model.runtime().and_then(|r| r.effort.as_deref()))

@@ -33,6 +33,9 @@ pub struct Config {
 pub struct ModelsConfig {
     /// Model id for new Sessions; unset keeps the jcode session default.
     pub default: Option<String>,
+    /// Models a turn continues on, in order, when its model fails; unset or
+    /// empty turns fallback off.
+    pub fallback: Option<Vec<String>>,
     /// Model for the planning phase of `PlanGoal`; unset uses `default`.
     pub plan: Option<String>,
     /// Model for `eht_subagent` child sessions; unset uses the parent's.
@@ -175,6 +178,7 @@ impl Config {
             },
             models: ModelsConfig {
                 default: over.models.default.or(self.models.default),
+                fallback: over.models.fallback.or(self.models.fallback),
                 plan: over.models.plan.or(self.models.plan),
                 subagent: over.models.subagent.or(self.models.subagent),
                 advisor: over.models.advisor.or(self.models.advisor),

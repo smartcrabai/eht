@@ -62,6 +62,12 @@ pub struct FakeHarnessState {
     pub runtime_provider: Option<String>,
     /// Models set per session.
     pub models_set: Vec<String>,
+    /// How the next messages on a model fail, by model.
+    pub failures: std::collections::HashMap<String, std::collections::VecDeque<FakeFailure>>,
+    /// Models that `set_model` refuses.
+    pub refused_models: Vec<String>,
+    /// Every message: (model, content, tools disabled when it arrived).
+    pub messages: Vec<(String, String, Vec<String>)>,
     /// User text the model received, by message or soft interrupt, in order.
     pub delivered: Vec<String>,
     /// Soft interrupts queued on the open turn: (client id, content).
@@ -105,6 +111,16 @@ pub struct FakeHarnessState {
     created: usize,
     /// The accepted connections, to cut them in a restart.
     connections: Vec<std::os::unix::net::UnixStream>,
+}
+
+/// A scripted turn failure.
+#[cfg(unix)]
+#[derive(Clone)]
+pub struct FakeFailure {
+    /// The text of the turn-stopped event.
+    pub message: String,
+    /// Stream some text before failing.
+    pub partial: bool,
 }
 
 #[cfg(unix)]
@@ -493,18 +509,38 @@ impl FakeHarness {
                                 reply(&mut *lock(&writer), frame.id, ApiEvent::Ok);
                             }
                             ApiRequest::SetModel { model, .. } => {
-                                lock(&server_state).models_set.push(model);
-                                reply(&mut *lock(&writer), frame.id, ApiEvent::Ok);
+                                let mut state = lock(&server_state);
+                                let event = if state.refused_models.contains(&model) {
+                                    ApiEvent::Error {
+                                        code: api::ErrorCode::Internal,
+                                        message: format!("unknown model {model}"),
+                                    }
+                                } else {
+                                    state.models_set.push(model);
+                                    ApiEvent::Ok
+                                };
+                                drop(state);
+                                reply(&mut *lock(&writer), frame.id, event);
                             }
                             ApiRequest::SendMessage {
                                 session_id,
                                 content,
                                 ..
                             } => {
-                                {
+                                let failure = {
                                     let mut state = lock(&server_state);
                                     state.sent_sessions.push(session_id.clone());
                                     state.delivered.push(content.clone());
+                                    let model =
+                                        state.models_set.last().cloned().unwrap_or_default();
+                                    let disabled = state
+                                        .configuration
+                                        .as_ref()
+                                        .map(|tools| tools.disabled.clone())
+                                        .unwrap_or_default();
+                                    state
+                                        .messages
+                                        .push((model.clone(), content.clone(), disabled));
                                     if state.hold_every_turn
                                         || matches!(content.as_str(), "hold" | "permission")
                                     {
@@ -515,6 +551,42 @@ impl FakeHarness {
                                         reply(&mut *lock(&writer), frame.id, ApiEvent::Ok);
                                         continue;
                                     }
+                                    state
+                                        .failures
+                                        .get_mut(&model)
+                                        .and_then(std::collections::VecDeque::pop_front)
+                                };
+                                if let Some(failure) = failure {
+                                    let mut events = vec![ApiEvent::MessageAccepted {
+                                        session_id: session_id.clone(),
+                                    }];
+                                    if failure.partial {
+                                        events.push(ApiEvent::TextDelta {
+                                            session_id: session_id.clone(),
+                                            text: "partial".to_string(),
+                                            message_id: Some("message-partial".to_string()),
+                                        });
+                                    }
+                                    events.push(ApiEvent::TurnStopped {
+                                        session_id: session_id.clone(),
+                                        reason: api::TurnStopReason::Failure,
+                                        message: failure.message,
+                                        provider_stop_reason: None,
+                                    });
+                                    events.push(ApiEvent::TurnDone {
+                                        session_id,
+                                        success: Some(false),
+                                        stop_reason: Some(api::TurnStopReason::Failure),
+                                        pending_soft_interrupts: None,
+                                    });
+                                    for event in events {
+                                        api::write_frame(
+                                            &mut *lock(&writer),
+                                            &ServerFrame::event(event),
+                                        )
+                                        .unwrap();
+                                    }
+                                    continue;
                                 }
                                 match content.as_str() {
                                     "render-compact" | "render-diff" | "render-stop"

@@ -175,11 +175,16 @@ impl FakeHarness {
 
     /// End the open turn with a failure.
     pub fn fail(&self) {
+        self.fail_with("provider rejected request");
+    }
+
+    /// End the open turn with the failure `message`.
+    pub fn fail_with(&self, message: &str) {
         if let Some(turn) = lock(&self.state).turn.take() {
             let event = ApiEvent::TurnStopped {
                 session_id: turn.session_id,
                 reason: api::TurnStopReason::Failure,
-                message: "provider rejected request".into(),
+                message: message.into(),
                 provider_stop_reason: None,
             };
             send(&turn.writer, event);

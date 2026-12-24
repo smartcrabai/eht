@@ -35,6 +35,7 @@ models:
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
 | `models.default` | model id | jcode's default | Model of new Sessions. |
+| `models.fallback` | list of model ids | off | Models a turn continues on, in order, when its model is rate limited, overloaded, unreachable, missing or refuses the request. List models of another provider: jcode holds a rate-limited provider for some minutes and fails all of its models. |
 | `models.plan` | model id | `models.default` | Model of PlanGoal planning turns. When this or `models.default` is set, planning turns use it. |
 | `models.subagent` | model id | see meaning | Model of `eht_subagent` children and of workflow agents that name none. Unset: subagents use the Session's model, workflow agents jcode's default. |
 | `models.advisor` | model id | off | Turns on a read-only advisor that reviews the plan before approval and the work before completion. |
@@ -65,6 +66,18 @@ Model ids must be ones the user's jcode providers offer; EHT does not check them
 - A hook follows the contract of jcode's hooks (`HOOKS.md`): `JCODE_HOOK_*` environment variables, and for `pre_tool` the tool input as JSON on stdin. A `pre_tool` command blocks the tool by exiting 2 (stderr is the reason) or with a JSON deny. Any other failure, including a timeout, lets the tool run.
 
 ## Common setups
+
+Fall back to other providers:
+
+```yaml
+models:
+  default: claude-opus-4-5
+  fallback:
+    - gpt-5.5
+    - gemini-2.5-pro
+```
+
+List models of another provider than the default's: jcode holds a rate-limited provider for some minutes and fails all of its models. After the turn has shown text or run a tool, EHT asks before it continues on the next model. A login failure never switches. A model that failed is skipped for 30 minutes, then the next turn starts on the default again.
 
 Cheaper subagents, a stronger planner and an advisor:
 

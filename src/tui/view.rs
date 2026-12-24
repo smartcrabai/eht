@@ -198,6 +198,14 @@ fn transcript_text(model: &Model, width: u16) -> Text<'_> {
                     ));
                 }
             }
+            EntryKind::Notice => {
+                for (index, line) in entry.text.lines().enumerate() {
+                    lines.push(Line::styled(
+                        format!("{}{line}", if index == 0 { "⚠ " } else { "  " }),
+                        Color::Yellow,
+                    ));
+                }
+            }
             EntryKind::Tool => {
                 if let Some(tool) = &entry.tool {
                     tool_lines(&mut lines, tool, model, width);
@@ -535,6 +543,18 @@ fn status_effort(model: &Model) -> &str {
         .unwrap_or("default effort")
 }
 
+/// The reasoning effort, after what the turn says about its model.
+fn status_details(model: &Model) -> String {
+    let effort = status_effort(model);
+    match model
+        .current_turn_runtime()
+        .and_then(|runtime| runtime.note.as_deref())
+    {
+        Some(note) => format!(" · {note} · {effort}"),
+        None => format!(" · {effort}"),
+    }
+}
+
 const HELP: &str = "? help";
 const QUIT_HINT: &str = "Press Ctrl+C again to exit";
 
@@ -555,9 +575,8 @@ fn draw_status(frame: &mut Frame<'_>, model: &Model, area: Rect) {
     let current = model.current();
     let turn_runtime = model.current_turn_runtime();
     let name = status_model_name(model);
-    let effort = status_effort(model);
     let workspace = model.workspace_label();
-    let mut fields = vec![Span::raw(format!(" · {effort}"))];
+    let mut fields = vec![Span::raw(status_details(model))];
     if let Some(percent) = model.remaining_context() {
         // A narrow footer needs the cells for the status.
         let left = if area.width < 70 { "" } else { " left" };

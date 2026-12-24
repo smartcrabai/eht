@@ -10,6 +10,7 @@
 //! - ADR-0004: Plan Mode configures an allowlist on the next turn.
 //! - ADR-0015: EHT tools are per-session custom SDK tools, not home MCP servers.
 
+mod fallback;
 mod history;
 mod permission;
 mod steering;
@@ -30,6 +31,9 @@ use opentelemetry::metrics::{Counter, Histogram};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use jcode_fallback::CooldownTable;
+
+use self::fallback::{Fallback, Recovery};
 use crate::browser::{BrowserServer, Page};
 use crate::config;
 use crate::config::{Config, DefaultMode};
@@ -296,7 +300,23 @@ impl RunControl {
             }
     }
 
+    /// Ask the model to go on with a turn whose prompt the transcript has.
+    fn send_continuation(&self) -> Result<bool> {
+        lock(&self.state).message = MessageState::NotSent;
+        self.send(|client, native_ref| {
+            client.send_system_reminder(native_ref, jcode_sdk::turn_retry::CONTINUATION_REMINDER)
+        })
+    }
+
     fn send_message(&self, prompt: &str) -> Result<bool> {
+        self.send(|client, native_ref| client.send_message(native_ref, prompt, Vec::new(), None))
+    }
+
+    /// Put one message on the wire unless the turn was interrupted.
+    fn send(
+        &self,
+        write: impl FnOnce(&JcodeClient, &str) -> jcode_sdk::Result<()>,
+    ) -> Result<bool> {
         let (client, native_ref) = {
             let mut state = lock(&self.state);
             if !matches!(&state.cancellation, CancellationState::NotRequested) {
@@ -312,7 +332,7 @@ impl RunControl {
             state.message = MessageState::Sending;
             (client, native_ref)
         };
-        let result = client.send_message(&native_ref, prompt, Vec::new(), None);
+        let result = write(&client, &native_ref);
         let request = {
             let mut state = lock(&self.state);
             state.message = if result.is_ok() {
@@ -488,6 +508,8 @@ struct Inner {
     /// Sessions whose transcript is being restored; their inputs wait.
     restoring: Mutex<HashSet<String>>,
     plan_modes: Mutex<HashMap<String, bool>>,
+    /// Models that failed lately; a turn starts past them.
+    cooldowns: CooldownTable,
     visibility: Mutex<VisibilitySettings>,
     turn_seq: AtomicU64,
     /// Set by `shutdown`, under the `runs` lock: no turn starts after it.
@@ -1577,8 +1599,8 @@ impl Inner {
     }
 
     /// SKILL.state stepping at a turn's `Done` chunk. Returns true when the
-    /// pump must keep going: a nudge for a missing update, or the cleared
-    /// next step carrying only (P, Sigma, O).
+    /// pump must keep going, with the message it then sent: a nudge for a
+    /// missing update, or the cleared next step carrying only (P, Sigma, O).
     fn skill_step(
         &self,
         session_id: &str,
@@ -1586,12 +1608,10 @@ impl Inner {
         client: &JcodeClient,
         native_ref: &str,
         turn_text: &str,
-    ) -> bool {
-        let Some(run) = lock(&self.skill_runs).get(session_id).cloned() else {
-            return false;
-        };
+    ) -> Option<String> {
+        let run = lock(&self.skill_runs).get(session_id).cloned()?;
         if *lock(&run.phase) != RunPhase::Active {
-            return false;
+            return None;
         }
         let updated = *lock(&run.updated_this_turn);
         if !updated {
@@ -1599,11 +1619,12 @@ impl Inner {
             if retries >= crate::skill_state::MAX_RETRIES {
                 *lock(&run.phase) = RunPhase::Blocked;
                 self.emit_skill_state(session_id, &run);
-                return false;
+                return None;
             }
             return control
                 .send_step(crate::skill_state::STEP_NUDGE)
-                .unwrap_or(false);
+                .unwrap_or(false)
+                .then(|| crate::skill_state::STEP_NUDGE.to_string());
         }
         *lock(&run.updated_this_turn) = false;
         let status = lock(&run.last_status)
@@ -1613,19 +1634,19 @@ impl Inner {
             StepStatus::Done => {
                 *lock(&run.phase) = RunPhase::Done;
                 self.emit_skill_state(session_id, &run);
-                false
+                None
             }
             StepStatus::Blocked => {
                 *lock(&run.phase) = RunPhase::Blocked;
                 self.emit_skill_state(session_id, &run);
-                false
+                None
             }
             StepStatus::Continue => {
                 let steps = run.steps.fetch_add(1, Ordering::Relaxed) + 1;
                 if steps >= crate::skill_state::MAX_STEPS {
                     *lock(&run.phase) = RunPhase::Blocked;
                     self.emit_skill_state(session_id, &run);
-                    return false;
+                    return None;
                 }
                 // Reasoning is discarded before the next step: only the fresh
                 // (P, Sigma, O) triple is ever sent.
@@ -1633,7 +1654,7 @@ impl Inner {
                     tracing::error!(%error, "could not clear the SDK history for a skill step");
                     *lock(&run.phase) = RunPhase::Blocked;
                     self.emit_skill_state(session_id, &run);
-                    return false;
+                    return None;
                 }
                 let state = match run.store.state() {
                     Ok(state) => state,
@@ -1641,13 +1662,16 @@ impl Inner {
                         tracing::error!(%error, "could not read the skill state");
                         *lock(&run.phase) = RunPhase::Blocked;
                         self.emit_skill_state(session_id, &run);
-                        return false;
+                        return None;
                     }
                 };
                 let observation = format!("Final response of the previous turn:\n{turn_text}");
                 let prompt = step_prompt(run.store.spec(), &state, &observation);
                 self.emit_skill_state(session_id, &run);
-                control.send_step(&prompt).unwrap_or(false)
+                control
+                    .send_step(&prompt)
+                    .unwrap_or(false)
+                    .then_some(prompt)
             }
         }
     }
@@ -2058,7 +2082,7 @@ impl Inner {
         reason = "owning the SDK stream unsubscribes when the pump exits"
     )]
     fn pump(
-        &self,
+        self: &Arc<Self>,
         session_id: &str,
         turn: u64,
         control: &RunControl,
@@ -2068,6 +2092,7 @@ impl Inner {
         tools: &[EhtTool],
         config: &Config,
         hook_cwd: &std::path::Path,
+        mut fallback: Option<Fallback>,
     ) {
         let mut settled = false;
         let mut emitted_user_output = false;
@@ -2111,6 +2136,19 @@ impl Inner {
                     );
                     continue;
                 }
+                Some(ApiEvent::MessageAccepted { .. }) => {
+                    if let Some(fallback) = &mut fallback {
+                        fallback.accepted = true;
+                    }
+                    continue;
+                }
+                // jcode's own failover, not counted here.
+                Some(ApiEvent::ConnectionPhase { phase, .. })
+                    if phase.starts_with("retrying on") =>
+                {
+                    self.notice(native_ref, format!("jcode: {phase}"));
+                    continue;
+                }
                 Some(event) => event,
                 None if client.is_closed() => {
                     settled = self.fail_turn(
@@ -2126,6 +2164,20 @@ impl Inner {
             let Some(chunk) = accumulator.push(event) else {
                 continue;
             };
+            if let Some(fallback) = &mut fallback {
+                let acted = matches!(
+                    &chunk,
+                    StreamChunk::Delta {
+                        category: VisibilityCategory::UserOutput,
+                        ..
+                    } | StreamChunk::Tool(_)
+                        | StreamChunk::ToolCall { .. }
+                );
+                fallback.acted |= acted;
+                if acted || matches!(chunk, StreamChunk::Done(_)) {
+                    self.report_held(native_ref, fallback);
+                }
+            }
             match chunk {
                 StreamChunk::ToolCall {
                     session_id: tool_session,
@@ -2187,9 +2239,16 @@ impl Inner {
                     // The model did not wait for the answers. Another step may
                     // follow, which knows nothing of the questions.
                     self.cancel_questions_for_session(session_id, SessionStatus::Running);
-                    if control.follows(ended.running_again)
-                        || self.skill_step(session_id, control, client, native_ref, &text)
-                    {
+                    let follows = control.follows(ended.running_again);
+                    let step = if follows {
+                        None
+                    } else {
+                        self.skill_step(session_id, control, client, native_ref, &text)
+                    };
+                    if let Some(fallback) = &mut fallback {
+                        fallback.answered(step.as_deref());
+                    }
+                    if follows || step.is_some() {
                         // The accumulator is terminal after Done; the next
                         // step's events start a fresh one.
                         accumulator = TurnAccumulator::default();
@@ -2212,15 +2271,55 @@ impl Inner {
                     break;
                 }
                 StreamChunk::Error(message) => {
-                    let status = if control.is_cancelled() {
+                    let mut status = if control.is_cancelled() {
                         SessionStatus::Idle
                     } else {
-                        self.emit_stream_error(native_ref, message);
                         SessionStatus::Error
                     };
+                    let mut report = (status == SessionStatus::Error).then_some(message);
+                    if fallback.is_none()
+                        && let Some(message) = report.take()
+                    {
+                        self.emit_stream_error(native_ref, message);
+                    }
                     let ended = self.settle_inputs(session_id, control, client, &events, true);
-                    if control.follows(ended.running_again) {
-                        self.cancel_questions_for_session(session_id, SessionStatus::Running);
+                    // Nor may one stay open for the next step or in the way
+                    // of the question `recover` asks.
+                    self.cancel_questions_for_session(session_id, SessionStatus::Running);
+                    let follows = control.follows(ended.running_again);
+                    if !follows && let (Some(fallback), Some(message)) = (&mut fallback, &report) {
+                        let recovery = self.recover(
+                            session_id,
+                            control,
+                            client,
+                            native_ref,
+                            &events,
+                            &ended.events,
+                            fallback,
+                            message,
+                        );
+                        match recovery {
+                            Ok(Recovery::Resumed) => {
+                                accumulator = TurnAccumulator::default();
+                                early_events = VecDeque::new();
+                                emitted_user_output = false;
+                                self.open_steering(session_id, control);
+                                continue;
+                            }
+                            Ok(Recovery::Stopped(note)) => {
+                                status = SessionStatus::Idle;
+                                report = note;
+                            }
+                            Ok(Recovery::Failed(message)) => report = Some(message),
+                            Err(error) => {
+                                report = Some(format!("{message}\nfallback failed: {error:#}"));
+                            }
+                        }
+                    }
+                    if let Some(message) = report {
+                        self.emit_stream_error(native_ref, message);
+                    }
+                    if follows {
                         accumulator = TurnAccumulator::default();
                         early_events = ended.events;
                         emitted_user_output = false;
@@ -3031,6 +3130,7 @@ impl Inner {
             inputs: Mutex::new(HashMap::new()),
             restoring: Mutex::new(HashSet::new()),
             plan_modes: Mutex::new(HashMap::new()),
+            cooldowns: CooldownTable::new(),
             skill_runs: Mutex::new(HashMap::new()),
             modes: Mutex::new(HashMap::new()),
             plan_approvals: Mutex::new(HashMap::new()),
@@ -3226,13 +3326,21 @@ fn drive_turn(
         return Ok(());
     }
 
-    if let Some(model) = session.model.as_deref() {
-        client.set_model(&native_ref, model)?;
+    let configured = config.models.fallback.as_deref().unwrap_or_default();
+    // A fallback switch stays on the native session, so say the model again.
+    if let Some(model) = session
+        .model
+        .as_deref()
+        .or(session.runtime_model.as_deref())
+        && let Err(error) = client.set_model(&native_ref, model)
+        && configured.is_empty()
+    {
+        return Err(error.into());
     }
     if let Some(effort) = session.reasoning_effort {
         client.set_reasoning_effort(&native_ref, effort.as_str())?;
     }
-    let runtime = client.get_runtime_info(&native_ref)?;
+    let mut runtime = client.get_runtime_info(&native_ref)?;
     if session.provider != AUTO_PROVIDER
         && let Some(actual) = runtime.provider.as_deref()
         && !provider_matches_runtime(&session.provider, actual)
@@ -3243,7 +3351,28 @@ fn drive_turn(
         );
     }
 
-    let tools = build_tools(inner, session_id, config);
+    let tools: Arc<[EhtTool]> = build_tools(inner, session_id, config).into();
+    let primary = match session.model.clone() {
+        Some(model) => Some(model),
+        None if !configured.is_empty() => fallback::runtime_model(&client, &native_ref)?,
+        None => None,
+    };
+    let mut fallback = primary.and_then(|primary| {
+        Fallback::new(
+            session_id,
+            primary,
+            configured,
+            prompt,
+            Arc::clone(&tools),
+            plan_mode,
+        )
+    });
+    let mut note = None;
+    if let Some(fallback) = &mut fallback {
+        inner.start_fallback(&client, &session, &native_ref, fallback)?;
+        runtime = client.get_runtime_info(&native_ref)?;
+        note = fallback.note();
+    }
     configure_session_tools(&client, &native_ref, &tools, plan_mode)?;
     {
         let runs = lock(&inner.runs);
@@ -3258,6 +3387,7 @@ fn drive_turn(
                 "model": runtime.model,
                 "effort": runtime.reasoning_effort,
                 "planMode": plan_mode,
+                "note": note,
             }),
         );
     }
@@ -3281,6 +3411,7 @@ fn drive_turn(
         &tools,
         config,
         &session.workspace.path,
+        fallback,
     );
     // A plan approved during this turn seeds its SKILL.state run now that the
     // Session is free; an errored turn drops the approval instead.
@@ -3604,6 +3735,7 @@ mod tests {
 
     mod config;
     #[cfg(unix)]
+    mod fallback;
     mod history;
     #[cfg(unix)]
     mod permission;

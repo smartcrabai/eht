@@ -655,6 +655,7 @@ dependencies = [
  "base64 0.23.1",
  "chrono",
  "home",
+ "jcode-fallback",
  "jcode-sdk",
  "jsonschema 0.66.1",
  "libc",
@@ -1422,6 +1423,11 @@ dependencies = [
  "dirs",
  "tokio",
 ]
+
+[[package]]
+name = "jcode-fallback"
+version = "0.1.0"
+source = "git+https://github.com/smartcrabai/jcode-fallback?tag=v0.1.0#df6a1fd2c4bee5901d6b2c9d3472cdabfd806c33"
 
 [[package]]
 name = "jcode-harness-api"

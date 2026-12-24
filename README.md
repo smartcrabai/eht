@@ -161,6 +161,7 @@ Every field is documented for AI agents in the
 ```yaml
 models:
   default: claude-opus-4-5     # model for new Sessions
+  fallback: [gpt-5.5]          # models a failing turn continues on
   reasoning_effort: high       # none|minimal|low|medium|high|xhigh|max
 ui:
   visibility:                  # hidden|rolling|full
@@ -169,6 +170,9 @@ ui:
     thought: hidden
     rolling_max_lines: 50
 ```
+
+List models of another provider in `models.fallback`: jcode holds a
+rate-limited provider for some minutes and fails all of its models.
 
 ## Telemetry
 

@@ -5,11 +5,11 @@
 //!
 //! Every field is optional; a Workspace value replaces the user value field by
 //! field. Unknown keys and mistyped values are errors that name the file, so a
-//! typo never silently falls back to a default.
+//! typo never silently falls back to a default: callers stop on the error.
 
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use serde::Deserialize;
 
 use crate::types::{ReasoningEffort, VisibilityMode, VisibilitySettings};
@@ -232,7 +232,8 @@ pub fn user_config_dir() -> Option<PathBuf> {
 /// # Errors
 ///
 /// Returns an error naming the file when it is unreadable, is not valid YAML,
-/// or contains an unknown key or a mistyped value.
+/// or contains an unknown key or a mistyped value. The message gives the line
+/// and column but never quotes the file.
 pub fn load_file(path: &Path) -> Result<Config> {
     let raw = match std::fs::read_to_string(path) {
         Ok(raw) => raw,
@@ -244,7 +245,61 @@ pub fn load_file(path: &Path) -> Result<Config> {
     if raw.trim().is_empty() {
         return Ok(Config::default());
     }
-    serde_saphyr::from_str(&raw).with_context(|| format!("invalid config {}", path.display()))
+    serde_saphyr::from_str(&raw).map_err(|error| {
+        anyhow::anyhow!(
+            "invalid config {}: {}",
+            path.display(),
+            parse_problem(&error)
+        )
+    })
+}
+
+/// Where the parser stopped and why. Its own report quotes the source lines
+/// and the offending value, either of which may hold a secret.
+fn parse_problem(error: &serde_saphyr::Error) -> String {
+    use serde_saphyr::{DefaultMessageFormatter, Error, MessageFormatter as _};
+
+    // A misspelled word helps; anything else could be a token.
+    let word = |name: &str| {
+        let plain = name.len() <= 24 && name.chars().all(|c| c.is_ascii_alphabetic() || c == '_');
+        if plain {
+            name.to_string()
+        } else {
+            "…".to_string()
+        }
+    };
+    let list = |names: &[&str]| format!("`{}`", names.join("`, `"));
+    let error = error.original_error();
+    let what = match error {
+        Error::SerdeUnknownField {
+            field, expected, ..
+        } => format!(
+            "unknown field `{}`, expected one of {}",
+            word(field),
+            list(expected)
+        ),
+        Error::SerdeUnknownVariant {
+            variant, expected, ..
+        } => format!(
+            "unknown variant `{}`, expected one of {}",
+            word(variant),
+            list(expected)
+        ),
+        Error::SerdeInvalidType { expected, .. } => format!("invalid type, expected {expected}"),
+        Error::SerdeInvalidValue { expected, .. } => format!("invalid value, expected {expected}"),
+        Error::DuplicateMappingKey { .. } => "duplicate mapping key".to_string(),
+        // Whatever else is quoted comes from the file.
+        other => DefaultMessageFormatter
+            .format_message(other)
+            .split(['`', '"'])
+            .next()
+            .unwrap_or_default()
+            .to_string(),
+    };
+    match error.location() {
+        Some(at) => format!("error: line {} column {}: {what}", at.line(), at.column()),
+        None => format!("error: {what}"),
+    }
 }
 
 /// The user config merged with an optional Workspace config.
@@ -357,5 +412,38 @@ mod tests {
                 "{body}: {message}"
             );
         }
+    }
+
+    #[test]
+    fn errors_point_at_the_line_without_repeating_values() {
+        let dir = tempfile::tempdir().unwrap();
+        for body in [
+            "models:\n  default: x\n  token: sk-FAKE1\n",
+            "api_key: sk-FAKE2\n",
+            "models:\n  default: \"sk-FAKE3\nhooks: [\n",
+            "models:\n  reasoning_effort: sk-FAKE4\n",
+            "ui:\n  visibility:\n    rolling_max_lines: sk-FAKE5\n",
+            "modes:\n  finish: sk-FAKE6\n",
+            "hooks:\n  pre_tool: {token: sk-FAKE7}\n",
+            "sk-FAKE8: 1\n",
+            "models:\n  default: *sk-FAKE9\n",
+            "modes:\n  default: sk-FAKE10\n",
+            "models:\n  sk-FAKE11: 1\n  sk-FAKE11: 2\n",
+            "hooks:\n  pre_tool_timeout_ms: sk-FAKE12\n",
+            "modes:\n  reasoning`sk-FAKE13`: 1\n",
+        ] {
+            write(dir.path(), "config.yaml", body);
+            let message = format!("{:#}", load(Some(dir.path()), None).unwrap_err());
+            assert!(message.contains("error: line "), "{body}: {message}");
+            assert!(!message.contains("FAKE"), "{body}: {message}");
+        }
+    }
+
+    #[test]
+    fn an_unreadable_file_is_an_error_not_a_missing_one() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir(dir.path().join("config.yaml")).unwrap();
+        let message = format!("{:#}", load(Some(dir.path()), None).unwrap_err());
+        assert!(message.starts_with("reading "), "{message}");
     }
 }

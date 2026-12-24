@@ -119,11 +119,11 @@ ui:
 
 ## Fixing errors
 
-The message is `invalid config <path>: error: line L column C: ...` and points at the offending text. EHT has no separate check command:
+The message is `invalid config <path>: error: line L column C: ...` (`reading <path>: ...` when the file cannot be read). It gives the position but does not quote the file. EHT has no separate check command:
 
 - A bad user file stops EHT at startup.
-- A bad workspace file makes creating a Session fail.
-- After editing, restart `eht` and start a new Session (without `--continue` / `--resume`) to see any error.
+- While EHT runs, a bad file stops new Sessions and new turns; inputs stay in the composer. A turn already running finishes with the config it started with.
+- Fix and save the file, then send again (`/new` if no Session was created). No restart is needed.
 
 | Message contains | Fix |
 | --- | --- |

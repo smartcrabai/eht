@@ -19,3 +19,9 @@ after an app restart. User prompts are rejected while a run owns the
 Session. The pump drives steps inside one UI turn: the one-message-per-turn
 guard lifts only after a real `TurnDone` (`RunControl::send_step`). The
 state machine is modeled in `tests/formal/skill_state.qnt`.
+
+## Superseded
+
+ADR-0028 moves the run files out of the workspace: they live in
+`state/<session>/` under `$XDG_STATE_HOME/eht/workspaces/<slug>-<hash8>/`
+(default `~/.local/state/eht/...`), not `<workspace>/.eht/state/<session>/`.

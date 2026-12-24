@@ -57,7 +57,11 @@ EHT does not register an app-wide MCP server in `$JCODE_HOME/mcp.json` or run an
 MCP bridge. EHT custom tools are configured for EHT SDK sessions only; they are
 not available in the plain jcode TUI.
 
-EHT stores native session ids in `.eht/sessions.json`; EHT-created SDK sessions
+EHT stores native session ids in `sessions.json` under
+`$XDG_STATE_HOME/eht/workspaces/<slug>-<hash8>/` (default
+`~/.local/state/eht/...`; slug is the workspace directory name, hash8 a hash of
+its absolute path). EHT never creates or writes anything in the workspace's
+`.eht` directory. EHT-created SDK sessions
 were verified to reattach after an EHT restart against jcode v0.88.0.
 Compatibility with existing CLI sessions and plain `jcode --resume` remains
 unverified and is not guaranteed. Tool configuration is in memory, so EHT
@@ -174,7 +178,12 @@ are session-scoped to EHT and are not exposed to plain jcode TUI sessions.
 
 EHT reads `$XDG_CONFIG_HOME/eht/config.yaml` (default `~/.config/eht/config.yaml`)
 and then `<workspace>/.eht/config.yaml`; a Workspace value replaces the user
-value field by field. Unknown keys and mistyped values are errors.
+value field by field. Unknown keys and mistyped values are errors. The
+workspace file is a read-only input like `.eht/workflows/` and `.eht/plugins/`:
+EHT never writes into `<workspace>/.eht`. Its own state — the session index,
+skill runs, workflow journals — lives under `$XDG_STATE_HOME/eht` (default
+`~/.local/state/eht`), and saving a workflow from the `/workflows` view writes
+`~/.config/eht/workflows/`.
 
 Every field is documented for AI agents in the
 [`eht-config` skill](skills/eht-config/SKILL.md); install it with

@@ -589,7 +589,6 @@ pub fn verify(language: SpecLanguage, source: &str) -> Result<Review, String> {
     }
 }
 
-/// RFC 4648 base64, no padding differences — small enough to keep in-tree
 /// instead of adding a dependency for one encode.
 #[must_use]
 pub fn base64_encode(bytes: &[u8]) -> String {

@@ -2,7 +2,7 @@
 //! Vocabulary follows CONTEXT.md. Do not fork these types; extend them here.
 //!
 //! Every type that crosses the UI event channel or lands on disk is
-//! `camelCase` so `<workspace>/.eht/sessions.json` keeps its field names.
+//! `camelCase` so `sessions.json` keeps its field names.
 
 use std::path::{Path, PathBuf};
 

@@ -147,7 +147,7 @@ fn a_skill_run_does_not_start_and_leaves_nothing_behind() {
 fn resuming_a_skill_run_is_refused() {
     let f = fixture(BROKEN);
     crate::skill_state::SkillStore::activate(
-        f.workspace.path(),
+        &f.app.inner.state_dir(f.workspace.path()),
         &f.session.id,
         &crate::skill_state::coding_spec(),
         &json!({"goal": "g"}),

@@ -11,6 +11,13 @@
 
 ## 0.4.0 - 2026-12-24
 
+### State files move out of the workspace
+
+eht no longer creates or writes anything in `<workspace>/.eht`, so opening a repository never pollutes it. The session index, skill-run state and workflow journals now live under `$XDG_STATE_HOME/eht/workspaces/<slug>-<hash8>/` (default `~/.local/state/eht/...`), and saving a workflow from the `/workflows` view writes `~/.config/eht/workflows/`.
+
+- **Breaking: nothing is migrated.** Sessions and runs stored in an existing `.eht` directory are not picked up; the workspace starts with one fresh session. You can delete old `.eht` directories yourself.
+- `.eht/config.yaml`, `.eht/workflows/` and `.eht/plugins/` are still read when present — they remain the way to share project settings, workflows and plugins — but eht only reads them and never writes them.
+
 ### Model fallback
 
 With `models.fallback`, a turn that fails because of a rate or usage limit, overload, a network error, a missing model or a refused request continues on the next model in the list. Without it, eht behaves as before.

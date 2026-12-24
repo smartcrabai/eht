@@ -704,6 +704,32 @@ fn a_login_that_ends_while_typing_keeps_the_keys() {
 }
 
 #[test]
+fn closing_a_pane_or_pasting_into_the_list_shows_no_key() {
+    sandboxed(
+        "closing_a_pane_or_pasting_into_the_list_shows_no_key",
+        |mut tui| {
+            tui.line("/login");
+            tui.until_screen("OpenAI API");
+            tui.paste(KEY);
+            tui.assert_never_shown(KEY);
+            tui.key(KeyCode::Esc);
+
+            // Closing the workflows pane must not hand the composer to the keys.
+            tui.model.workflows.open = true;
+            tui.line("/login openai-api");
+            tui.until_screen("API key (input hidden):");
+            tui.key(KeyCode::Tab);
+            tui.key(KeyCode::Esc);
+            assert!(!tui.model.workflows.open);
+            tui.type_text(KEY);
+            assert!(tui.model.input.is_empty());
+            assert!(!tui.screen().contains(KEY), "{}", tui.screen());
+            tui.key(KeyCode::Esc);
+        },
+    );
+}
+
+#[test]
 fn a_login_needs_no_session() {
     sandboxed("a_login_needs_no_session", |mut tui| {
         tui.model = Model::new("/w".into(), VisibilitySettings::default());

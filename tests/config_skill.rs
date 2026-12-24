@@ -58,8 +58,10 @@ fn expected(path: &str, value: &str, marker: &str) -> Vec<String> {
 /// Every settable field, as the loader itself reports them.
 fn fields(path: &str, out: &mut Vec<String>) {
     let keys = expected(path, "{zz: 0}", "unknown field `zz`");
-    if keys.is_empty() {
+    // A model spec written out is one field, not a section.
+    if keys.is_empty() || keys == ["model", "reasoning_effort"] {
         out.push(path.to_string());
+        return;
     }
     for key in keys {
         let child = if path.is_empty() {

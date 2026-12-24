@@ -167,12 +167,14 @@ are session-scoped to EHT and are not exposed to plain jcode TUI sessions.
   setting has no SDK equivalent. EHT cannot guarantee OpenAI priority-tier
   behavior or preserve the old Fast toggle semantics.
 - **Model**: The SDK can change a session's model; changes take effect on a
-  subsequent turn.
-- **Reasoning**: EHT applies the selected reasoning effort through the SDK's
-  session API. Supported values depend on the provider and model; changes
-  affect future work, not an already-running turn. The SDK cannot clear an
-  existing override back to inherited default, so EHT disables that reset and
-  offers explicit `None` instead.
+  subsequent turn. `/model` takes a model spec, `<id>` or `<id>:<effort>`.
+- **Reasoning**: a turn uses the first of: your `/effort` in this Session, the
+  `:<effort>` of the model spec in use, `models.reasoning_effort`, the
+  provider's default. `/effort` holds across model switches and fallback;
+  `/model <id>:<effort>` replaces it. Subagents, workflow agents and the advisor
+  do not take `/effort`. Supported values depend on the provider and model;
+  changes affect future work, not an already-running turn. When no effort
+  applies any more, EHT removes the override it set.
 
 ## Configuration
 
@@ -191,9 +193,9 @@ Every field is documented for AI agents in the
 
 ```yaml
 models:
-  default: claude-opus-4-5     # model for new Sessions
+  default: claude-opus-4-5:low # model for new Sessions, optionally :<effort>
   fallback: [gpt-5.5]          # models a failing turn continues on
-  reasoning_effort: high       # none|minimal|low|medium|high|xhigh|max
+  reasoning_effort: high       # for specs without :<effort>
 ui:
   visibility:                  # hidden|rolling|full
     tool_call: rolling
@@ -204,6 +206,15 @@ ui:
 
 List models of another provider in `models.fallback`: jcode holds a
 rate-limited provider for some minutes and fails all of its models.
+
+Every model in `models.*` and `routing.candidates` may end in `:<effort>`
+(`none|minimal|low|medium|high|xhigh|max`), as in `claude-opus-5-6:low`. Colons
+that belong to an id stay (`claude-api:sonnet`, `openai/gpt-5:free`,
+`llama3:8b`, `my-proxy:model`); anything else after the last `:` is an error.
+For an id that would be read wrongly, use
+`{model: "...", reasoning_effort: low}`, where `model` is verbatim.
+`routing.jev` is an OpenRouter id and is always verbatim. Jev sees each
+candidate as written (`id:effort`), so one model can be offered at two efforts.
 
 ## Telemetry
 

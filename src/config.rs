@@ -12,6 +12,7 @@ use std::path::{Path, PathBuf};
 use anyhow::Result;
 use serde::Deserialize;
 
+use crate::models::ModelSpec;
 use crate::types::{ReasoningEffort, VisibilityMode, VisibilitySettings};
 
 const CONFIG_FILE: &str = "config.yaml";
@@ -31,18 +32,18 @@ pub struct Config {
 #[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ModelsConfig {
-    /// Model id for new Sessions; unset keeps the jcode session default.
-    pub default: Option<String>,
+    /// Model for new Sessions; unset keeps the jcode session default.
+    pub default: Option<ModelSpec>,
     /// Models a turn continues on, in order, when its model fails; unset or
     /// empty turns fallback off.
-    pub fallback: Option<Vec<String>>,
+    pub fallback: Option<Vec<ModelSpec>>,
     /// Model for the planning phase of `PlanGoal`; unset uses `default`.
-    pub plan: Option<String>,
+    pub plan: Option<ModelSpec>,
     /// Model for `eht_subagent` child sessions; unset uses the parent's.
-    pub subagent: Option<String>,
+    pub subagent: Option<ModelSpec>,
     /// Model for the read-only advisor; unset disables the advisor.
-    pub advisor: Option<String>,
-    /// Reasoning effort for new Sessions; unset keeps the jcode default.
+    pub advisor: Option<ModelSpec>,
+    /// Reasoning effort of a model spec that names none; unset keeps the jcode default.
     pub reasoning_effort: Option<ReasoningEffort>,
 }
 
@@ -91,7 +92,7 @@ pub struct HooksConfig {
 #[serde(default, deny_unknown_fields)]
 pub struct RoutingConfig {
     /// The models Jev may pick; empty means no routing.
-    pub candidates: Option<Vec<String>>,
+    pub candidates: Option<Vec<ModelSpec>>,
     /// The decision model; unset uses `typesafe/jev-1.13`.
     pub jev: Option<String>,
 }
@@ -350,7 +351,7 @@ mod tests {
         );
 
         let config = load(Some(user.path()), Some(ws.path())).unwrap();
-        assert_eq!(config.models.default.as_deref(), Some("ws-model"));
+        assert_eq!(config.models.default, ModelSpec::parse("ws-model").ok());
         assert_eq!(config.models.reasoning_effort, Some(ReasoningEffort::High));
         assert_eq!(config.visibility().thought, VisibilityMode::Full);
         assert_eq!(
@@ -385,6 +386,61 @@ mod tests {
         );
         let config = load(Some(user.path()), Some(ws.path())).unwrap();
         assert_eq!(config.modes.default, Some(DefaultMode::Interactive));
+    }
+
+    #[test]
+    fn every_model_field_takes_a_spec_in_both_forms() {
+        use ReasoningEffort::{High, Low, Max, Medium, None as Off};
+
+        let dir = tempfile::tempdir().unwrap();
+        write(
+            dir.path(),
+            "config.yaml",
+            "models:\n  default: claude-opus-5-6:low\n  \
+             fallback: [llama3:8b, {model: \"a:thinking\", reasoning_effort: high}]\n  \
+             plan: {model: \"b:low\"}\n  subagent: c:max\n  \
+             advisor:\n    model: d\n    reasoning_effort: medium\n\
+             routing:\n  candidates:\n    - e:none\n    - {model: f}\n  jev: vendor/jev:beta\n",
+        );
+        let config = load(Some(dir.path()), None).unwrap();
+        let shown = |spec: Option<ModelSpec>| spec.map(|spec| (spec.model, spec.effort));
+        let is = |id: &str, effort| Some((id.to_string(), effort));
+        let models = config.models;
+        assert_eq!(shown(models.default), is("claude-opus-5-6", Some(Low)));
+        let fallback = models.fallback.unwrap();
+        assert_eq!(shown(Some(fallback[0].clone())), is("llama3:8b", None));
+        assert_eq!(
+            shown(Some(fallback[1].clone())),
+            is("a:thinking", Some(High))
+        );
+        assert_eq!(shown(models.plan), is("b:low", None));
+        assert_eq!(shown(models.subagent), is("c", Some(Max)));
+        assert_eq!(shown(models.advisor), is("d", Some(Medium)));
+        let candidates = config.routing.candidates.unwrap();
+        assert_eq!(shown(Some(candidates[0].clone())), is("e", Some(Off)));
+        assert_eq!(shown(Some(candidates[1].clone())), is("f", None));
+        assert_eq!(config.routing.jev.as_deref(), Some("vendor/jev:beta"));
+    }
+
+    #[test]
+    fn a_bad_suffix_names_the_efforts_and_the_split_form() {
+        let dir = tempfile::tempdir().unwrap();
+        for body in [
+            "models:\n  default: sk9-FAKE:hgih\n",
+            "models:\n  fallback: [sk9-FAKE:hgih]\n",
+            "routing:\n  candidates:\n    - sk9-FAKE:hgih\n",
+        ] {
+            write(dir.path(), "config.yaml", body);
+            let message = format!("{:#}", load(Some(dir.path()), None).unwrap_err());
+            for part in [
+                "error: line ",
+                "none, minimal, low, medium, high, xhigh, max",
+                "{model: your-model-id, reasoning_effort: low}",
+            ] {
+                assert!(message.contains(part), "{body}: {message}");
+            }
+            assert!(!message.contains("FAKE"), "{body}: {message}");
+        }
     }
 
     #[test]

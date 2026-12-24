@@ -34,17 +34,17 @@ models:
 
 | Field | Type | Default | Meaning |
 | --- | --- | --- | --- |
-| `models.default` | model id | jcode's default | Model of new Sessions. |
-| `models.fallback` | list of model ids | off | Models a turn continues on, in order, when its model is rate limited, overloaded, unreachable, missing or refuses the request. List models of another provider: jcode holds a rate-limited provider for some minutes and fails all of its models. |
-| `models.plan` | model id | `models.default` | Model of PlanGoal planning turns. When this or `models.default` is set, planning turns use it. |
-| `models.subagent` | model id | see meaning | Model of `eht_subagent` children and of workflow agents that name none. Unset: subagents use the Session's model, workflow agents jcode's default. |
-| `models.advisor` | model id | off | Turns on a read-only advisor that reviews the plan before approval and the work before completion. |
-| `models.reasoning_effort` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` | jcode's default | Reasoning effort of new Sessions. Support depends on the model. |
+| `models.default` | model spec | jcode's default | Model of new Sessions. |
+| `models.fallback` | list of model specs | off | Models a turn continues on, in order, when its model is rate limited, overloaded, unreachable, missing or refuses the request. List models of another provider: jcode holds a rate-limited provider for some minutes and fails all of its models. |
+| `models.plan` | model spec | `models.default` | Model of PlanGoal planning turns. When this or `models.default` is set, planning turns use it. |
+| `models.subagent` | model spec | see meaning | Model of `eht_subagent` children and of workflow agents that name none. Unset: subagents use the Session's model, workflow agents jcode's default. |
+| `models.advisor` | model spec | off | Turns on a read-only advisor that reviews the plan before approval and the work before completion. |
+| `models.reasoning_effort` | `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max` | jcode's default | Reasoning effort where the model spec in use names none. Support depends on the model. |
 | `hooks.pre_tool` | command or list | none | Gate run before each of EHT's own `eht_*` tools (not jcode's built-in tools). |
 | `hooks.post_tool` | command or list | none | Observer run after each of those tools. Its result is ignored. |
 | `hooks.pre_tool_timeout_ms` | integer (ms) | `5000` | Time limit of one `pre_tool` command. |
-| `routing.candidates` | list of model ids | off | Models that Jev may pick from when a SKILL.state run starts. Needs `OPENROUTER_API_KEY`; each pick is a paid call. |
-| `routing.jev` | model id | `typesafe/jev-1.13` | OpenRouter model that makes the pick. |
+| `routing.candidates` | list of model specs | off | Models that Jev may pick from when a SKILL.state run starts. Needs `OPENROUTER_API_KEY`; each pick is a paid call. |
+| `routing.jev` | model id | `typesafe/jev-1.13` | OpenRouter model that makes the pick. Taken verbatim: no effort suffix. |
 | `modes.default` | `interactive`, `plangoal` | `interactive` | Mode of a Session until `/mode` changes it. |
 | `modes.grilling` | boolean | `false` | PlanGoal: question the user until the goal is unambiguous before presenting a plan. |
 | `modes.quint` | boolean | `false` | PlanGoal: tell the model to get a Quint spec approved by the user before the plan (an instruction; a plan without one is not blocked). Needs Node and pinned Quint tools (the error prints the install command). |
@@ -58,6 +58,28 @@ models:
 `ui.visibility.*` is read **only from the user file**, once at startup; in a workspace file it is accepted and has no effect. `/show` changes it while EHT runs.
 
 Model ids must be ones the user's jcode providers offer; EHT does not check them when it loads the file.
+
+## Model specs and reasoning effort
+
+A model spec is a model id, optionally with `:<effort>`, the effort being `none`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`:
+
+```yaml
+models:
+  default: claude-opus-4-5:low
+  fallback:
+    - gpt-5.5:high
+    - {model: "my-gateway:thinking", reasoning_effort: medium}
+```
+
+- A connection prefix such as `claude-api:` or `ollama:` is part of the id.
+- Other colons stay part of the id when the id contains `/`, or the text after the last `:` contains a digit or is `latest` (`openai/gpt-5:free`, `llama3:8b`). A single colon after a name without digits, `.` or `/` is a named profile (`my-proxy:model`).
+- Any other text after the last `:` is an error, so that a typo does not pass as a model.
+- For an id that would be read wrongly, write `{model: ..., reasoning_effort: ...}`: `model` is taken verbatim and `reasoning_effort` is optional.
+- jcode only gets the id.
+
+The effort of a turn is the first of: the user's `/effort` in this Session, the suffix of the model spec in use, `models.reasoning_effort`, the provider's default. `/model x:low` replaces an earlier `/effort`. Subagents, workflow agents and the advisor do not take the Session's `/effort`. A fallback model that refuses its effort is skipped.
+
+`/model` and the `model` option of a workflow `agent()` read the same specs.
 
 ## Commands in `hooks` and `modes.finish`
 

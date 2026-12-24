@@ -15,6 +15,7 @@ use std::sync::{Mutex, PoisonError};
 use anyhow::{Result, anyhow, bail};
 use chrono::SecondsFormat;
 
+use crate::models::ModelSpec;
 use crate::types::{ProviderId, ReasoningEffort, Session, SessionStatus, Workspace};
 
 /// EHT's own session index, relative to the workspace's state directory.
@@ -163,6 +164,8 @@ impl SessionStore {
             model: None,
             fast_mode: false,
             reasoning_effort: None,
+            model_effort: None,
+            effort_sent: false,
             unsent: Some(true),
             runtime_model: None,
         };
@@ -231,6 +234,44 @@ impl SessionStore {
     pub fn set_model(&self, session_id: &str, model: Option<String>) -> Result<Session> {
         self.mutate(session_id, move |session| session.model = model)
     }
+    /// Choose a model by its spec. A spec with an effort is a newer choice
+    /// than an earlier `/effort`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unknown id, or when the index cannot be written.
+    pub(crate) fn set_model_spec(&self, session_id: &str, spec: ModelSpec) -> Result<Session> {
+        self.mutate(session_id, move |session| {
+            session.model = Some(spec.model);
+            session.model_effort = spec.effort;
+            if spec.effort.is_some() {
+                session.reasoning_effort = None;
+            }
+        })
+    }
+
+    /// Record the effort of the model spec in use.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unknown id, or when the index cannot be written.
+    pub(crate) fn set_model_effort(
+        &self,
+        session_id: &str,
+        effort: Option<ReasoningEffort>,
+    ) -> Result<Session> {
+        self.mutate(session_id, move |session| session.model_effort = effort)
+    }
+
+    /// Record that the native session carries an effort EHT set.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unknown id, or when the index cannot be written.
+    pub(crate) fn set_effort_sent(&self, session_id: &str) -> Result<Session> {
+        self.mutate(session_id, |session| session.effort_sent = true)
+    }
+
     /// Remember the runtime's model of a Session without one of its own.
     ///
     /// # Errors
@@ -462,6 +503,26 @@ mod tests {
         assert_eq!(current.model.as_deref(), Some("gpt-5"));
         assert_eq!(std::fs::read_to_string(index).unwrap(), before);
         std::fs::remove_dir(tmp).unwrap();
+    }
+
+    #[test]
+    fn an_index_from_before_model_efforts_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = workspace_of(&dir);
+        write_index(
+            &workspace,
+            &format!(
+                "[{{\"id\":\"a\",\"provider\":\"claude\",\"workspace\":{{\"path\":\"{}\"}},\
+                  \"status\":\"idle\",\"nativeRef\":\"n\",\"createdAt\":\"now\",\
+                  \"model\":\"llama3:8b\",\"reasoningEffort\":\"high\"}}]",
+                workspace.path.display()
+            ),
+        );
+        let loaded = new_store().load(&workspace).unwrap();
+        assert_eq!(loaded[0].model.as_deref(), Some("llama3:8b"));
+        assert_eq!(loaded[0].reasoning_effort, Some(ReasoningEffort::High));
+        assert_eq!(loaded[0].model_effort, None);
+        assert!(!loaded[0].effort_sent);
     }
 
     #[test]

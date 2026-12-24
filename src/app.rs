@@ -40,7 +40,7 @@ use crate::config::{Config, DefaultMode};
 use crate::event::{StreamChunk, ToolBlock, TurnAccumulator};
 use crate::input_queue::InputQueue;
 use crate::jcode;
-use crate::models::{self, Choice};
+use crate::models::{self, Choice, ModelSpec};
 use crate::plan_mode::{self, PlanModeResult, PlanProposal};
 use crate::session::{SessionStore, WorkspaceStore};
 use crate::skill_state::{RunPhase, RunState, SkillStore, StepStatus, coding_spec, step_prompt};
@@ -143,6 +143,8 @@ pub struct SessionView {
     pub model: Option<String>,
     pub fast_mode: bool,
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// The effort the next turn asks for; `None` is the Provider's default.
+    pub effort: Option<ReasoningEffort>,
     pub capabilities: CapabilityFlags,
 }
 
@@ -169,6 +171,7 @@ impl From<Session> for SessionView {
             model: s.model,
             fast_mode: s.fast_mode,
             reasoning_effort: s.reasoning_effort,
+            effort: s.reasoning_effort.or(s.model_effort),
             capabilities: JCODE_CAPABILITIES,
         }
     }
@@ -599,18 +602,23 @@ impl Inner {
         // session default — routing never blocks the run. The config itself
         // must load before any run file is written.
         let config = self.load_config(&session.workspace.path)?;
-        if let Some(decision) = Self::route_models(&config, goal) {
+        if let Some((spec, reason)) = Self::route_models(&config, goal) {
             match (self.connect)() {
                 Ok(client) => {
-                    if let Err(error) = client.set_model(&session.native_ref, &decision.model) {
+                    if let Err(error) = client.set_model(&session.native_ref, &spec.model) {
                         tracing::warn!("routing: could not set the routed model: {error}");
                     } else {
+                        // A Session with a model of its own sets that again
+                        // when the turn starts, so its effort stays.
+                        if session.model.is_none() && session.runtime_model.is_none() {
+                            self.sessions.set_model_effort(&session.id, spec.effort)?;
+                        }
                         self.sink.emit(
                             "routing",
                             json!({
                                 "sessionRef": self.session_ref(&session.id),
-                                "model": decision.model,
-                                "reason": decision.reason,
+                                "model": spec.model,
+                                "reason": reason,
                             }),
                         );
                     }
@@ -1028,18 +1036,21 @@ impl Inner {
         let connect = Arc::clone(&self.connect);
         let wf_workspace = workspace.to_path_buf();
         let subagent_model = config.models.subagent.clone();
+        let default_effort = config.models.reasoning_effort;
         let sink = Arc::clone(&self.sink);
         let session_ref = self.session_ref(session_id);
         crate::workflow::WorkflowContext {
             limits: crate::workflow::WorkflowLimits::default(),
             state_dir,
             workspace: wf_workspace.clone(),
-            run_agent: Arc::new(move |prompt, model, stall, cancelled, observer| {
+            run_agent: Arc::new(move |prompt, spec, stall, cancelled, observer| {
+                let spec = spec.or(subagent_model.as_ref());
                 let client = connect().map_err(|e| e.to_string())?;
                 let outcome = crate::subagent::run_child_session(
                     &client,
                     Some(wf_workspace.to_string_lossy().into_owned()),
-                    model.or(subagent_model.as_deref()),
+                    spec.map(|spec| spec.model.as_str()),
+                    spec.and_then(|spec| spec.effort).or(default_effort),
                     prompt,
                     false,
                     stall,
@@ -1287,7 +1298,7 @@ impl Inner {
     /// One Jev classification for a run about to start; `None` keeps the
     /// session default. Reads `OPENROUTER_API_KEY`; absent key or any failure
     /// disables routing silently — the run must never depend on it.
-    fn route_models(cfg: &Config, goal: &str) -> Option<crate::routing::RoutingDecision> {
+    fn route_models(cfg: &Config, goal: &str) -> Option<(ModelSpec, String)> {
         let candidates = cfg.routing.candidates.as_ref()?;
         if candidates.is_empty() {
             return None;
@@ -1300,8 +1311,13 @@ impl Inner {
             .jev
             .as_deref()
             .unwrap_or(crate::routing::DEFAULT_JEV_MODEL);
-        match crate::routing::decide(&key, jev, goal, candidates) {
-            Ok(decision) => Some(decision),
+        // Jev sees `id:effort`, so one id may be offered at several efforts.
+        let labels: Vec<String> = candidates.iter().map(ModelSpec::to_string).collect();
+        match crate::routing::decide(&key, jev, goal, &labels) {
+            Ok(decision) => {
+                let picked = labels.iter().position(|label| *label == decision.model)?;
+                Some((candidates[picked].clone(), decision.reason))
+            }
             Err(error) => {
                 tracing::warn!("{error}");
                 None
@@ -1327,7 +1343,7 @@ impl Inner {
                 return None;
             }
         };
-        let model = cfg.models.advisor.as_deref()?;
+        let spec = cfg.models.advisor.as_ref()?;
         let client = (self.connect)().ok()?;
         let prompt = format!(
             "You are a read-only advisor reviewing {subject}. Give a short, concrete assessment: \
@@ -1336,13 +1352,16 @@ impl Inner {
         let outcome = crate::subagent::run_child_session(
             &client,
             Some(workspace.to_string_lossy().into_owned()),
-            Some(model),
+            Some(&spec.model),
+            spec.effort.or(cfg.models.reasoning_effort),
             &prompt,
             true,
             std::time::Duration::from_mins(5),
             &|| false,
             &|_| {},
         )
+        // It does not block, but a refused model or effort is said.
+        .map_err(|error| self.notice(session_ref, format!("advisor: {error}")))
         .ok()?;
         if outcome.cancelled || outcome.text.trim().is_empty() {
             return None;
@@ -1369,7 +1388,16 @@ impl Inner {
         let cfg = self
             .config_for(session_id, &session.workspace.path)
             .map_err(|error| format!("eht_subagent: {error:#}"))?;
-        let model = cfg.models.subagent.clone().or(session.model.clone());
+        let (model, effort) = match &cfg.models.subagent {
+            Some(spec) => (Some(spec.model.clone()), spec.effort),
+            // Without a model of its own the child is on jcode's default, so
+            // an effort routed to the parent's model is not for it.
+            None => (
+                session.model.clone(),
+                session.model.as_ref().and(session.model_effort),
+            ),
+        };
+        let effort = effort.or(cfg.models.reasoning_effort);
         let client = (self.connect)().map_err(|e| format!("eht_subagent: {e:#}"))?;
         let control = lock(&self.runs)
             .get(session_id)
@@ -1390,6 +1418,7 @@ impl Inner {
             &client,
             Some(session.workspace.path.to_string_lossy().into_owned()),
             model.as_deref(),
+            effort,
             task,
             &self.subagent_slots,
             &parent_cancelled,
@@ -1737,13 +1766,60 @@ impl Inner {
         Ok(())
     }
 
-    fn emit_sessions(&self) {
-        let views: Vec<SessionView> = self
-            .sessions
+    fn default_effort(&self, workspace: &std::path::Path) -> Option<ReasoningEffort> {
+        self.load_config(workspace).ok()?.models.reasoning_effort
+    }
+
+    /// The configured effort shows too, before any turn has applied it.
+    fn session_view(session: Session, default: Option<ReasoningEffort>) -> SessionView {
+        let mut view = SessionView::from(session);
+        view.effort = view.effort.or(default);
+        view
+    }
+
+    /// Puts the effort that applies on the native session: the user's
+    /// `/effort`, else the model spec's, else the configured one. Without any,
+    /// an effort EHT set earlier is removed.
+    fn apply_effort(
+        &self,
+        client: &JcodeClient,
+        session_id: &str,
+        native_ref: &str,
+        spec: Option<ReasoningEffort>,
+        default: Option<ReasoningEffort>,
+    ) -> Result<()> {
+        let Some(session) = self.sessions.get(session_id) else {
+            return Ok(());
+        };
+        if let Some(effort) = session.reasoning_effort.or(spec).or(default) {
+            client.set_reasoning_effort(native_ref, effort.as_str())?;
+            if !session.effort_sent {
+                self.sessions.set_effort_sent(session_id)?;
+            }
+        } else if session.effort_sent {
+            // jcode keeps one effort per provider, so the flag stays: another
+            // provider may still hold one. Providers without efforts refuse.
+            let _ = client.set_reasoning_effort(native_ref, "");
+        }
+        Ok(())
+    }
+
+    fn session_views(&self) -> Vec<SessionView> {
+        let mut defaults = HashMap::new();
+        self.sessions
             .list()
             .into_iter()
-            .map(SessionView::from)
-            .collect();
+            .map(|session| {
+                let default = *defaults
+                    .entry(session.workspace.path.clone())
+                    .or_insert_with(|| self.default_effort(&session.workspace.path));
+                Self::session_view(session, default)
+            })
+            .collect()
+    }
+
+    fn emit_sessions(&self) {
+        let views = self.session_views();
         let sessions = serde_json::to_value(views).unwrap_or_else(|_| Value::Array(Vec::new()));
         self.sink.emit("sessions", json!({ "sessions": sessions }));
     }
@@ -2464,8 +2540,9 @@ impl Inner {
 /// `PlanGoal` planning phase: read-only goal-setting on the plan model.
 /// Rewrites the prompt with the preamble and overrides the turn's model.
 fn apply_plangoal_transform(cfg: &Config, session: &mut Session, text: &mut String) {
-    if let Some(plan_model) = cfg.models.plan.clone().or(cfg.models.default.clone()) {
-        session.model = Some(plan_model);
+    if let Some(plan) = cfg.models.plan.clone().or(cfg.models.default.clone()) {
+        session.model = Some(plan.model);
+        session.model_effort = plan.effort;
     }
     let grilling = if cfg.modes.grilling.unwrap_or(false) {
         " Interrogate the user with eht_question until the goal, scope, constraints, and acceptance criteria are unambiguous before presenting any plan."
@@ -2692,12 +2769,7 @@ impl EhtApp {
     /// Sidebar Session list.
     #[must_use]
     pub fn list_sessions(&self) -> Vec<SessionView> {
-        self.inner
-            .sessions
-            .list()
-            .into_iter()
-            .map(SessionView::from)
-            .collect()
+        self.inner.session_views()
     }
 
     /// Creates a persistent SDK Session in the shared jcode runtime. EHT keeps
@@ -2751,21 +2823,16 @@ impl EhtApp {
             self.inner
                 .sessions
                 .create(provider, &workspace, &native_session.session_id)?;
-        if models.default.is_some() {
-            session = self.inner.sessions.set_model(&session.id, models.default)?;
-        }
-        if models.reasoning_effort.is_some() {
-            session =
-                self.inner
-                    .sessions
-                    .set_run_options(&session.id, false, models.reasoning_effort)?;
+        if let Some(spec) = models.default {
+            session = self.inner.sessions.set_model_spec(&session.id, spec)?;
         }
         // Kept from here on: the first prompt can be minutes away.
         lock(&self.inner.unsent).insert(session.id.clone(), client);
         self.inner.emit_sessions();
         SESSIONS_CREATED.add(1, &[KeyValue::new("provider", provider.to_string())]);
         tracing::info!(session_id = %session.id, native_ref = %session.native_ref, "SDK session created");
-        Ok(SessionView::from(session))
+        let default = models.reasoning_effort;
+        Ok(Inner::session_view(session, default))
     }
 
     /// Attaches to the native SDK session before exposing it as resumed, and
@@ -2974,16 +3041,32 @@ impl EhtApp {
     ///
     /// # Errors
     ///
-    /// Returns an error for blank arguments or an unknown Session id.
+    /// Returns an error for blank arguments, an unknown Session id or a suffix
+    /// that is not a reasoning effort.
     #[tracing::instrument(level = "debug", skip(self), err(Display))]
     pub fn set_model(&self, session_id: &str, model: &str) -> Result<()> {
         let session_id = require_arg("setModel sessionId", session_id)?;
         let model = require_arg("setModel model", model)?;
-        self.inner
-            .sessions
-            .set_model(session_id, Some(model.to_string()))?;
+        let spec = match ModelSpec::parse(model) {
+            Ok(spec) => spec,
+            // What the model list wrote names a route, whatever its colons.
+            Err(_) if self.offers(session_id, model) => ModelSpec {
+                model: model.to_string(),
+                effort: None,
+            },
+            Err(error) => bail!("{error}"),
+        };
+        self.inner.sessions.set_model_spec(session_id, spec)?;
         self.inner.emit_sessions();
         Ok(())
+    }
+
+    /// Whether the runtime lists a route that `/model` names `value`.
+    fn offers(&self, session_id: &str, value: &str) -> bool {
+        self.inner
+            .attach_native(session_id)
+            .and_then(|(client, session)| Ok(client.get_runtime_info(&session.native_ref)?))
+            .is_ok_and(|runtime| models::offers(&runtime.routes, value))
     }
 
     /// Sets supported session preferences for the next SDK turn.
@@ -3003,15 +3086,9 @@ impl EhtApp {
         reasoning_effort: Option<ReasoningEffort>,
     ) -> Result<SessionView> {
         let session_id = require_arg("setRunOptions sessionId", session_id)?;
-        let current = self.require_session(session_id)?;
         if fast_mode {
             bail!(
                 "Fast mode requires a per-turn service-tier API, which the jcode SDK does not expose"
-            );
-        }
-        if current.reasoning_effort.is_some() && reasoning_effort.is_none() {
-            bail!(
-                "the jcode SDK cannot clear a previously set reasoning-effort override; choose the explicit `none` effort instead"
             );
         }
         let session =
@@ -3019,7 +3096,8 @@ impl EhtApp {
                 .sessions
                 .set_run_options(session_id, fast_mode, reasoning_effort)?;
         self.inner.emit_sessions();
-        Ok(SessionView::from(session))
+        let default = self.inner.default_effort(&session.workspace.path);
+        Ok(Inner::session_view(session, default))
     }
 
     /// Stores an answer for the currently waiting callback, or buffers it
@@ -3316,10 +3394,17 @@ fn drive_turn(
     control: &Arc<RunControl>,
     config: &Config,
 ) -> Result<()> {
-    let (client, session) = if session.native_ref.is_empty() {
-        ((inner.connect)()?, session.clone())
+    // `session` carries the turn's own model, as a planning turn chose it; only
+    // the native ref can differ after attaching.
+    let (client, session, stored_model) = if session.native_ref.is_empty() {
+        ((inner.connect)()?, session.clone(), session.model.clone())
     } else {
-        inner.attach_native(session_id)?
+        let (client, stored) = inner.attach_native(session_id)?;
+        let session = Session {
+            native_ref: stored.native_ref,
+            ..session.clone()
+        };
+        (client, session, stored.model)
     };
     require_session_tools(&client)?;
 
@@ -3345,6 +3430,10 @@ fn drive_turn(
         return Ok(());
     }
 
+    // So that a Session without a model leaves the plan model again.
+    if stored_model.is_none() && session.model.is_some() {
+        inner.remember_runtime_model(&client, &session, &native_ref)?;
+    }
     let configured = config.models.fallback.as_deref().unwrap_or_default();
     // A fallback switch stays on the native session, so say the model again.
     if let Some(model) = session
@@ -3356,8 +3445,15 @@ fn drive_turn(
     {
         return Err(error.into());
     }
-    if let Some(effort) = session.reasoning_effort {
-        client.set_reasoning_effort(&native_ref, effort.as_str())?;
+    // With fallback, each attempt applies its own model's effort.
+    if configured.is_empty() {
+        inner.apply_effort(
+            &client,
+            session_id,
+            &native_ref,
+            session.model_effort,
+            config.models.reasoning_effort,
+        )?;
     }
     let mut runtime = client.get_runtime_info(&native_ref)?;
     if session.provider != AUTO_PROVIDER
@@ -3375,12 +3471,17 @@ fn drive_turn(
         Some(model) => Some(model),
         None if !configured.is_empty() => fallback::runtime_model(&client, &native_ref)?,
         None => None,
-    };
+    }
+    .map(|model| ModelSpec {
+        model,
+        effort: session.model_effort,
+    });
     let mut fallback = primary.and_then(|primary| {
         Fallback::new(
             session_id,
             primary,
             configured,
+            config.models.reasoning_effort,
             prompt,
             Arc::clone(&tools),
             plan_mode,
@@ -3391,6 +3492,16 @@ fn drive_turn(
         inner.start_fallback(&client, &session, &native_ref, fallback)?;
         runtime = client.get_runtime_info(&native_ref)?;
         note = fallback.note();
+    } else if !configured.is_empty() {
+        // The runtime names no model, so there is nothing to fall back from.
+        inner.apply_effort(
+            &client,
+            session_id,
+            &native_ref,
+            session.model_effort,
+            config.models.reasoning_effort,
+        )?;
+        runtime = client.get_runtime_info(&native_ref)?;
     }
     configure_session_tools(&client, &native_ref, &tools, plan_mode)?;
     {
@@ -3763,6 +3874,8 @@ mod tests {
     #![allow(clippy::unwrap_used)]
 
     mod config;
+    #[cfg(unix)]
+    mod effort;
     #[cfg(unix)]
     mod fallback;
     mod history;
@@ -5044,7 +5157,7 @@ mod tests {
             let (mut stream, _) = listener.accept().unwrap();
             let mut buffer = [0_u8; 16384];
             let _ = stream.read(&mut buffer).unwrap();
-            let body = r#"{"choices":[{"message":{"content":"{\"model\":\"strong-model\",\"reason\":\"hard\"}"}}]}"#;
+            let body = r#"{"choices":[{"message":{"content":"{\"model\":\"strong-model:high\",\"reason\":\"hard\"}"}}]}"#;
             write!(
                 stream,
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
@@ -5069,7 +5182,7 @@ mod tests {
         std::fs::create_dir_all(workspace.path().join(".eht")).unwrap();
         std::fs::write(
             workspace.path().join(".eht/config.yaml"),
-            "routing:\n  candidates:\n    - cheap-model\n    - strong-model\n",
+            "routing:\n  candidates:\n    - cheap-model\n    - strong-model:high\n",
         )
         .unwrap();
         let session = app.seed_session(workspace.path(), "sdk-session", SessionStatus::Idle);
@@ -5090,6 +5203,7 @@ mod tests {
                 .any(|payload| payload["model"] == "strong-model"),
             "the routing decision must be in the transcript: {events:?}"
         );
+        assert_eq!(lock(&fake.state).message_efforts[0], "high");
         unsafe {
             std::env::remove_var("OPENROUTER_API_KEY");
             std::env::remove_var("EHT_OPENROUTER_URL");

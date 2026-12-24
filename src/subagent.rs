@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 use jcode_sdk::JcodeClient;
 
+use crate::types::ReasoningEffort;
+
 /// Longest a child may run before it is cancelled as a backstop; the parent
 /// turn's own cancellation is the primary control.
 const SUBAGENT_TIMEOUT: Duration = Duration::from_mins(30);
@@ -81,13 +83,14 @@ pub fn run_subagent(
     client: &JcodeClient,
     working_dir: Option<String>,
     model: Option<&str>,
+    effort: Option<ReasoningEffort>,
     task: &str,
     slots: &SubagentSlots,
     parent_cancelled: &dyn Fn() -> bool,
 ) -> Result<SubagentOutcome, String> {
     slots.acquire(parent_cancelled)?;
     let _guard = SlotGuard(slots);
-    run_child(client, working_dir, model, task, parent_cancelled)
+    run_child(client, working_dir, model, effort, task, parent_cancelled)
 }
 
 /// The slot returns even when the child driver panics.
@@ -103,6 +106,7 @@ fn run_child(
     client: &JcodeClient,
     working_dir: Option<String>,
     model: Option<&str>,
+    effort: Option<ReasoningEffort>,
     task: &str,
     parent_cancelled: &dyn Fn() -> bool,
 ) -> Result<SubagentOutcome, String> {
@@ -110,6 +114,7 @@ fn run_child(
         client,
         working_dir,
         model,
+        effort,
         task,
         false,
         SUBAGENT_TIMEOUT,
@@ -130,6 +135,7 @@ pub(crate) fn run_child_session(
     client: &JcodeClient,
     working_dir: Option<String>,
     model: Option<&str>,
+    effort: Option<ReasoningEffort>,
     task: &str,
     read_only: bool,
     timeout: Duration,
@@ -149,6 +155,7 @@ pub(crate) fn run_child_session(
         client,
         &child_ref,
         model,
+        effort,
         task,
         timeout,
         parent_cancelled,
@@ -187,10 +194,12 @@ pub enum ChildToolState {
     Failed,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn drive_child(
     client: &JcodeClient,
     child_ref: &str,
     model: Option<&str>,
+    effort: Option<ReasoningEffort>,
     task: &str,
     timeout: Duration,
     parent_cancelled: &dyn Fn() -> bool,
@@ -200,6 +209,11 @@ fn drive_child(
         client
             .set_model(child_ref, model)
             .map_err(|e| format!("eht_subagent: could not set the child model: {e}"))?;
+    }
+    if let Some(effort) = effort {
+        client
+            .set_reasoning_effort(child_ref, effort.as_str())
+            .map_err(|e| format!("eht_subagent: could not set the child effort: {e}"))?;
     }
     let events = client.events(Some(child_ref));
     client

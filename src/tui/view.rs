@@ -562,8 +562,14 @@ fn status_model_name(model: &Model) -> &str {
 
 fn status_effort(model: &Model) -> &str {
     model
-        .current()
-        .and_then(|session| session.reasoning_effort.map(ReasoningEffort::as_str))
+        .current_turn_runtime()
+        .and_then(|runtime| runtime.effort.as_deref())
+        .or_else(|| {
+            model
+                .current()
+                .and_then(|session| session.reasoning_effort.or(session.effort))
+                .map(ReasoningEffort::as_str)
+        })
         .or_else(|| model.runtime().and_then(|r| r.effort.as_deref()))
         .unwrap_or("default effort")
 }

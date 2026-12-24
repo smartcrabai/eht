@@ -20,8 +20,9 @@ use jcode_sdk::{EventStream, JcodeClient};
 use serde_json::json;
 
 use super::{EVENT_POLL_INTERVAL, Inner, RunControl, configure_session_tools};
+use crate::models::{self, ModelSpec};
 use crate::tools::{EhtTool, Question};
-use crate::{models, types::Session};
+use crate::types::{ReasoningEffort, Session};
 
 const MAX_RETRIES: usize = 5;
 const BASE_DELAY_MS: u64 = 500;
@@ -43,6 +44,10 @@ pub(super) struct Fallback {
     session_id: String,
     /// The request's own model, then the configured ones.
     chain: Vec<String>,
+    /// The effort of each entry's spec, in the same order.
+    efforts: Vec<Option<ReasoningEffort>>,
+    /// The configured effort, for an entry whose spec names none.
+    default_effort: Option<ReasoningEffort>,
     current: usize,
     next: usize,
     /// Retries already spent on the current model.
@@ -73,21 +78,26 @@ impl Fallback {
     /// `None` without `models.fallback`: the turn then runs as it always did.
     pub(super) fn new(
         session_id: &str,
-        primary: String,
-        configured: &[String],
+        primary: ModelSpec,
+        configured: &[ModelSpec],
+        default_effort: Option<ReasoningEffort>,
         prompt: &str,
         tools: Arc<[EhtTool]>,
         plan_mode: bool,
     ) -> Option<Self> {
-        let mut chain = vec![primary];
-        for model in configured {
-            if !chain.contains(model) {
-                chain.push(model.clone());
+        let mut chain = vec![primary.model];
+        let mut efforts = vec![primary.effort];
+        for spec in configured {
+            if !chain.contains(&spec.model) {
+                chain.push(spec.model.clone());
+                efforts.push(spec.effort);
             }
         }
         (!configured.is_empty()).then(|| Self {
             session_id: session_id.to_string(),
             chain,
+            efforts,
+            default_effort,
             current: 0,
             next: 1,
             attempts: 0,
@@ -190,10 +200,8 @@ impl Inner {
     ) -> Result<()> {
         let Some(left) = self.cooldowns.remaining(fallback.model()) else {
             // A Session without a model is already on the runtime's own.
-            return match session.model {
-                Some(_) => self.use_model(client, session, native_ref, fallback),
-                None => Ok(()),
-            };
+            let switch = session.model.is_some();
+            return self.use_model(client, session, native_ref, fallback, switch);
         };
         let resting = fallback.model().to_string();
         let Some(index) =
@@ -215,7 +223,7 @@ impl Inner {
         };
         self.remember_runtime_model(client, session, native_ref)?;
         fallback.current = index;
-        self.use_model(client, session, native_ref, fallback)?;
+        self.use_model(client, session, native_ref, fallback, true)?;
         self.notice(
             native_ref,
             format!(
@@ -227,22 +235,42 @@ impl Inner {
         Ok(())
     }
 
-    /// Set the current model, going on to the next one while jcode refuses the
-    /// reference. Nothing was sent to a refused one, so it does not rest.
+    /// Set the current model, unless the runtime is on it, and its effort,
+    /// going on to the next one while jcode refuses either. Nothing was sent to
+    /// a refused one, so it does not rest.
     fn use_model(
         &self,
         client: &JcodeClient,
         session: &Session,
         native_ref: &str,
         fallback: &mut Fallback,
+        mut switch: bool,
     ) -> Result<()> {
-        while let Err(error) = client.set_model(native_ref, fallback.model()) {
+        loop {
+            let set = if switch {
+                client.set_model(native_ref, fallback.model())
+            } else {
+                Ok(())
+            };
+            let applied = set.map_err(anyhow::Error::from).and_then(|()| {
+                self.apply_effort(
+                    client,
+                    &session.id,
+                    native_ref,
+                    fallback.efforts[fallback.current],
+                    fallback.default_effort,
+                )
+            });
+            let Err(error) = applied else {
+                return Ok(());
+            };
+            switch = true;
             let refused = fallback.model().to_string();
             let Some(index) =
                 self.cooldowns
                     .next_candidate(&fallback.chain, &mut fallback.next, |_| true)
             else {
-                return Err(error.into());
+                return Err(error);
             };
             self.remember_runtime_model(client, session, native_ref)?;
             fallback.current = index;
@@ -254,12 +282,11 @@ impl Inner {
                 ),
             );
         }
-        Ok(())
     }
 
     /// A Session without a model of its own returns to the runtime's one after
     /// a switch, so that model is written down before the first switch.
-    fn remember_runtime_model(
+    pub(super) fn remember_runtime_model(
         &self,
         client: &JcodeClient,
         session: &Session,
@@ -498,7 +525,7 @@ impl Inner {
         let Some(session) = self.sessions.get(&fallback.session_id) else {
             return Ok(Recovery::Stopped(None));
         };
-        self.use_model(client, &session, native_ref, fallback)?;
+        self.use_model(client, &session, native_ref, fallback, true)?;
         configure_session_tools(client, native_ref, &fallback.tools, fallback.plan_mode)?;
         let runtime = client.get_runtime_info(native_ref)?;
         self.sink.emit(

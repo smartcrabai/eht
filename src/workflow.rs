@@ -10,7 +10,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
+use serde::Deserialize as _;
 use serde_json::{Value, json};
+
+use crate::models::ModelSpec;
 
 /// Lock helper: `PoisonError` means another worker panicked; the state is
 /// still internally consistent because every mutation is transactionally
@@ -392,7 +395,7 @@ impl WorkflowSlots {
 pub(crate) type AgentRunner = Arc<
     dyn Fn(
             &str,
-            Option<&str>,
+            Option<&ModelSpec>,
             Duration,
             &dyn Fn() -> bool,
             &(dyn Fn(crate::subagent::ChildObservation) + Sync),
@@ -780,7 +783,7 @@ pub struct WorkflowReport {
 #[derive(Debug)]
 struct AgentOptions {
     schema: Option<Value>,
-    model: Option<String>,
+    model: Option<ModelSpec>,
     stall: Duration,
 }
 
@@ -803,8 +806,10 @@ fn parse_agent_options(opts: &Value) -> Result<AgentOptions, String> {
         schema,
         model: opts
             .get("model")
-            .and_then(Value::as_str)
-            .map(str::to_string),
+            .filter(|model| !model.is_null())
+            .map(ModelSpec::deserialize)
+            .transpose()
+            .map_err(|e| format!("agent model: {e}"))?,
         stall: Duration::from_millis(stall_ms.max(1000)),
     })
 }
@@ -825,7 +830,7 @@ fn run_one_attempt(
     };
     let text = (context.run_agent)(
         &effective_prompt,
-        options.model.as_deref(),
+        options.model.as_ref(),
         options.stall,
         cancelled,
         observer,
@@ -907,7 +912,10 @@ pub(crate) fn run_agent_call(
     // paying a cold write. The first agent of a generation never waits.
     let stagger_key = format!(
         "{}|{}",
-        options.model.as_deref().unwrap_or(""),
+        options
+            .model
+            .as_ref()
+            .map_or_else(String::new, ModelSpec::to_string),
         options
             .schema
             .as_ref()
@@ -1543,6 +1551,25 @@ mod tests {
     }
 
     const META: &str = r#"export const meta = {"name":"t","description":"d"}"#;
+
+    #[test]
+    fn the_agent_model_option_is_a_model_spec() {
+        let model = |opts: Value| {
+            parse_agent_options(&opts).map(|options| options.model.map(|spec| spec.to_string()))
+        };
+        assert_eq!(model(json!({})), Ok(None));
+        assert_eq!(model(json!({"model": null})), Ok(None));
+        assert_eq!(
+            model(json!({"model": "m:low"})),
+            Ok(Some("m:low".to_string()))
+        );
+        assert_eq!(
+            model(json!({"model": {"model": "m:thinking", "reasoning_effort": "max"}})),
+            Ok(Some("m:thinking:max".to_string()))
+        );
+        let error = model(json!({"model": "m1:hgih"})).unwrap_err();
+        assert!(error.contains("none, minimal"), "{error}");
+    }
 
     #[test]
     fn simple_script_completes_with_its_value() {

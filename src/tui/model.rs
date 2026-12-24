@@ -1014,6 +1014,11 @@ impl Model {
         if self.focus == Focus::Choices
             && let Some(list) = self.choices.as_mut()
         {
+            // The filter is on screen, and a key is what gets pasted at a
+            // login: a Provider name is typed.
+            if list.kind.is_auth() {
+                return;
+            }
             list.edit_filter(|filter| filter.extend(text.chars().filter(|c| !c.is_control())));
             self.revision += 1;
             return;
@@ -1293,11 +1298,7 @@ impl Model {
     fn cycle_focus(&mut self, backwards: bool) {
         // The composer is out of reach while a login is open, so that a key
         // cannot end up in it.
-        let mut surfaces = vec![if self.login.is_some() {
-            Focus::Login
-        } else {
-            Focus::Input
-        }];
+        let mut surfaces = vec![self.home_focus()];
         if self.workflows.open {
             surfaces.push(Focus::Workflows);
         }
@@ -1347,9 +1348,19 @@ impl Model {
         load
     }
 
+    /// Where the keys go when a list or pane closes: the composer is out of
+    /// reach while a login is open.
+    fn home_focus(&self) -> Focus {
+        if self.login.is_some() {
+            Focus::Login
+        } else {
+            Focus::Input
+        }
+    }
+
     fn close_list(&mut self) {
         self.choices = None;
-        self.focus = Focus::Input;
+        self.focus = self.home_focus();
         self.revision += 1;
     }
 
@@ -1532,13 +1543,14 @@ impl Model {
 
     #[allow(clippy::too_many_lines)] // one match arm per key; splitting scatters the contract
     fn on_workflows_key(&mut self, key: KeyEvent) -> Option<Action> {
+        let home = self.home_focus();
         let panel = &mut self.workflows;
         match key.code {
             KeyCode::Esc => {
                 match panel.level {
                     WfLevel::Runs => {
                         panel.open = false;
-                        self.focus = Focus::Input;
+                        self.focus = home;
                     }
                     WfLevel::Phases => panel.level = WfLevel::Runs,
                     WfLevel::Agents => panel.level = WfLevel::Phases,

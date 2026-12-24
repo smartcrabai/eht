@@ -92,14 +92,15 @@ module tui_login {
     }
     // Esc (or Ctrl+C) closes the panel and never interrupts the turn.
     action cancel = all {
-        Set(Picking, ConfirmReplace, ConfirmLogout, WaitBrowser, WaitDevice, WaitKey).contains(phase),
+        Set(Picking, ConfirmReplace, ConfirmLogout, WaitBrowser, WaitKey).contains(phase),
         go(Cancelled, "Esc"), keep, turnRunning' = turnRunning,
     }
-    // Too late to know whether jcode stored it.
+    // Too late to know whether jcode stored it: a device login asks for the
+    // token as soon as its code is on screen.
     action cancelLate = {
         nondet stored = Set(cred, NewCred).oneOf()
         all {
-            phase == Exchanging, go(Unknown, "Esc"),
+            Set(Exchanging, WaitDevice).contains(phase), go(Unknown, "Esc"),
             cred' = stored, before' = before, confirmed' = confirmed,
             turnRunning' = turnRunning,
         }
@@ -144,7 +145,7 @@ module tui_login {
     run test_replace_key = initWith(OldCred, false).then(choose(WaitKey, "API-key provider"))
         .then(accept(WaitKey)).then(save(WaitKey, "Enter"))
     run test_new_device = initWith(NoCred, false).then(openList)
-        .then(choose(WaitDevice, "device-code provider")).then(cancel)
+        .then(choose(WaitDevice, "device-code provider")).then(cancelLate)
     run test_device_fail = initWith(NoCred, false).then(choose(WaitDevice, "device-code provider")).then(reject)
     run test_new_key = initWith(NoCred, false).then(openList)
         .then(choose(WaitKey, "API-key provider")).then(reject)

@@ -351,11 +351,7 @@ fn read_old(workspace: &Path, uid: u32) -> Result<Vec<serde_json::Value>, Reason
     if dir.uid() != uid || link.uid() != uid {
         return Err(".eht is not owned by you");
     }
-    match tracked(workspace, &[&dir, &link]) {
-        Some(false) => {}
-        Some(true) => return Err("git tracks .eht"),
-        None => return Err("could not tell whether git tracks .eht"),
-    }
+    check_untracked(workspace, &dir, &link)?;
     let file = open_file(&path, false).map_err(|_| UNREADABLE)?;
     let opened = file.metadata().map_err(|_| UNREADABLE)?;
     if (opened.dev(), opened.ino()) != (link.dev(), link.ino()) {
@@ -382,31 +378,68 @@ fn read_old(_: &Path, _: u32) -> Result<Vec<serde_json::Value>, Reason> {
     Err("not supported on this system")
 }
 
-/// Whether the index of the repository around `workspace` holds any of
-/// `targets` or a file below one; `None` when that cannot be told.
+/// Refuses when git tracks a file that the import reads: the old index itself,
+/// or `.eht` as an entry of its own (a symlink or a submodule). Whatever else is
+/// tracked below `.eht` is not read, and does not matter.
+///
+/// Each is decided by the innermost repository around it, which for the old
+/// index is one at `.eht` itself if there is one.
+#[cfg(unix)]
+fn check_untracked(
+    workspace: &Path,
+    dir: &std::fs::Metadata,
+    file: &std::fs::Metadata,
+) -> Result<(), Reason> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    const UNKNOWN: Reason = "could not tell whether git tracks .eht/sessions.json";
+    let workspace = std::fs::canonicalize(workspace).map_err(|_| UNKNOWN)?;
+    // No git of the repository around the folder, or of the folder, is run.
+    let avoid = repository(&workspace)
+        .map_err(|_| UNKNOWN)?
+        .unwrap_or_else(|| workspace.clone());
+    for (start, target, reason) in [
+        (
+            workspace.join(OLD_DIR),
+            file,
+            "git tracks .eht/sessions.json",
+        ),
+        (workspace, dir, "git tracks .eht"),
+    ] {
+        match index_lists(&start, (target.dev(), target.ino()), &avoid) {
+            Some(false) => {}
+            Some(true) => return Err(reason),
+            None => return Err(UNKNOWN),
+        }
+    }
+    Ok(())
+}
+
+/// The top of the innermost repository around `dir`, a canonical path, if it is
+/// in one.
+#[cfg(unix)]
+fn repository(dir: &Path) -> std::io::Result<Option<PathBuf>> {
+    for dir in dir.ancestors() {
+        match std::fs::symlink_metadata(dir.join(".git")) {
+            Ok(_) => return Ok(Some(dir.to_path_buf())),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(None)
+}
+
+/// Whether the index of the innermost repository around `start` has an entry
+/// that is the file `target` (device and inode); `None` when that cannot be told.
 ///
 /// git never runs inside the repository: its `GIT_DIR` is an empty one of our
 /// own and its environment is cleared, so no config, hook, filter or fsmonitor
 /// of the repository is read. Only the index file is, as data.
 #[cfg(unix)]
-fn tracked(workspace: &Path, targets: &[&std::fs::Metadata]) -> Option<bool> {
-    use std::ffi::OsStr;
-    use std::os::unix::ffi::OsStrExt as _;
+fn index_lists(start: &Path, target: (u64, u64), avoid: &Path) -> Option<bool> {
     use std::os::unix::fs::MetadataExt as _;
 
-    let workspace = std::fs::canonicalize(workspace).ok()?;
-    let mut top = None;
-    for dir in workspace.ancestors() {
-        match std::fs::symlink_metadata(dir.join(".git")) {
-            Ok(_) => {
-                top = Some(dir);
-                break;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return None,
-        }
-    }
-    let Some(top) = top else {
+    let Some(top) = repository(start).ok()? else {
         return Some(false);
     };
     let mut git_dir = top.join(".git");
@@ -430,11 +463,11 @@ fn tracked(workspace: &Path, targets: &[&std::fs::Metadata]) -> Option<bool> {
         _ => return None,
     }
 
-    // A relative entry of PATH, or one in the workspace, could be planted.
+    // A relative entry of PATH, or one in the folder, could be planted.
     let git = std::env::split_paths(&std::env::var_os("PATH")?)
         .filter(|dir| dir.is_absolute())
         .filter_map(|dir| std::fs::canonicalize(dir.join("git")).ok())
-        .find(|git| git.is_file() && !git.starts_with(top))?;
+        .find(|git| git.is_file() && !git.starts_with(avoid) && !git.starts_with(&top))?;
     let own = tempfile::tempdir().ok()?;
     std::fs::create_dir(own.path().join("objects")).ok()?;
     std::fs::create_dir(own.path().join("refs")).ok()?;
@@ -444,7 +477,7 @@ fn tracked(workspace: &Path, targets: &[&std::fs::Metadata]) -> Option<bool> {
         .env_clear()
         .env("GIT_DIR", own.path())
         .env("GIT_INDEX_FILE", &index)
-        .env("GIT_WORK_TREE", top)
+        .env("GIT_WORK_TREE", &top)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("HOME", own.path())
@@ -455,23 +488,29 @@ fn tracked(workspace: &Path, targets: &[&std::fs::Metadata]) -> Option<bool> {
     if !output.status.success() {
         return None;
     }
-    // Compared as files, not names: the file system may ignore case or spell
-    // a name in more than one way.
-    let targets: HashSet<(u64, u64)> = targets.iter().map(|m| (m.dev(), m.ino())).collect();
-    let mut seen = HashSet::new();
-    for name in output.stdout.split(|byte| *byte == 0) {
-        let mut path = top.to_path_buf();
-        for part in Path::new(OsStr::from_bytes(name)).components() {
-            path.push(part);
-            if seen.insert(path.clone())
-                && std::fs::symlink_metadata(&path)
-                    .is_ok_and(|m| targets.contains(&(m.dev(), m.ino())))
-            {
-                return Some(true);
-            }
-        }
-    }
-    Some(false)
+    Some(has_entry(&top, &output.stdout, target, |path| {
+        std::fs::symlink_metadata(path)
+            .ok()
+            .map(|meta| (meta.dev(), meta.ino()))
+    }))
+}
+
+/// Whether one of the NUL-separated `names` below `top` is the file `target`.
+/// Full paths are compared as files, not as names: the file system may ignore
+/// case or spell a name in more than one way, and `identity` follows it.
+#[cfg(unix)]
+fn has_entry(
+    top: &Path,
+    names: &[u8],
+    target: (u64, u64),
+    identity: impl Fn(&Path) -> Option<(u64, u64)>,
+) -> bool {
+    use std::os::unix::ffi::OsStrExt as _;
+
+    names
+        .split(|byte| *byte == 0)
+        .filter(|name| !name.is_empty())
+        .any(|name| identity(&top.join(std::ffi::OsStr::from_bytes(name))) == Some(target))
 }
 
 #[cfg(all(test, unix))]

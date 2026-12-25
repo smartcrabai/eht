@@ -14,8 +14,10 @@ index (ADR-0028), once. The workspace is only read.
 - It is read only after folder trust (ADR-0029) passed, whether or not that
   asked anything. No further prompt exists.
 - It is refused when `.eht` or the file is a symlink or belongs to another user,
-  or when git tracks `.eht`, the file or anything else below `.eht`. The last is
-  strict on purpose: a repository that ships part of `.eht` could ship all of it.
+  or when git tracks the file, or `.eht` itself as an index entry (a symlink or
+  a submodule). Only what the import reads counts: a tracked
+  `.eht/config.yaml` or `.eht/workflows/`, the documented way to share settings,
+  does not refuse it.
 - It only proposes ids. An id is accepted if it is `[A-Za-z0-9_-]`, at most 128
   long and jcode's record of it names this folder, compared as canonical paths.
   The record is `sessions/<id>.json` in jcode's home, where a later line of
@@ -34,8 +36,11 @@ empty one that EHT makes, the environment is cleared, and the system and global
 config are off. `git ls-files` therefore reads no config, hook, attribute filter
 or fsmonitor of the repository, only its index file, named by `GIT_INDEX_FILE`.
 The `git` executable is the first one in an absolute `PATH` entry outside the
-repository. Tracked names are compared with `.eht` as files (device and inode),
-so a file system that ignores case does not hide one. A repository whose index
+repository. The full path of each entry is compared with the file, and with
+`.eht`, by device and inode, so a file system that ignores case does not hide an
+entry spelled differently. The innermost repository around a path decides: a
+nested repository or submodule, or a linked worktree with its own index. That
+`.eht` is an entry is asked of the repository around the folder. A repository whose index
 git cannot read this way (split index, sparse index, SHA-256 objects, a broken
 `.git`) counts as unknown, and nothing is imported.
 

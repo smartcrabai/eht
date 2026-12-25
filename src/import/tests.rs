@@ -466,55 +466,177 @@ fn an_untracked_index_in_a_repository_is_imported() {
     assert_eq!(f.import(), Some(line(1)));
 }
 
+const INDEX_TRACKED: &str = "git tracks .eht/sessions.json";
+
+/// `git -C <dir>` with a commit identity.
+fn git_in(dir: &Path, args: &[&str]) {
+    let status = std::process::Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@example.com"])
+        .args(args)
+        .current_dir(dir)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .stdout(std::process::Stdio::null())
+        .status()
+        .unwrap();
+    assert!(status.success(), "git {args:?}");
+}
+
 #[test]
-fn whatever_git_tracks_under_eht_refuses_it() {
-    for tracked in [".eht/sessions.json", ".eht/config.yaml"] {
+fn a_tracked_old_index_is_refused() {
+    let f = Fixture::new();
+    f.git(&["init", "-q"]);
+    f.ours(&["a"]);
+    f.git(&["add", OLD_INDEX]);
+    f.refused(INDEX_TRACKED);
+}
+
+#[test]
+fn other_tracked_files_below_eht_do_not_matter() {
+    let f = Fixture::new();
+    f.git(&["init", "-q"]);
+    f.ours(&["a"]);
+    let eht = f.workspace.path().join(".eht");
+    std::fs::create_dir(eht.join("workflows")).unwrap();
+    std::fs::write(eht.join("config.yaml"), "{}").unwrap();
+    std::fs::write(eht.join("workflows/x.js"), "1").unwrap();
+    // A file of the same name elsewhere is another file.
+    std::fs::write(f.workspace.path().join("sessions.json"), "[]").unwrap();
+    f.git(&["add", ".eht/config.yaml", ".eht/workflows", "sessions.json"]);
+    assert_eq!(f.import(), Some(line(1)));
+}
+
+/// What a file system that ignores case makes of one file: the index has a name
+/// that is spelled differently and is the same file.
+#[test]
+fn a_differently_cased_entry_of_the_same_file_is_tracked() {
+    let f = Fixture::new();
+    f.git(&["init", "-q"]);
+    f.ours(&["a"]);
+    let variant = f.workspace.path().join(".EHT");
+    std::fs::create_dir(&variant).unwrap();
+    // Already there where the file system ignores case.
+    let _ = std::fs::hard_link(f.old_path(), variant.join("Sessions.json"));
+    f.git(&["add", ".EHT/Sessions.json"]);
+    f.refused(INDEX_TRACKED);
+}
+
+#[test]
+fn entries_are_compared_by_their_full_path_as_the_file_system_sees_it() {
+    let top = Path::new("/top");
+    // Ignores case, as the default of macOS does.
+    let identity = |path: &Path| match path.to_str()?.to_lowercase().as_str() {
+        "/top/.eht" => Some((1, 1)),
+        "/top/.eht/sessions.json" => Some((1, 2)),
+        "/top/.eht/config.yaml" => Some((1, 3)),
+        _ => None,
+    };
+    let (dir, file) = ((1, 1), (1, 2));
+    let has = |names: &str, target| has_entry(top, names.as_bytes(), target, identity);
+    assert!(has(".EHT/Sessions.json\0", file));
+    assert!(has("README\0.eht/sessions.json\0", file));
+    // `.eht` itself: a symlink or a submodule.
+    assert!(has(".Eht\0", dir));
+    for names in [".eht/config.yaml\0", ".EHT/workflows/x.js\0", ""] {
+        assert!(!has(names, file) && !has(names, dir), "{names:?}");
+    }
+    // Something below `.eht` is not `.eht`.
+    assert!(!has(".eht/sessions.json\0", dir));
+}
+
+#[test]
+fn the_innermost_repository_decides() {
+    // The folder is a repository inside one that tracks its old index.
+    let mut f = Fixture::new();
+    let outer = std::mem::replace(&mut f.workspace, tempfile::tempdir().unwrap());
+    f.workspace = tempfile::tempdir_in(outer.path()).unwrap();
+    git_in(outer.path(), &["init", "-q"]);
+    f.ours(&["a"]);
+    git_in(outer.path(), &["add", "."]);
+    f.git(&["init", "-q"]);
+    assert_eq!(f.import(), Some(line(1)));
+
+    // `.eht` is a repository of its own.
+    for track in [true, false] {
         let f = Fixture::new();
         f.git(&["init", "-q"]);
         f.ours(&["a"]);
-        std::fs::write(f.workspace.path().join(".eht/config.yaml"), "{}").unwrap();
-        f.git(&["add", tracked]);
-        f.refused("git tracks .eht");
+        let eht = f.workspace.path().join(".eht");
+        git_in(&eht, &["init", "-q"]);
+        if track {
+            git_in(&eht, &["add", "sessions.json"]);
+            f.refused(INDEX_TRACKED);
+        } else {
+            assert_eq!(f.import(), Some(line(1)));
+        }
     }
 }
 
 #[test]
-fn tracking_is_told_from_a_subfolder_and_a_linked_worktree() {
-    let mut f = Fixture::new();
-    let repository = f.workspace.path().to_path_buf();
+fn eht_as_a_submodule_entry_is_refused() {
+    let f = Fixture::new();
     f.git(&["init", "-q"]);
-    let sub = tempfile::tempdir_in(&repository).unwrap();
-    let outer = std::mem::replace(&mut f.workspace, sub);
     f.ours(&["a"]);
-    f.git(&["add", ".eht/sessions.json"]);
+    let eht = f.workspace.path().join(".eht");
+    git_in(&eht, &["init", "-q"]);
+    git_in(&eht, &["commit", "-qm", "x", "--allow-empty"]);
+    // Adds a gitlink, and nothing of what is in it.
+    f.git(&["add", ".eht"]);
     f.refused("git tracks .eht");
+}
 
-    f.workspace = outer;
-    f.git(&[
-        "-c",
-        "user.name=t",
-        "-c",
-        "user.email=t@example.com",
-        "commit",
-        "-qm",
-        "x",
-    ]);
-    let linked = tempfile::tempdir().unwrap();
-    f.git(&[
-        "worktree",
-        "add",
-        "-q",
-        "--detach",
-        linked.path().to_str().unwrap(),
-    ]);
-    let _main = std::mem::replace(&mut f.workspace, linked);
-    f.ours(&["b"]);
-    assert_eq!(f.import(), Some(line(1)));
+#[test]
+fn tracking_is_told_from_a_subfolder() {
+    let mut f = Fixture::new();
+    f.git(&["init", "-q"]);
+    let sub = tempfile::tempdir_in(f.workspace.path()).unwrap();
+    let _outer = std::mem::replace(&mut f.workspace, sub);
+    f.ours(&["a"]);
+    f.git(&["add", OLD_INDEX]);
+    f.refused(INDEX_TRACKED);
+}
+
+/// A linked worktree has an index of its own, which alone decides for its files,
+/// wherever it lies.
+#[test]
+fn a_linked_worktree_is_decided_by_its_own_index() {
+    let mut f = Fixture::new();
+    let main = f.workspace.path().to_path_buf();
+    f.git(&["init", "-q"]);
+    git_in(&main, &["commit", "-qm", "x", "--allow-empty"]);
+    let outside = tempfile::tempdir().unwrap();
+    let inside = tempfile::tempdir_in(&main).unwrap();
+    f.ours(&["main"]);
+    // Tracked in the main worktree only.
+    f.git(&["add", OLD_INDEX]);
+
+    let mut keep = Vec::new();
+    for (linked, track) in [(outside, false), (inside, true)] {
+        git_in(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                linked.path().to_str().unwrap(),
+            ],
+        );
+        keep.push(std::mem::replace(&mut f.workspace, linked));
+        let id = if track { "tracked" } else { "untracked" };
+        f.ours(&[id]);
+        if track {
+            f.git(&["add", OLD_INDEX]);
+            f.refused(INDEX_TRACKED);
+        } else {
+            assert_eq!(f.import(), Some(line(1)));
+        }
+    }
 }
 
 #[test]
 fn a_repository_git_cannot_tell_about_refuses() {
-    let reason = "could not tell whether git tracks .eht";
+    let reason = "could not tell whether git tracks .eht/sessions.json";
     let f = Fixture::new();
     f.git(&["init", "-q"]);
     f.ours(&["a"]);

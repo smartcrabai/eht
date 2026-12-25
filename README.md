@@ -104,7 +104,9 @@ only conversations that jcode records as belonging to that folder are accepted.
 Nothing is imported, and eht says why in one line, when:
 
 - `.eht` or the file is a symlink or is not owned by you;
-- git tracks anything under `.eht`, or cannot tell whether it does;
+- git tracks `.eht/sessions.json`, or `.eht` itself as a symlink or submodule,
+  or cannot tell whether it does. Other files that git tracks below `.eht`, such
+  as a shared `config.yaml`, do not matter;
 - the file is broken, empty, unreadable, larger than 4 MiB or holds more than
   10,000 entries;
 - jcode's session data cannot be read.

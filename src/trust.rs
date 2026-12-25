@@ -1072,7 +1072,10 @@ mod tests {
 
         f.write_user("models:\n  default: x\nhooks:\n  pre_tool: guard.sh\n");
         assert!(f.allowed());
-        assert_eq!(f.config().unwrap().models.default.as_deref(), Some("x"));
+        assert_eq!(
+            f.config().unwrap().models.default,
+            crate::models::ModelSpec::parse("x").ok()
+        );
         for user in [
             "hooks:\n  pre_tool: stricter.sh\n",
             "hooks:\n  pre_tool: [guard.sh, second.sh]\n",

@@ -3241,22 +3241,28 @@ impl EhtApp {
         Ok(result)
     }
 
-    /// The models of the logged-in Providers, the Session's own one marked.
-    /// Blocks on the auth probe and the runtime.
+    /// The models of the logged-in Providers, then those of jcode's provider
+    /// profiles, the Session's own one marked; and why the profiles could not
+    /// be read, if so. Blocks on the auth probe and the runtime.
     ///
     /// # Errors
     ///
     /// Returns an error for an unknown Session, when jcode cannot be asked, or
     /// when it offers no model.
-    pub fn list_models(&self, session_id: &str) -> Result<Vec<Choice>> {
-        self.models_for(session_id, &jcode::auth_status()?)
+    pub fn list_models(&self, session_id: &str) -> Result<(Vec<Choice>, Option<&'static str>)> {
+        self.models_for(
+            session_id,
+            &jcode::auth_status()?,
+            models::jcode_config().as_deref(),
+        )
     }
 
     fn models_for(
         &self,
         session_id: &str,
         logins: &[jcode::ProviderStatus],
-    ) -> Result<Vec<Choice>> {
+        jcode_config: Option<&std::path::Path>,
+    ) -> Result<(Vec<Choice>, Option<&'static str>)> {
         let session = self.require_session(session_id)?;
         // A running turn's connection is attached already.
         let running = lock(&self.inner.runs)
@@ -3269,17 +3275,21 @@ impl EhtApp {
             (client, attached.native_ref)
         };
         let runtime = client.get_runtime_info(&native_ref)?;
-        let models = models::choices(
+        let mut models = models::choices(
             &runtime.routes,
             logins,
             session.model.as_deref(),
             runtime.model.as_deref(),
             runtime.auth_method.as_deref(),
         );
+        let problem = jcode_config.and_then(|path| {
+            models::add_profile_models(&mut models, session.model.as_deref(), path)
+        });
         if models.is_empty() {
-            bail!("jcode offers no model of a logged-in Provider");
+            let why = problem.map(|why| format!("; {why}")).unwrap_or_default();
+            bail!("jcode offers no model of a logged-in Provider{why}");
         }
-        Ok(models)
+        Ok((models, problem))
     }
 
     /// Selects the model for the next turn through the SDK's session API.
@@ -5280,7 +5290,7 @@ mod tests {
             available: false,
         }];
 
-        let models = app.models_for(&session.id, &logins).unwrap();
+        let (models, _) = app.models_for(&session.id, &logins, None).unwrap();
         assert_eq!(
             models,
             [Choice {
@@ -5291,11 +5301,26 @@ mod tests {
             }]
         );
         lock(&fake.state).refuse_runtime_info = true;
-        let error = app.models_for(&session.id, &logins).unwrap_err();
+        let error = app.models_for(&session.id, &logins, None).unwrap_err();
         assert!(
             error.to_string().contains("model catalog unavailable"),
             "{error:#}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn profile_models_alone_make_a_model_list() {
+        let (_fake, app, session, dir) = new_unprompted_session();
+        let path = dir.path().join("jcode.toml");
+        std::fs::write(&path, "[[providers.my-proxy.models]]\nid = \"qwen\"\n").unwrap();
+        let (models, problem) = app.models_for(&session.id, &[], Some(&path)).unwrap();
+        assert_eq!(models.len(), 1);
+        assert_eq!(models[0].value, "my-proxy:qwen");
+        assert_eq!(problem, None);
+        std::fs::write(&path, "broken =").unwrap();
+        let error = app.models_for(&session.id, &[], Some(&path)).unwrap_err();
+        assert!(error.to_string().contains("not valid"), "{error:#}");
     }
 
     #[cfg(unix)]
@@ -5310,9 +5335,10 @@ mod tests {
             detail: String::new(),
             usage: None,
         }];
-        assert_eq!(app.models_for(&session.id, &[]).unwrap().len(), 1);
+        let count = || app.models_for(&session.id, &[], None).unwrap().0.len();
+        assert_eq!(count(), 1);
         fake.restart_daemon();
-        assert_eq!(app.models_for(&session.id, &[]).unwrap().len(), 1);
+        assert_eq!(count(), 1);
         send_and_settle(&fake, &app, &session.id);
     }
 

@@ -8,6 +8,10 @@
 - Deadline 60 minutes (at most 24 hours, wall-clock time), at most 3 monitors, 20 notifications an hour and 200 in all each; a flood stops one. `/monitor` lists and stops them, and `/new`, `/open` and quit kill their process groups.
 - Refused while planning and in a `/loop` turn.
 
+### `/model`
+
+- The `/model` list now also holds the models of your jcode provider profiles (`[[providers.<name>.models]]` in jcode's user `config.toml`), as `<name>:<id>`. A file that cannot be read or is invalid is reported in one line, and the rest of the list is shown.
+
 ### `/mcp`
 
 - `/mcp` lists the MCP servers jcode runs: name, scope (`user`, `project`, `claude`), transport, on/off and status, with the entry that wins when a name is configured twice. Enter on a server offers `test`, and `login`/`logout` for a remote one ([MCP servers](README.md#mcp-servers)).

@@ -417,7 +417,11 @@ with a bounded retry budget. The model can delegate self-contained subtasks to
 `eht_subagent` child sessions (`models.subagent`, capped at two concurrent
 children); cancelling the parent turn cancels its children. With
 `models.advisor` set, a read-only advisor reviews the plan before approval and
-the work before completion — reference only, never blocking. With
+the work before completion — reference only, never blocking. If the advisor
+fails, one line on screen names its model spec and the kind of failure (model
+not available, authentication, rate limit, timeout or other). It shows again
+in that Session only when the model or the kind changes, or after the advisor
+has answered in between. With
 `routing.candidates` and `OPENROUTER_API_KEY` set, one Jev classification picks
 each skill run's model before it starts (paid per call, opt-in only); failure
 keeps the default. `hooks.pre_tool`/`hooks.post_tool` mirror jcode's hook

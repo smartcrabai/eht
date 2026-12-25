@@ -1,5 +1,5 @@
 //! `/monitor`, the monitors in the status line, and their notifications on the
-//! way into the Session (ADR-0033).
+//! way into the Session (ADR-0034).
 
 use std::fmt::Write as _;
 

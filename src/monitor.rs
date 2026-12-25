@@ -1,5 +1,5 @@
 //! `eht_monitor`: a long-running command whose output lines wake the model
-//! (ADR-0033, `tests/formal/monitor.qnt`).
+//! (ADR-0034, `tests/formal/monitor.qnt`).
 //!
 //! [`Watch`] holds the limits of one monitor and knows no process. [`Monitors`]
 //! keeps them with the process groups, one supervisor thread each. Every time

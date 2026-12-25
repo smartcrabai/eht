@@ -186,6 +186,9 @@ pub fn run(
 ) -> Result<()> {
     let mut model = Model::new(workspace.clone(), app.visibility());
     model.home = home_names();
+    // In the footer only until there is a Session whose transcript takes it.
+    model.startup_line = app.take_import_line();
+    model.notice.clone_from(&model.startup_line);
     if let Startup::Resume(id) = &startup {
         model.resumed = Some(id.clone());
     }
@@ -382,11 +385,18 @@ fn apply_frame(model: &mut Model, name: &str, payload: &Value) -> bool {
             }
         }
         "tui.workspace" => {
-            if let Some(path) = payload.as_str() {
+            if let Some(path) = payload["path"].as_str() {
                 let notice = format!("Opened {path}");
-                if model.workspace != path || model.notice.as_ref() != Some(&notice) {
+                let line = payload["import"].as_str();
+                if model.workspace != path
+                    || model.notice.as_ref() != Some(&notice)
+                    || line.is_some()
+                {
                     model.workspace = path.to_string();
                     model.notice = Some(notice);
+                    if let Some(line) = line {
+                        model.announce(line);
+                    }
                     return true;
                 }
             }
@@ -394,6 +404,10 @@ fn apply_frame(model: &mut Model, name: &str, payload: &Value) -> bool {
         "tui.select" => {
             if let Some(id) = payload.as_str() {
                 model.select(id);
+                if let Some(line) = model.startup_line.take() {
+                    model.notice = None;
+                    model.announce(&line);
+                }
             }
         }
         _ => model.apply_event(name, payload),
@@ -454,7 +468,11 @@ pub(crate) fn execute(app: &EhtApp, action: Action) -> Result<Option<Frame>> {
     Ok(match action {
         Action::OpenWorkspace(path) => {
             let path = app.open_workspace(&path)?;
-            Some(("tui.workspace".to_string(), json!(path)))
+            let line = app.take_import_line();
+            Some((
+                "tui.workspace".to_string(),
+                json!({ "path": path, "import": line }),
+            ))
         }
         Action::CreateSession {
             provider,
@@ -760,6 +778,32 @@ mod tests {
         }
         assert_eq!(switched(&enter, 'h'), switched(&leave, 'l'));
         assert!(enter.contains("\x1b[>1u") && leave.contains("\x1b[<1u"));
+    }
+
+    #[test]
+    fn the_startup_line_lands_in_the_transcript_of_the_selected_session() {
+        let line = "Imported 2 sessions from the previous version";
+        let mut model = Model::new("/w".into(), crate::types::VisibilitySettings::default());
+        model.startup_line = Some(line.into());
+        apply_frame(
+            &mut model,
+            "sessions",
+            &json!({"sessions": [{
+                "id": "s", "provider": "auto", "workspace": {"path": "/w"},
+                "status": "idle", "nativeRef": "n", "createdAt": "2026-12-01T00:00:00.000Z",
+                "fastMode": false, "capabilities": {
+                    "supportsNativePlanMode": false, "supportsMidSessionModelSwitch": true,
+                    "supportsPerToolDisable": true, "supportsCustomToolApi": true,
+                    "supportsPermissionCallback": false, "nativeSessionStoreVerified": true
+                }
+            }]}),
+        );
+        for _ in 0..2 {
+            apply_frame(&mut model, "tui.select", &json!("s"));
+        }
+        let entries: Vec<_> = model.transcript("n").iter().map(|e| &e.text).collect();
+        assert_eq!(entries, [line]);
+        assert_eq!(model.notice, None);
     }
 
     #[test]

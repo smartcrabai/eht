@@ -1,5 +1,5 @@
 module monitor {
-  // eht_monitor (ADR-0033). Time passes in hours: the hourly window moves, and
+  // eht_monitor (ADR-0034). Time passes in hours: the hourly window moves, and
   // the deadline comes TERM hours after an approval.
   val TOTAL = 3
   val HOURLY = 2

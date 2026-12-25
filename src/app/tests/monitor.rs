@@ -1,4 +1,4 @@
-//! `eht_monitor` (ADR-0033), from the model's call to real processes and back
+//! `eht_monitor` (ADR-0034), from the model's call to real processes and back
 //! into the Session. The tests move the monitors' clock themselves.
 
 use std::io::Write as _;
@@ -54,13 +54,20 @@ pub(super) fn alive(pid: &str) -> bool {
 
 impl MonitorScreen {
     pub(super) fn new() -> Self {
+        Self::reading(None)
+    }
+
+    /// With jcode's session records in `jcode_home`, for the import.
+    fn reading(jcode_home: Option<&Path>) -> Self {
         let fake = FakeHarness::start();
         lock(&fake.state).hold_every_turn = true;
         let sink = Arc::new(Recorder::default());
-        let app = Arc::new(EhtApp::new_for_tests_with_client(
+        let mut app = EhtApp::new_for_tests_with_client(
             Arc::clone(&sink) as Arc<dyn EventSink>,
             fake.client(),
-        ));
+        );
+        Arc::get_mut(&mut app.inner).unwrap().jcode_home = jcode_home.map(Path::to_path_buf);
+        let app = Arc::new(app);
         let ahead = Arc::new(Mutex::new(Duration::ZERO));
         let (base, moved) = (SystemTime::now(), Arc::clone(&ahead));
         app.inner
@@ -320,6 +327,54 @@ fn stop_kills_the_whole_process_group() {
         assert_eq!(screen.app.monitor_views(), [], "{command}");
         screen.advance(Duration::from_secs(2));
         assert!(!screen.tick(), "{command}");
+    }
+}
+
+/// `/open` of another folder leaves no monitor behind, whether the folder's
+/// earlier sessions are then imported or the folder is refused.
+#[test]
+fn no_monitor_follows_the_user_into_another_folder() {
+    for trusted in [true, false] {
+        let jcode = tempfile::tempdir().unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let folder = other.path();
+        std::fs::create_dir(jcode.path().join("sessions")).unwrap();
+        std::fs::write(
+            jcode.path().join("sessions/old-one.json"),
+            json!({ "working_dir": folder }).to_string(),
+        )
+        .unwrap();
+        std::fs::create_dir(folder.join(".eht")).unwrap();
+        std::fs::write(
+            folder.join(".eht/sessions.json"),
+            json!([{ "nativeRef": "old-one", "createdAt": "2026-12-01T00:00:00.000Z" }])
+                .to_string(),
+        )
+        .unwrap();
+        if !trusted {
+            std::fs::write(
+                folder.join(".eht/config.yaml"),
+                "hooks:\n  pre_tool: [\"true\"]\n",
+            )
+            .unwrap();
+        }
+
+        let mut screen = MonitorScreen::reading(Some(jcode.path()));
+        screen.start(FAMILY);
+        screen.until_held(1);
+        let child = screen.read("child");
+        screen.line(&format!("/open {}", folder.display()));
+        until_dead(&mut screen, &child);
+        assert_eq!(screen.app.monitor_views(), [], "trusted: {trusted}");
+        screen.advance(Duration::from_secs(2));
+        assert!(!screen.tick(), "trusted: {trusted}");
+        assert_eq!(screen.delivered().len(), 1, "only the user's own turn");
+        let imported = screen
+            .app
+            .list_sessions()
+            .iter()
+            .any(|session| session.native_ref == "old-one");
+        assert_eq!(imported, trusted);
     }
 }
 

@@ -1,4 +1,4 @@
-//! `eht_monitor` in the app (ADR-0033): who may start a monitor, the approval,
+//! `eht_monitor` in the app (ADR-0034): who may start a monitor, the approval,
 //! and the notifications on their way to the model.
 
 use std::sync::Arc;

@@ -91,6 +91,29 @@ for approval, and adding one does not ask again.
 - Plain `jcode` does not ask. See [ADR-0029](docs/adr/0029-folder-trust.md)
   for the other limits.
 
+## Sessions from eht 0.4.0
+
+eht 0.4.0 kept its session list in `<workspace>/.eht/sessions.json`. When you
+open a folder that has this file, eht merges its sessions into the current list,
+once, and says `Imported N sessions from the previous version`. The old files are
+not changed or deleted, so 0.4.0 keeps working.
+
+The file is part of the folder, so it is treated as untrusted: it is read only
+after [folder trust](#folder-trust), only session ids and times are taken, and
+only conversations that jcode records as belonging to that folder are accepted.
+Nothing is imported, and eht says why in one line, when:
+
+- `.eht` or the file is a symlink or is not owned by you;
+- git tracks `.eht/sessions.json`, or `.eht` itself as a symlink or submodule,
+  or cannot tell whether it does. Other files that git tracks below `.eht`, such
+  as a shared `config.yaml`, do not matter;
+- the file is broken, empty, unreadable, larger than 4 MiB or holds more than
+  10,000 entries;
+- jcode's session data cannot be read.
+
+eht tries again the next time the folder is opened. See
+[ADR-0033](docs/adr/0033-previous-session-import.md).
+
 ## SDK integration
 
 EHT drives turns through the official Rust SDK and the user's shared jcode
@@ -446,7 +469,7 @@ notification, and on `/new`, `/open` or quit; stopping kills the command's whole
 process group. Esc interrupts the turn, not the monitor. Nothing is saved:
 `--continue`, `--resume` and a restart start without monitors. If eht is killed
 with `kill -9`, its commands keep running until they next write or you kill them.
-See [ADR-0033](docs/adr/0033-output-monitor.md).
+See [ADR-0034](docs/adr/0034-output-monitor.md).
 
 ## Session settings
 

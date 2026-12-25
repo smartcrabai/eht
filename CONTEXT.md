@@ -66,7 +66,7 @@ distinct limitations.
 _Avoid_: Provider-specific guarantee
 
 **Monitor** — a command `eht_monitor` runs after the user allowed it, whose
-output lines wake the model, under a deadline and notification caps (ADR-0033).
+output lines wake the model, under a deadline and notification caps (ADR-0034).
 
 **Workflow** — model-written JavaScript orchestrating concurrent subagents
 through `eht_workflow` (ADR-0025); deterministic, approved before running,

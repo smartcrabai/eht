@@ -9,6 +9,7 @@
 //! interior state sits behind a `Mutex`. Poisoned state is recovered rather
 //! than escalated because losing the sidebar would be worse than continuing.
 
+use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
@@ -23,6 +24,9 @@ const INDEX_FILE: &str = "sessions.json";
 
 /// Temporary file the index is written to before the atomic rename.
 const INDEX_TMP_FILE: &str = "sessions.json.tmp";
+
+/// Held while the index is read and replaced, across processes.
+const LOCK_FILE: &str = "sessions.lock";
 
 /// Lexical normalization: collapse `.` and `..` and redundant separators
 /// without touching the filesystem (the Deno implementation used `resolve()`,
@@ -318,6 +322,22 @@ impl SessionStore {
     /// relative or belongs to a different Workspace — a crafted index pointing
     /// elsewhere would make the next persist write outside the workspace.
     pub fn load(&self, workspace: &Workspace) -> Result<Vec<Session>> {
+        let loaded = self.read_index(workspace)?;
+        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
+        for session in &loaded {
+            if let Some(slot) = sessions.iter_mut().find(|s| s.id == session.id) {
+                *slot = session.clone();
+            } else {
+                sessions.push(session.clone());
+            }
+        }
+        tracing::debug!(count = loaded.len(), "session index loaded");
+        Ok(loaded)
+    }
+
+    /// The index of `workspace` as it is on disk, checked as [`Self::load`]
+    /// describes.
+    fn read_index(&self, workspace: &Workspace) -> Result<Vec<Session>> {
         let file = self.state_dir(workspace).join(INDEX_FILE);
         let raw = match std::fs::read_to_string(&file) {
             Ok(raw) => raw,
@@ -350,16 +370,53 @@ impl SessionStore {
                 return Err(corrupt());
             }
         }
-        let mut sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
-        for session in &loaded {
-            if let Some(slot) = sessions.iter_mut().find(|s| s.id == session.id) {
-                *slot = session.clone();
-            } else {
-                sessions.push(session.clone());
-            }
-        }
-        tracing::debug!(count = loaded.len(), "session index loaded");
         Ok(loaded)
+    }
+
+    /// Waits until no other process reads and replaces the index of
+    /// `workspace`; the lock ends when the file is dropped.
+    pub(crate) fn lock(&self, workspace: &Workspace) -> std::io::Result<std::fs::File> {
+        let dir = self.state_dir(workspace);
+        std::fs::create_dir_all(&dir)?;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(dir.join(LOCK_FILE))?;
+        file.lock()?;
+        Ok(file)
+    }
+
+    /// Adds to the index on disk those of `found` whose native session it does
+    /// not list, and returns how many. A found id that is in `taken` is
+    /// replaced. The caller holds [`Self::lock`], so this must not take the
+    /// store's mutex: saving takes the two in the other order.
+    pub(crate) fn merge_locked(
+        &self,
+        workspace: &Workspace,
+        found: Vec<Session>,
+        taken: HashSet<String>,
+    ) -> Result<usize> {
+        let mut entries = self.read_index(workspace)?;
+        let mut ids = taken;
+        ids.extend(entries.iter().map(|s| s.id.clone()));
+        let mut natives: HashSet<String> = entries.iter().map(|s| s.native_ref.clone()).collect();
+        let before = entries.len();
+        for mut session in found {
+            if !natives.insert(session.native_ref.clone()) {
+                continue;
+            }
+            if !ids.insert(session.id.clone()) {
+                session.id = uuid::Uuid::new_v4().to_string();
+            }
+            entries.push(session);
+        }
+        let added = entries.len() - before;
+        if added > 0 {
+            entries.sort_by(|a, b| a.created_at.cmp(&b.created_at));
+            self.write_index(workspace, &entries.iter().collect::<Vec<_>>())?;
+        }
+        Ok(added)
     }
 
     /// Apply `edit` to the stored Session and persist its workspace index.
@@ -384,16 +441,35 @@ impl SessionStore {
     /// Write EHT's own index for one workspace: pointers only (id, provider,
     /// status, native ref, model, run options), never session content — ADR-0001 intact.
     ///
-    /// A torn write would make `load` fail with `Corrupt session index` forever,
-    /// so the bytes land in a temp file that is renamed over the target.
+    /// Entries that only the file knows, which another process added, are
+    /// kept: EHT never removes a Session.
     fn persist(&self, sessions: &[Session], workspace: &Workspace) -> Result<()> {
-        let dir = self.state_dir(workspace);
-        std::fs::create_dir_all(&dir).map_err(|e| anyhow!("creating {}: {e}", dir.display()))?;
-        let entries: Vec<&Session> = sessions
+        // Without locks, as on some network file systems, saving still works.
+        let _lock = self.lock(workspace).ok();
+        let mut entries: Vec<&Session> = sessions
             .iter()
             .filter(|s| s.workspace.path == workspace.path)
             .collect();
-        let json = serde_json::to_string_pretty(&entries)?;
+        let stored = self.read_index(workspace).unwrap_or_default();
+        let others: Vec<&Session> = stored
+            .iter()
+            .filter(|other| {
+                entries.iter().all(|s| {
+                    s.id != other.id
+                        && (s.native_ref.is_empty() || s.native_ref != other.native_ref)
+                })
+            })
+            .collect();
+        entries.extend(others);
+        self.write_index(workspace, &entries)
+    }
+
+    /// A torn write would make `load` fail with `Corrupt session index` forever,
+    /// so the bytes land in a temp file that is renamed over the target.
+    fn write_index(&self, workspace: &Workspace, entries: &[&Session]) -> Result<()> {
+        let dir = self.state_dir(workspace);
+        std::fs::create_dir_all(&dir).map_err(|e| anyhow!("creating {}: {e}", dir.display()))?;
+        let json = serde_json::to_string_pretty(entries)?;
         let tmp = dir.join(INDEX_TMP_FILE);
         let file = dir.join(INDEX_FILE);
         std::fs::write(&tmp, json).map_err(|e| anyhow!("writing {}: {e}", tmp.display()))?;
@@ -401,7 +477,7 @@ impl SessionStore {
         Ok(())
     }
 
-    fn state_dir(&self, workspace: &Workspace) -> PathBuf {
+    pub(crate) fn state_dir(&self, workspace: &Workspace) -> PathBuf {
         crate::dirs::workspace_state_dir(&self.state_root, &workspace.path)
     }
 }

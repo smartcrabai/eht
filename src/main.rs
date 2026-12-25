@@ -136,6 +136,9 @@ fn run(workspace: &std::path::Path, startup: Startup) -> anyhow::Result<()> {
 fn resolve_startup(app: &EhtApp, workspace: &str, startup: Startup) -> Startup {
     match startup {
         Startup::ListAndExit => {
+            if let Some(line) = app.take_import_line() {
+                eprintln!("eht: {line}");
+            }
             let mut sessions: Vec<_> = app
                 .list_sessions()
                 .into_iter()

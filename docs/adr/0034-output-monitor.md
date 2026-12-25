@@ -42,6 +42,9 @@ blocked (ADR-0031): the daemon runs its tasks without a budget and past the UI.
   remaining lines with its exit status.
 - `/monitor` lists, `/monitor stop <id>|all` stops. `/new`, `/open` and quitting
   stop every monitor. An interrupt (Esc) stops none.
+- A monitor does not follow the user to another folder. `/open` stops them when
+  the line is entered, before the folder trust check and the import of an earlier
+  version's sessions (ADR-0033), so also when the folder is then refused.
 
 ## Processes
 

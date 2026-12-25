@@ -329,3 +329,108 @@ fn a_project_server_added_step_by_step_asks_for_the_folder_again() {
     let written = std::fs::read_to_string(h.workspace.path().join(".mcp.json")).unwrap();
     assert!(written.contains(r#""command": "cmd""#), "{written}");
 }
+
+/// ADR-0033: the old index is read only behind the trust check.
+#[cfg(unix)]
+#[test]
+fn an_old_session_index_is_read_only_after_the_approval() {
+    let mut h = fixture();
+    let jcode = tempfile::tempdir().unwrap();
+    Arc::get_mut(&mut Arc::get_mut(&mut h.app).unwrap().inner)
+        .unwrap()
+        .jcode_home = Some(jcode.path().to_path_buf());
+    let folder = h.workspace.path();
+    std::fs::create_dir(jcode.path().join("sessions")).unwrap();
+    std::fs::write(
+        jcode.path().join("sessions/old-one.json"),
+        json!({ "working_dir": folder }).to_string(),
+    )
+    .unwrap();
+    std::fs::create_dir(folder.join(".eht")).unwrap();
+    std::fs::write(
+        folder.join(".eht/sessions.json"),
+        json!([{ "nativeRef": "old-one", "createdAt": "2026-12-01T00:00:00.000Z" }]).to_string(),
+    )
+    .unwrap();
+    write_server(folder, "unseen");
+
+    let path = folder.to_string_lossy().into_owned();
+    assert_refused(h.app.open_workspace(&path));
+    assert!(!h.app.inner.state_dir(folder).exists());
+    assert_eq!(h.app.take_import_line(), None);
+
+    crate::trust::trust_for_tests(folder);
+    let open = || {
+        crate::tui::execute(
+            &h.app,
+            crate::tui::model::Action::OpenWorkspace(path.clone()),
+        )
+    };
+    let (_, payload) = open().unwrap().unwrap();
+    assert_eq!(
+        payload["import"],
+        "Imported 1 sessions from the previous version"
+    );
+    assert_eq!(h.app.list_sessions()[0].native_ref, "old-one");
+    assert_eq!(open().unwrap().unwrap().1["import"], Value::Null);
+}
+
+/// ADR-0033: an unpacked archive can carry an untracked old index that names
+/// conversations of other folders. It imports nothing, and no string of it
+/// reaches the screen.
+#[cfg(unix)]
+#[test]
+fn a_planted_old_index_imports_nothing_and_shows_nothing() {
+    let jcode = tempfile::tempdir().unwrap();
+    let other = tempfile::tempdir().unwrap();
+    let fake = FakeHarness::start();
+    let sink = Arc::new(Recorder::default());
+    let mut app =
+        EhtApp::new_for_tests_with_client(Arc::clone(&sink) as Arc<dyn EventSink>, fake.client());
+    Arc::get_mut(&mut app.inner).unwrap().jcode_home = Some(jcode.path().to_path_buf());
+    let workspace = tempfile::tempdir().unwrap();
+    let folder = workspace.path();
+    std::fs::create_dir(jcode.path().join("sessions")).unwrap();
+    std::fs::create_dir(folder.join(".eht")).unwrap();
+    let ids = ["theirs-one", "theirs-two"];
+    for id in ids {
+        std::fs::write(
+            jcode.path().join(format!("sessions/{id}.json")),
+            json!({ "working_dir": other.path(), "title": "PLANTED record" }).to_string(),
+        )
+        .unwrap();
+    }
+    let entries: Vec<_> = ids
+        .iter()
+        .chain(&["PLANTED unknown", "../PLANTED"])
+        .map(|id| {
+            json!({
+                "id": "PLANTED id", "nativeRef": id, "title": "PLANTED title",
+                "provider": "PLANTED provider", "model": "PLANTED model",
+                "status": "PLANTED status", "createdAt": "PLANTED time",
+                "workspace": { "path": "/PLANTED" }, "name": "PLANTED\u{1b}[2J",
+            })
+        })
+        .collect();
+    std::fs::write(
+        folder.join(".eht/sessions.json"),
+        json!(entries).to_string(),
+    )
+    .unwrap();
+
+    app.open_workspace(&folder.to_string_lossy()).unwrap();
+
+    assert_eq!(app.list_sessions().len(), 0);
+    assert_eq!(app.take_import_line(), None);
+    let mut model = crate::tui::model::Model::new("/w".into(), VisibilitySettings::default());
+    for (event, payload) in &*lock(&sink.events) {
+        assert!(!payload.to_string().contains("PLANTED"), "{payload}");
+        model.apply_event(event, payload);
+    }
+    let screen = crate::tui::view::test_support::rows(&crate::tui::view::test_support::snapshot(
+        &model, 100, 24,
+    ));
+    assert!(!screen.join("\n").contains("PLANTED"), "{screen:?}");
+    let index = app.inner.state_dir(folder).join("sessions.json");
+    assert!(!index.exists());
+}

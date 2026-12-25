@@ -333,6 +333,8 @@ pub struct Model {
     /// What `clipboard` holds, when it is not the latest response.
     pub(crate) clipboard_label: Option<&'static str>,
     pub notice: Option<String>,
+    /// Said once the first Session is selected.
+    pub(crate) startup_line: Option<String>,
     pub visibility: VisibilitySettings,
     /// Shows folded Rolling output in full.
     pub expanded: bool,
@@ -1858,6 +1860,15 @@ impl Model {
         let id = session.id.clone();
         self.loop_interrupted(&id);
         Some(Action::Interrupt(id))
+    }
+
+    /// A line that is no failure, in the transcript.
+    pub(crate) fn announce(&mut self, text: &str) {
+        let native_ref = self
+            .current()
+            .map(|session| session.native_ref.clone())
+            .unwrap_or_default();
+        self.push(&native_ref, EntryKind::Notice, text);
     }
 
     pub(crate) fn command_diagnostic(&mut self, text: String) {

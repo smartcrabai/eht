@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.1 - 2026-12-26
+
+- After a turn failed (rate limit, lost connection and the like), `/model`, `/mcp` or resuming the Session could end with `no reply to attach_session within 30s` or `still has a runtime owner`. jcode frees a failed Session only a moment after eht's connection to it closed, and eht attached again within that moment. eht now keeps a connection for 2 seconds for the next request, and waits when jcode says the Session is still held. The defect was found in 0.6.0 and is older: 0.5.0 has it too.
+
 ## 0.6.0 - 2026-12-25
 
 **Upgrading from 0.5.0:** upgrade and quit every running eht. Nothing is migrated; monitors are not saved, so none survive a restart either way. While a background task may wake the model, eht stays attached to its Session — a second eht window on that Session cannot send until the first one closes or the task is done.

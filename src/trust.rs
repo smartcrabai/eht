@@ -876,7 +876,7 @@ fn references_line(texts: &[String], out: &mut String) {
     }
 }
 
-fn secret_name(name: &str) -> bool {
+pub(crate) fn secret_name(name: &str) -> bool {
     let name = name.to_ascii_lowercase();
     ["key", "token", "secret", "passw", "pwd", "auth", "cred"]
         .iter()
@@ -932,7 +932,7 @@ fn mask_words<S: AsRef<str>>(words: &[S]) -> Vec<String> {
 }
 
 /// [`mask_words`] on a command line, keeping its spacing.
-fn mask_line(line: &str) -> String {
+pub(crate) fn mask_line(line: &str) -> String {
     let pieces: Vec<&str> = line.split_inclusive(char::is_whitespace).collect();
     let words: Vec<&str> = pieces
         .iter()
@@ -982,7 +982,7 @@ fn mask_url(url: &str) -> String {
 
 /// Untrusted text for the terminal: control characters, ANSI sequences,
 /// invisible and direction-changing characters are spelled out.
-fn printable(text: &str) -> String {
+pub(crate) fn printable(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         let hidden = c.is_control()

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### `/mcp`
+
+- `/mcp` lists the MCP servers jcode runs: name, scope (`user`, `project`, `claude`), transport, on/off and status, with the entry that wins when a name is configured twice. Enter on a server offers `test`, and `login`/`logout` for a remote one ([MCP servers](README.md#mcp-servers)).
+- `/mcp list` prints the table; `/mcp test|login|logout <name>` run directly; `/` completion offers the subcommands and server names.
+- Browsing only: `add`, `remove`, `enable` and `disable` are not in this version.
+
 ### Security
 
 - **eht 0.4.0 and earlier run a folder's commands as soon as you open it, without asking. Upgrade.** Running `eht` in a repository you cloned starts every MCP server in its `.jcode/mcp.json`, `.mcp.json` or `.claude/mcp.json` with your permissions and the jcode daemon's environment, because jcode starts them without approval ([jcode#1176](https://github.com/1jehuang/jcode/issues/1176)). The `hooks.pre_tool`, `hooks.post_tool` and `modes.finish` commands of its `.eht/config.yaml` also run unasked.

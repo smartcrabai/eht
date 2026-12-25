@@ -18,6 +18,10 @@ pub(crate) enum ListKind {
     Login,
     /// The Providers `/logout` can remove.
     Logout,
+    /// The servers of `/mcp`.
+    Mcp,
+    /// What `/mcp` can do with one server.
+    McpActions,
 }
 
 pub(crate) const SHOW_CATEGORIES: [&str; 3] = ["tool", "output", "thought"];
@@ -33,6 +37,7 @@ impl ListKind {
             Self::ShowMode(category) => format!("/show {category}"),
             Self::Login => "/login".to_string(),
             Self::Logout => "/logout".to_string(),
+            Self::Mcp | Self::McpActions => "/mcp".to_string(),
         }
     }
 
@@ -45,7 +50,7 @@ impl ListKind {
     /// The arguments to choose from; `/model` asks jcode for its own.
     fn fixed(self) -> &'static [&'static str] {
         match self {
-            Self::Model | Self::Login | Self::Logout => &[],
+            Self::Model | Self::Login | Self::Logout | Self::Mcp | Self::McpActions => &[],
             Self::Effort => &["none", "minimal", "low", "medium", "high", "xhigh", "max"],
             Self::Mode => &["interactive", "plangoal"],
             Self::Plan => &["on", "off"],
@@ -62,6 +67,8 @@ pub(crate) struct ChoiceList {
     pub session_id: Option<String>,
     /// The request whose reply fills the list, while it is loading.
     pub loading: Option<u64>,
+    /// The server whose actions these are.
+    pub subject: String,
     items: Vec<Choice>,
     pub filter: String,
     /// Highlighted row of [`Self::matches`].
@@ -83,6 +90,7 @@ impl ChoiceList {
             kind,
             session_id,
             loading: None,
+            subject: String::new(),
             items,
             filter: String::new(),
             cursor: 0,

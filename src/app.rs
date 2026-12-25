@@ -16,7 +16,7 @@ mod permission;
 mod skill_call;
 mod steering;
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
@@ -25,7 +25,8 @@ use std::time::{Duration, Instant};
 use anyhow::{Result, anyhow, bail};
 use jcode_sdk::api::{ApiEvent, ErrorCode};
 use jcode_sdk::{
-    CreateSessionOptions, ErrorKind, JcodeClient, SessionToolDefinition, ToolConfiguration,
+    CreateSessionOptions, ErrorKind, EventStream, JcodeClient, SessionToolDefinition,
+    ToolConfiguration,
 };
 use opentelemetry::KeyValue;
 use opentelemetry::metrics::{Counter, Histogram};
@@ -42,6 +43,7 @@ use crate::config::{Config, DefaultMode};
 use crate::event::{StreamChunk, ToolBlock, TurnAccumulator};
 use crate::input_queue::InputQueue;
 use crate::jcode;
+use crate::mcp;
 use crate::models::{self, Choice, ModelSpec};
 use crate::plan_mode::{self, PlanModeResult, PlanProposal};
 use crate::session::{SessionStore, WorkspaceStore};
@@ -63,6 +65,9 @@ const QUESTION_CONTINUATION_TIMEOUT: Duration = Duration::from_secs(110);
 
 /// Name of the workflow tool.
 const EHT_WORKFLOW_TOOL: &str = "eht_workflow";
+
+/// How long `/mcp` waits for jcode to settle its MCP servers.
+const MCP_READY_WAIT: Duration = Duration::from_secs(3);
 
 /// Tells the model that the call of `tool` returned without an answer.
 fn no_answer_yet(tool: &str) -> String {
@@ -605,6 +610,23 @@ fn require_arg<'a>(name: &str, value: &'a str) -> Result<&'a str> {
         bail!("{name}: argument must be a non-empty string");
     }
     Ok(value)
+}
+
+/// The failed servers of the next `mcp_ready` of `native_ref`; `None` when it
+/// does not arrive in time, as while a server is still connecting.
+fn await_mcp_ready(events: &EventStream, native_ref: &str) -> Option<BTreeSet<String>> {
+    let deadline = Instant::now() + MCP_READY_WAIT;
+    loop {
+        let wait = deadline.checked_duration_since(Instant::now())?;
+        match events.next_timeout(wait)? {
+            ApiEvent::McpReady {
+                session_id,
+                failed_servers,
+                ..
+            } if session_id == native_ref => return Some(failed_servers.into_iter().collect()),
+            _ => {}
+        }
+    }
 }
 
 fn require_session_tools(client: &JcodeClient) -> Result<()> {
@@ -3445,6 +3467,115 @@ impl EhtApp {
         Ok((&config.loops).into())
     }
 
+    /// `/mcp`: the configured MCP servers of `workspace`, with what the runtime
+    /// says about them when a Session is given.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the folder is not trusted or `jcode mcp list`
+    /// cannot be read. A runtime that cannot be asked is a note instead.
+    pub fn mcp_overview(
+        &self,
+        env: &mcp::Environment,
+        workspace: &std::path::Path,
+        session_id: Option<&str>,
+    ) -> Result<mcp::Overview> {
+        self.inner.require_trust(workspace)?;
+        let mut overview = mcp::list(env, workspace)?;
+        if let Some(session_id) = session_id {
+            let runtime = self
+                .mcp_runtime(session_id)
+                .unwrap_or_else(|error| mcp::Runtime {
+                    problem: Some(format!("{error:#}")),
+                    ..mcp::Runtime::default()
+                });
+            mcp::apply_runtime(env, &mut overview, &runtime);
+        }
+        Ok(overview)
+    }
+
+    /// What jcode says about the MCP servers of the Session. A new attachment
+    /// makes it report which ones failed; a running turn keeps its own
+    /// connection, which only lists the tools.
+    fn mcp_runtime(&self, session_id: &str) -> Result<mcp::Runtime> {
+        let session = self.require_session(session_id)?;
+        let running = lock(&self.inner.runs)
+            .get(&session.id)
+            .and_then(|run| run.control.connection());
+        if let Some((client, native_ref)) = running {
+            let tools = client.list_tools(&native_ref)?;
+            return Ok(mcp::Runtime {
+                tools: tools.into_iter().map(|tool| tool.name).collect(),
+                ..mcp::Runtime::default()
+            });
+        }
+        // An empty session can be gone from the runtime; this replaces it.
+        let session = if session.unsent == Some(false) {
+            session
+        } else {
+            self.inner.attach_native(&session.id)?.1
+        };
+        let client = (self.inner.connect)()?;
+        // Subscribed first: the event can follow the reply at once.
+        let events = client.events(None);
+        client.attach_session(&session.native_ref)?;
+        let failed = client
+            .supports("mcp_ready")
+            .then(|| await_mcp_ready(&events, &session.native_ref))
+            .flatten();
+        let tools = client.list_tools(&session.native_ref)?;
+        Ok(mcp::Runtime {
+            failed,
+            tools: tools.into_iter().map(|tool| tool.name).collect(),
+            problem: None,
+        })
+    }
+
+    /// `/mcp test`: starts the server, so only in a trusted folder.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the folder is not trusted.
+    pub fn mcp_test(
+        &self,
+        env: &mcp::Environment,
+        workspace: &std::path::Path,
+        name: &str,
+    ) -> Result<String> {
+        self.inner.require_trust(workspace)?;
+        Ok(mcp::test(env, workspace, name))
+    }
+
+    /// `/mcp logout`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the folder is not trusted.
+    pub fn mcp_logout(
+        &self,
+        env: &mcp::Environment,
+        workspace: &std::path::Path,
+        name: &str,
+    ) -> Result<String> {
+        self.inner.require_trust(workspace)?;
+        Ok(mcp::logout(env, workspace, name))
+    }
+
+    /// `/mcp login`, for the caller to run on the terminal.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the folder is not trusted.
+    pub fn mcp_login_command(
+        &self,
+        env: &mcp::Environment,
+        workspace: &std::path::Path,
+        name: &str,
+    ) -> Result<std::process::Command> {
+        self.inner.require_trust(workspace)?;
+        mcp::login_command(env, workspace, name)
+    }
+
     /// Where the tokens of a loop's child sessions are counted.
     #[must_use]
     pub fn loop_ledger(&self) -> Arc<crate::loop_run::Ledger> {
@@ -4430,6 +4561,62 @@ mod tests {
     /// The fake harness, unlike jcode, drops an unprompted session as soon as
     /// its last connection closes, which stands for any wait.
     #[cfg(unix)]
+    #[cfg(unix)]
+    #[test]
+    fn mcp_status_comes_from_mcp_ready_and_the_listed_tools() {
+        use crate::mcp::{Status, tests::Fixture};
+
+        let fixture = Fixture::new(
+            r#"echo '[{"name":"bad","transport":"stdio","enabled":true},
+                      {"name":"good","transport":"stdio","enabled":true}]'"#,
+        );
+        let fake = FakeHarness::start();
+        {
+            let mut state = fake.state.lock().unwrap();
+            state.mcp_tools = vec!["mcp__good__one".into(), "mcp__good__two".into()];
+            state.mcp_failed = Some(vec!["bad".into()]);
+        }
+        let app = app_on(&fake);
+        let session = app
+            .create_native_session(AUTO_PROVIDER, &fixture.workspace.to_string_lossy())
+            .unwrap();
+        let statuses = |session_id| {
+            let overview = app
+                .mcp_overview(&fixture.env, &fixture.workspace, session_id)
+                .unwrap();
+            overview
+                .servers
+                .iter()
+                .map(|server| server.status)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            statuses(Some(session.id.as_str())),
+            [Status::Failed, Status::Connected(2)]
+        );
+        assert_eq!(statuses(None), [Status::Unknown, Status::Unknown]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mcp_runs_no_jcode_in_an_untrusted_folder() {
+        use crate::mcp::tests::Fixture;
+
+        let fixture = Fixture::new("touch \"$0.ran\"; echo '[]'");
+        fixture.write(
+            "ws/.mcp.json",
+            r#"{"mcpServers":{"a":{"command":"run-me"}}}"#,
+        );
+        let fake = FakeHarness::start();
+        let app = app_on(&fake);
+        let (env, workspace) = (&fixture.env, &fixture.workspace);
+        assert!(app.mcp_overview(env, workspace, None).is_err());
+        assert!(app.mcp_test(env, workspace, "a").is_err());
+        assert!(app.mcp_logout(env, workspace, "a").is_err());
+        assert!(app.mcp_login_command(env, workspace, "a").is_err());
+        assert!(!fixture.dir.path().join("jcode.ran").exists());
+    }
+
     #[test]
     fn a_new_session_outlives_the_wait_for_its_first_prompt() {
         let (fake, app, session, _dir) = new_unprompted_session();

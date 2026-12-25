@@ -461,10 +461,10 @@ fn draw_suggestions(
     let Some(suggestion) = suggestions.first() else {
         return;
     };
-    let hint = if suggestion.prefix == '/' {
-        "↑↓ select · Tab complete · Enter run · Esc close"
-    } else {
+    let hint = if suggestion.prefix == "@" {
         "↑↓ select · Tab insert · Esc close"
+    } else {
+        "↑↓ select · Tab complete · Enter run · Esc close"
     };
     let [area, hint_area] =
         Layout::vertical([Constraint::Min(0), Constraint::Length(1)]).areas(area);

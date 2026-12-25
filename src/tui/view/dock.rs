@@ -13,6 +13,7 @@ use ratatui::{
 use super::{Focus, Model};
 use crate::auth::{self, Wait};
 use crate::models::Choice;
+use crate::tui::choices::{ChoiceList, ListKind};
 use crate::tui::model::login::Stage;
 
 pub(super) struct Dock<'a> {
@@ -185,9 +186,51 @@ fn choice_row(choice: &Choice, selected: bool, mark: &'static str, width: u16) -
     if selected { line.reversed() } else { line }
 }
 
+/// The columns of one `/mcp` row. A row too long for the screen wraps, so that
+/// the status is never cut off.
+fn mcp_rows<'a>(model: &Model, list: &ChoiceList, width: u16) -> Vec<Line<'a>> {
+    let rows: Vec<[String; 5]> = list
+        .matches()
+        .filter_map(|choice| model.mcp_row(choice))
+        .map(|server| {
+            let [scope, transport, enabled, status] = server.cells();
+            [server.name.clone(), scope, transport, enabled, status]
+        })
+        .collect();
+    let widths: [usize; 5] = std::array::from_fn(|column| {
+        rows.iter()
+            .map(|row| super::unicode_width(&row[column]))
+            .max()
+            .unwrap_or(0)
+    });
+    let aligned = 2 + widths.iter().sum::<usize>() + 2 * 4 <= usize::from(width);
+    rows.into_iter()
+        .enumerate()
+        .map(|(index, row)| {
+            let selected = index == list.cursor;
+            let mut text = String::from(if selected { "› " } else { "  " });
+            for (column, (cell, column_width)) in row.iter().zip(widths).enumerate() {
+                if column > 0 {
+                    text.push_str(if aligned { "  " } else { " · " });
+                }
+                text.push_str(cell);
+                if aligned && column < 4 {
+                    let pad = column_width.saturating_sub(super::unicode_width(cell));
+                    text.extend(std::iter::repeat_n(' ', pad));
+                }
+            }
+            let line = Line::from(text);
+            if selected { line.reversed() } else { line }
+        })
+        .collect()
+}
+
 pub(super) fn choices(model: &Model, width: u16) -> Option<Dock<'_>> {
     let list = model.choices.as_ref()?;
     let mut title = list.kind.title();
+    if !list.subject.is_empty() {
+        title = format!("{title} {}", list.subject);
+    }
     if !list.filter.is_empty() {
         title = format!("{title} · filter: {}", list.filter);
     }
@@ -203,15 +246,30 @@ pub(super) fn choices(model: &Model, width: u16) -> Option<Dock<'_>> {
             choice_row(choice, index == list.cursor, mark, width)
         })
         .collect();
+    if list.kind == ListKind::Mcp {
+        lines = mcp_rows(model, list, width);
+    }
     let loading = list.loading.is_some();
     if loading {
-        lines = vec![Line::from(if list.kind.is_auth() {
+        lines = vec![Line::from(if list.kind == ListKind::Mcp {
+            "  Loading MCP servers…"
+        } else if list.kind.is_auth() {
             "  Checking logins…"
         } else {
             "  Loading models…"
         })];
     } else if lines.is_empty() {
-        lines.push(Line::from("  No match · Backspace edits the filter").dark_gray());
+        lines.push(if list.kind == ListKind::Mcp && list.filter.is_empty() {
+            Line::from("  No MCP servers configured").dark_gray()
+        } else {
+            Line::from("  No match · Backspace edits the filter").dark_gray()
+        });
+    }
+    if let Some(note) = model
+        .mcp_note()
+        .filter(|_| list.kind == ListKind::Mcp && !loading)
+    {
+        lines.push(Line::from(format!("  {note}")).dark_gray());
     }
     let hints: &[&str] = if model.focus != Focus::Choices {
         &["Tab to choose from this list"]

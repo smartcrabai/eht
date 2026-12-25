@@ -30,6 +30,10 @@ pub(crate) enum Query<'a> {
     Command(&'a str),
     /// Part of a path without its `@`.
     File(&'a str),
+    /// The word after `/mcp`.
+    McpSubcommand(&'a str),
+    /// The server name after `/mcp test`, `login` or `logout`.
+    McpServer { action: &'a str, typed: &'a str },
 }
 
 #[derive(Debug, Default)]
@@ -231,6 +235,19 @@ impl Composer {
             .find(char::is_whitespace)
             .map_or(self.text.len(), |at| self.cursor + at);
         let word = &head[start..];
+        // Only the first word of each argument is completed.
+        let before: Vec<_> = head[..start].split_whitespace().collect();
+        let argument = match before.as_slice() {
+            ["/mcp"] => Some(Query::McpSubcommand(word)),
+            ["/mcp", action @ ("test" | "login" | "logout")] => Some(Query::McpServer {
+                action,
+                typed: word,
+            }),
+            _ => None,
+        };
+        if let Some(query) = argument.filter(|_| !word.starts_with('@')) {
+            return Some((start..end, query));
+        }
         let query = match word.strip_prefix('/') {
             Some(command) if start == 0 => Query::Command(command),
             _ => Query::File(word.strip_prefix('@')?),

@@ -20,6 +20,7 @@ use super::composer::{Composer, Query};
 use super::files::FileIndex;
 
 pub(crate) mod login;
+pub(crate) mod mcp;
 pub(crate) mod skills;
 use crate::app::SessionView;
 use crate::event::{TokenUsage, ToolBlock, ToolState};
@@ -29,6 +30,7 @@ use crate::types::{
     VisibilitySettings,
 };
 pub use login::AuthAction;
+pub use mcp::McpAction;
 
 /// Transcript bytes kept per Session; older entries are dropped first so a
 /// long-running Session cannot grow the process without bound.
@@ -104,6 +106,7 @@ pub enum Action {
     },
     /// `/login`, `/logout` and `/auth`; runs on the login workers.
     Auth(AuthAction),
+    Mcp(McpAction),
     /// Read the budgets of a new `/loop`; the reply carries `request` back.
     LoopBudgets {
         session_id: String,
@@ -352,6 +355,8 @@ pub struct Model {
     pub(crate) login: Option<login::Panel>,
     /// The login or logout whose worker is still running.
     auth_running: Option<u64>,
+    /// What `/mcp` last read.
+    mcp: mcp::State,
     /// The `/loop` of this process.
     pub(crate) looping: crate::loop_run::LoopState,
     /// Set by Ctrl+C: another one before this instant quits.
@@ -362,8 +367,8 @@ pub struct Model {
 /// One line of the list above the composer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Suggestion<'a> {
-    /// What Tab puts into the composer, with its leading `/` or `@`.
-    pub prefix: char,
+    /// What Tab puts before `word`: `/`, `@` or, for an argument, nothing.
+    pub prefix: &'static str,
     pub word: &'a str,
     /// Arguments the command takes.
     pub arguments: &'a str,
@@ -373,7 +378,7 @@ pub(crate) struct Suggestion<'a> {
 }
 
 /// Commands offered after `/`: name, arguments, description.
-const COMMANDS: [(&str, &str, &str); 18] = [
+const COMMANDS: [(&str, &str, &str); 19] = [
     ("auth", "", "show the login status"),
     ("browse", "", "open the latest card in terminal-browser"),
     ("copy", "", "copy the latest response"),
@@ -386,6 +391,7 @@ const COMMANDS: [(&str, &str, &str); 18] = [
         "<Nm|Nh> <instruction>|status|stop",
         "repeat an instruction at an interval",
     ),
+    ("mcp", "[list|test|login|logout]", "browse MCP servers"),
     ("mode", "[interactive|plangoal]", "set the session mode"),
     ("model", "[id]", "set the model"),
     ("new", "[provider]", "start a new session"),
@@ -402,7 +408,7 @@ const COMMANDS: [(&str, &str, &str); 18] = [
     ("workflows", "", "show workflow runs"),
 ];
 
-const HELP: &str = "/new [provider]  /open <dir>  /workflows  /browse  /copy  /skills  /<skill> [args]  /loop <Nm|Nh> <instruction>  /loop status|stop  /model [id]  /effort [level]  /mode [interactive|plangoal]  /plan [on|off]  /login [provider]  /logout [provider]  /auth  /show [tool|output|thought hidden|rolling|full]  /quit · a command without its argument opens a list · Enter: send · Ctrl-J: newline · Up/Down: history · Tab: complete / or @, move focus while a panel, list or question is open, else switch mode · Shift-Tab: move focus back, else reasoning effort (default, low, medium, high) · Esc: interrupt · Ctrl-C: interrupt or clear, twice to quit · Ctrl-E: expand · wheel/PgUp/PgDn: scroll · End: latest · Ctrl-D: quit · ? in an empty message: this help";
+const HELP: &str = "/new [provider]  /open <dir>  /workflows  /browse  /copy  /skills  /mcp [list|test|login|logout <name>]  /<skill> [args]  /loop <Nm|Nh> <instruction>  /loop status|stop  /model [id]  /effort [level]  /mode [interactive|plangoal]  /plan [on|off]  /login [provider]  /logout [provider]  /auth  /show [tool|output|thought hidden|rolling|full]  /quit · a command without its argument opens a list · Enter: send · Ctrl-J: newline · Up/Down: history · Tab: complete / or @, move focus while a panel, list or question is open, else switch mode · Shift-Tab: move focus back, else reasoning effort (default, low, medium, high) · Esc: interrupt · Ctrl-C: interrupt or clear, twice to quit · Ctrl-E: expand · wheel/PgUp/PgDn: scroll · End: latest · Ctrl-D: quit · ? in an empty message: this help";
 
 impl Model {
     #[must_use]
@@ -824,6 +830,8 @@ impl Model {
             "tui.models" => self.receive_models(payload),
             "tui.loop" => self.receive_loop_budgets(payload),
             "tui.skills" => self.receive_skills(payload),
+            "tui.mcp" => self.receive_mcp(payload),
+            "tui.mcp.output" => self.receive_mcp_output(payload),
             "skill.loaded" => {
                 if let (Some(session_ref), Some(text)) =
                     (payload["sessionRef"].as_str(), payload["text"].as_str())
@@ -1099,9 +1107,11 @@ impl Model {
         }
         self.focus = Focus::Input;
         let typing_command = self.typing_command();
+        let naming = self.naming_mcp_server();
         self.input.insert(text);
         self.load_files();
         self.refresh_skills(typing_command)
+            .or_else(|| self.refresh_mcp_names(naming))
     }
 
     /// List the workspace once a path is asked for.
@@ -1122,12 +1132,14 @@ impl Model {
         }
         match self.input.query() {
             None => Vec::new(),
+            Some((_, Query::McpSubcommand(typed))) => Self::mcp_subcommands(typed),
+            Some((_, Query::McpServer { action, typed })) => self.mcp_servers(action, typed),
             Some((_, Query::Command(typed))) => {
                 let mut offered: Vec<_> = COMMANDS
                     .iter()
                     .filter(|(name, ..)| name.starts_with(typed))
                     .map(|(word, arguments, description)| Suggestion {
-                        prefix: '/',
+                        prefix: "/",
                         word,
                         arguments,
                         description,
@@ -1164,7 +1176,7 @@ impl Model {
                 paths
                     .into_iter()
                     .map(|(_, word)| Suggestion {
-                        prefix: '@',
+                        prefix: "@",
                         word,
                         arguments: "",
                         description: "",
@@ -1182,15 +1194,19 @@ impl Model {
         let suggestions = self.suggestions();
         let Some(command) = suggestions
             .get(self.input.selected.min(suggestions.len().saturating_sub(1)))
-            .filter(|suggestion| suggestion.prefix == '/')
+            .filter(|suggestion| suggestion.prefix != "@")
         else {
             return false;
         };
-        let word = format!("/{}", command.word);
+        let word = format!("{}{}", command.prefix, command.word);
         let needs_argument = !command.arguments.is_empty() && !command.arguments.starts_with('[');
-        let Some((range, _)) = self.input.query() else {
+        let Some((range, query)) = self.input.query() else {
             return false;
         };
+        // `/mcp ` with no word behind it opens the list.
+        if range.is_empty() && matches!(query, Query::McpSubcommand(_)) {
+            return false;
+        }
         // With arguments behind the word, run what was typed.
         if !self.input.text()[range.end..].trim().is_empty() {
             return false;
@@ -1252,6 +1268,7 @@ impl Model {
         )
     }
 
+    #[allow(clippy::too_many_lines)]
     pub fn on_key(&mut self, key: KeyEvent) -> Option<Action> {
         if key.kind == KeyEventKind::Release {
             return None;
@@ -1299,8 +1316,9 @@ impl Model {
             });
             return None;
         }
+        let naming = self.naming_mcp_server();
         if self.on_suggestion_key(key) {
-            return None;
+            return self.refresh_mcp_names(naming);
         }
         // Unmodified paging scrolls the transcript in every focus.
         match key.code {
@@ -1348,15 +1366,18 @@ impl Model {
             return self.command("help");
         }
         if key.code == KeyCode::Enter && !key.modifiers.contains(KeyModifiers::SHIFT) {
+            let naming = self.naming_mcp_server();
             if self.complete_command() {
-                return None;
+                return self.refresh_mcp_names(naming);
             }
             return self.submit();
         }
         let typing_command = self.typing_command();
+        let naming = self.naming_mcp_server();
         self.input.on_key(key);
         self.load_files();
         self.refresh_skills(typing_command)
+            .or_else(|| self.refresh_mcp_names(naming))
     }
 
     /// Ctrl+C. `armed`: the second press in a row quits. With a login open
@@ -1551,6 +1572,8 @@ impl Model {
         let value = list.selected()?.value.clone();
         let (kind, session_id) = (list.kind, list.session_id.clone());
         let command = match kind {
+            ListKind::Mcp => return self.choose_mcp_server(&value),
+            ListKind::McpActions => return self.choose_mcp_action(&value),
             ListKind::Login | ListKind::Logout => return self.choose_provider(kind, &value),
             ListKind::Show => {
                 let category = SHOW_CATEGORIES.into_iter().find(|c| *c == value)?;
@@ -1827,6 +1850,9 @@ impl Model {
             if let Some(diagnostic) = self.notice.take() {
                 self.command_diagnostic(diagnostic);
             }
+            if matches!(action, Some(Action::Mcp(_))) {
+                self.show_progress(action.as_ref());
+            }
             return action;
         }
         self.send_input(line)
@@ -1906,6 +1932,7 @@ impl Model {
                 self.workflows.level = WfLevel::Runs;
                 None
             }
+            ("mcp", rest) => self.mcp_command(rest),
             ("skills", []) => {
                 let session_id = need_session(&mut self.notice)?;
                 Some(self.list_skills(session_id, true))
@@ -2504,6 +2531,7 @@ mod tests {
             let arguments = match arguments {
                 "" | "[provider]" | "[id]" => "",
                 "[level]" => "high",
+                "[list|test|login|logout]" => "list",
                 "[interactive|plangoal]" => "plangoal",
                 "[on|off]" => "on",
                 "[tool|output|thought <mode>]" => "tool full",
@@ -3208,7 +3236,7 @@ mod tests {
         assert!(model.workflows.open);
         assert_eq!(model.input, "");
         // `/quit` follows `/plan on|off` in the list.
-        assert!(run("/", 13).1.quit);
+        assert!(run("/", 14).1.quit);
         // An optional argument does not keep a command from running.
         assert!(matches!(
             run("/ne", 0).0,

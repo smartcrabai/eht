@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Advisor
+
+- A failing `models.advisor` is now said on screen, in one line that names the model spec and the kind of failure: model not available, authentication, rate limit, timeout or other. Before, most failures were silent. It is not repeated until the model or the kind changes, or the advisor has answered in between. The turn goes on as before.
+
 ### Security
 
 - **eht 0.4.0 and earlier run a folder's commands as soon as you open it, without asking. Upgrade.** Running `eht` in a repository you cloned starts every MCP server in its `.jcode/mcp.json`, `.mcp.json` or `.claude/mcp.json` with your permissions and the jcode daemon's environment, because jcode starts them without approval ([jcode#1176](https://github.com/1jehuang/jcode/issues/1176)). The `hooks.pre_tool`, `hooks.post_tool` and `modes.finish` commands of its `.eht/config.yaml` also run unasked.

@@ -96,6 +96,9 @@ pub struct SubagentOutcome {
     pub text: String,
     /// True when the parent turn's cancellation stopped the child early.
     pub cancelled: bool,
+    /// The first failure the runtime reported, or the timeout. It can hold
+    /// provider text, so it is not for showing as it is.
+    pub failure: Option<String>,
 }
 
 /// Runs one child session to completion. `parent_cancelled` polls the parent
@@ -332,6 +335,7 @@ fn prepare_child<'a>(
 }
 
 #[allow(clippy::too_many_arguments)]
+#[expect(clippy::too_many_lines, reason = "one loop over the events of a child")]
 fn drive_child(
     client: &JcodeClient,
     child_ref: &str,
@@ -352,6 +356,7 @@ fn drive_child(
     let deadline = Instant::now() + timeout;
     let mut text = String::new();
     let mut cancelled = false;
+    let mut failure = None;
     let mut output_began = false;
     loop {
         if !cancelled && parent_cancelled() {
@@ -367,6 +372,7 @@ fn drive_child(
             return Ok(SubagentOutcome {
                 text,
                 cancelled: true,
+                failure: failure.or_else(|| Some("timed out".to_string())),
             });
         }
         let event = events.next_timeout(POLL);
@@ -392,6 +398,7 @@ fn drive_child(
                     return Ok(SubagentOutcome {
                         text,
                         cancelled: true,
+                        failure: None,
                     });
                 }
                 Err(why) if attempts.acted => {
@@ -438,7 +445,14 @@ fn drive_child(
                 return Ok(SubagentOutcome {
                     text,
                     cancelled: cancelled || success == Some(false),
+                    failure,
                 });
+            }
+            Some(jcode_sdk::ApiEvent::Error { code, message }) => {
+                failure.get_or_insert_with(|| format!("{code:?}: {message}"));
+            }
+            Some(jcode_sdk::ApiEvent::TurnStopped { message, .. }) => {
+                failure.get_or_insert(message);
             }
             Some(_) | None => {}
         }

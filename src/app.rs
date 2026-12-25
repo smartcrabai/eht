@@ -552,6 +552,9 @@ struct Inner {
     skills: Mutex<HashMap<String, Vec<Skill>>>,
     /// `~/.claude/skills`; `None` in tests and without a home directory.
     claude_skills: Option<PathBuf>,
+    /// Where jcode keeps its sessions, to check an imported one against.
+    jcode_home: Option<PathBuf>,
+    import_line: Mutex<Option<String>>,
     /// Accepted inputs by Session id that the model has not received yet.
     /// Never locked while waiting for `runs`.
     inputs: Mutex<HashMap<String, InputQueue>>,
@@ -2883,6 +2886,7 @@ impl EhtApp {
             .ok_or_else(|| anyhow!("no state directory: set HOME or XDG_STATE_HOME"))?;
         let mut inner = Inner::new(sink, connect, config_dir, state_root);
         inner.claude_skills = home::home_dir().map(|home| home.join(".claude/skills"));
+        inner.jcode_home = crate::import::jcode_home();
         *lock(&inner.visibility) = visibility;
         Ok(Self {
             inner: Arc::new(inner),
@@ -2977,6 +2981,14 @@ impl EhtApp {
         // Refused folders are not switched to.
         self.inner.require_trust(std::path::Path::new(path))?;
         let workspace = self.inner.workspaces.open(path)?;
+        // After the trust check, and before the index is loaded.
+        let env = crate::import::Env {
+            jcode_home: self.inner.jcode_home.as_deref(),
+            uid: crate::import::current_uid(),
+        };
+        if let Some(line) = crate::import::run(&self.inner.sessions, &workspace, &env) {
+            *lock(&self.inner.import_line) = Some(line);
+        }
         self.inner.sessions.load(&workspace)?;
         self.inner.emit_sessions();
         tracing::info!(
@@ -2984,6 +2996,13 @@ impl EhtApp {
             "workspace opened"
         );
         Ok(workspace.path.to_string_lossy().into_owned())
+    }
+
+    /// The line about the import of an earlier version's sessions (ADR-0033)
+    /// that opening a Workspace left to be shown, once.
+    #[must_use]
+    pub fn take_import_line(&self) -> Option<String> {
+        lock(&self.inner.import_line).take()
     }
 
     /// Sidebar Session list.
@@ -3724,6 +3743,8 @@ impl Inner {
             runs: Mutex::new(HashMap::new()),
             skills: Mutex::new(HashMap::new()),
             claude_skills: None,
+            jcode_home: None,
+            import_line: Mutex::new(None),
             inputs: Mutex::new(HashMap::new()),
             restoring: Mutex::new(HashSet::new()),
             plan_modes: Mutex::new(HashMap::new()),

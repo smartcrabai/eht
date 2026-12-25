@@ -15,9 +15,9 @@ hex characters of the SHA-256 of the normalized absolute workspace path, so
 same-named directories never collide. Inside it, `sessions.json` is the
 session index and `state/<session>/` holds the skill-run files
 (`skill.json`, `skill.sha256`, `state.json`, `patches.jsonl`) and the
-workflow-run journals (`workflow-<name>.jsonl`) unchanged in format. EHT is
-pre-release: there is no migration of existing `.eht` directories, no fallback
-reads, and no deletion of old directories.
+workflow-run journals (`workflow-<name>.jsonl`) unchanged in format. There is
+no deletion of old directories and no migration of them, except that the session
+index of eht 0.4.0 is imported (ADR-0033).
 
 Explicit workflow save (`s` in the `/workflows` view) writes to
 `~/.config/eht/workflows/<name>.js` (`$XDG_CONFIG_HOME` respected), not the

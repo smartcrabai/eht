@@ -2,7 +2,7 @@
 
 ## 0.5.0 - 2026-12-25
 
-**Upgrading from 0.4.0:** upgrade, quit every eht and jcode, and run `jcode server stop --force` once (it ends live sessions). Your config files are kept. **Sessions listed by 0.4.0 are not shown until you move their index**, see [State files move out of the workspace](#state-files-move-out-of-the-workspace). A folder that carries commands is now shown to you once before it opens.
+**Upgrading from 0.4.0:** upgrade, quit every eht and jcode, and run `jcode server stop --force` once (it ends live sessions). Your config files are kept. The sessions listed by 0.4.0 are imported when you open their folder, see [State files move out of the workspace](#state-files-move-out-of-the-workspace). A folder that carries commands is now shown to you once before it opens.
 
 ### Security
 
@@ -17,7 +17,10 @@
 
 eht no longer creates or writes anything in `<workspace>/.eht`, so opening a repository never pollutes it. The session index, skill-run state and workflow journals now live under `$XDG_STATE_HOME/eht/workspaces/<slug>-<hash8>/` (default `~/.local/state/eht/...`), and saving a workflow from the `/workflows` view writes `~/.config/eht/workflows/`.
 
-- **Breaking: nothing is migrated.** Sessions and runs that eht 0.4.0 stored in `<workspace>/.eht` are not picked up: the workspace starts with a fresh session. The old files stay where they are, and you can delete them yourself. To get the session list back, run `eht <workspace>` once with 0.5.0, quit, and copy `<workspace>/.eht/sessions.json` over the `sessions.json` of that workspace's directory under `$XDG_STATE_HOME/eht/workspaces/` (default `~/.local/state/eht/workspaces/`). This replaces what 0.5.0 listed until then. Do it only for a `.eht` that you wrote yourself.
+- **The session list of 0.4.0 is imported.** When you open a folder (at the start or with `/open`) that has a `.eht/sessions.json`, its sessions are merged into the new list, once, and eht says `Imported N sessions from the previous version`. The old files are neither changed nor deleted, so 0.4.0 keeps working in that folder. A conversation that is listed already is not added again.
+  - Only the session ids and creation times are taken, and only for conversations that jcode itself records as belonging to that folder. Others are left out, as are sessions that never got a prompt, which jcode did not keep.
+  - Nothing is imported, and eht says why in one line, when `.eht` or the file is a symlink or is not owned by you; when git tracks anything under `.eht` (also a shared `.eht/config.yaml` or workflow), or cannot tell whether it does; when the file is broken, empty, unreadable, larger than 4 MiB or holds more than 10,000 entries; or when jcode's session data cannot be read. eht tries again the next time the folder is opened.
+- **Skill runs and workflow journals are not migrated.** Those that 0.4.0 stored in `<workspace>/.eht` are not picked up. The old files stay where they are, and you can delete them yourself once you no longer need 0.4.0.
 - `.eht/config.yaml`, `.eht/workflows/` and `.eht/plugins/` are still read when present — they remain the way to share project settings, workflows and plugins — but eht only reads them and never writes them.
 
 ### `/model`

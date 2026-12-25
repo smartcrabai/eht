@@ -329,3 +329,48 @@ fn a_project_server_added_step_by_step_asks_for_the_folder_again() {
     let written = std::fs::read_to_string(h.workspace.path().join(".mcp.json")).unwrap();
     assert!(written.contains(r#""command": "cmd""#), "{written}");
 }
+
+/// ADR-0033: the old index is read only behind the trust check.
+#[cfg(unix)]
+#[test]
+fn an_old_session_index_is_read_only_after_the_approval() {
+    let mut h = fixture();
+    let jcode = tempfile::tempdir().unwrap();
+    Arc::get_mut(&mut Arc::get_mut(&mut h.app).unwrap().inner)
+        .unwrap()
+        .jcode_home = Some(jcode.path().to_path_buf());
+    let folder = h.workspace.path();
+    std::fs::create_dir(jcode.path().join("sessions")).unwrap();
+    std::fs::write(
+        jcode.path().join("sessions/old-one.json"),
+        json!({ "working_dir": folder }).to_string(),
+    )
+    .unwrap();
+    std::fs::create_dir(folder.join(".eht")).unwrap();
+    std::fs::write(
+        folder.join(".eht/sessions.json"),
+        json!([{ "nativeRef": "old-one", "createdAt": "2026-12-01T00:00:00.000Z" }]).to_string(),
+    )
+    .unwrap();
+    write_server(folder, "unseen");
+
+    let path = folder.to_string_lossy().into_owned();
+    assert_refused(h.app.open_workspace(&path));
+    assert!(!h.app.inner.state_dir(folder).exists());
+    assert_eq!(h.app.take_import_line(), None);
+
+    crate::trust::trust_for_tests(folder);
+    let open = || {
+        crate::tui::execute(
+            &h.app,
+            crate::tui::model::Action::OpenWorkspace(path.clone()),
+        )
+    };
+    let (_, payload) = open().unwrap().unwrap();
+    assert_eq!(
+        payload["import"],
+        "Imported 1 sessions from the previous version"
+    );
+    assert_eq!(h.app.list_sessions()[0].native_ref, "old-one");
+    assert_eq!(open().unwrap().unwrap().1["import"], Value::Null);
+}

@@ -50,6 +50,9 @@ pub struct FakeHarnessState {
     pub tool_results: Vec<(String, String, Option<String>)>,
     /// Attach calls seen.
     pub attach_count: usize,
+    /// Test hook: refuse this many attaches as jcode does while it has not yet
+    /// freed the runtime of a closed connection.
+    pub attach_refusals: usize,
     /// Cancel calls seen.
     pub cancel_count: usize,
     /// Test hook: swallow cancel replies.
@@ -461,7 +464,16 @@ impl FakeHarness {
                                 let lost = state.forgets_unsent
                                     && !state.live.contains_key(&session_id)
                                     && !state.sent_sessions.contains(&session_id);
-                                let answer = if lost {
+                                let held = state.attach_refusals > 0;
+                                state.attach_refusals = state.attach_refusals.saturating_sub(1);
+                                let answer = if held {
+                                    ApiEvent::Error {
+                                        code: api::ErrorCode::UnknownSession,
+                                        message: format!(
+                                            "Failed to restore session: Session {session_id} still has a runtime owner"
+                                        ),
+                                    }
+                                } else if lost {
                                     ApiEvent::Error {
                                         code: api::ErrorCode::UnknownSession,
                                         message: format!(

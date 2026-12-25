@@ -73,6 +73,9 @@ const EHT_WORKFLOW_TOOL: &str = "eht_workflow";
 
 /// How long `/mcp` waits for jcode to settle its MCP servers.
 const MCP_READY_WAIT: Duration = Duration::from_secs(3);
+/// How long an attached connection is kept for the next request, and how long
+/// jcode may take to free the runtime of one that closed.
+const ATTACH_LINGER: Duration = Duration::from_secs(2);
 
 /// Tells the model that the call of `tool` returned without an answer.
 fn no_answer_yet(tool: &str) -> String {
@@ -547,6 +550,11 @@ struct Inner {
     /// By Session id, the connection that keeps a native session alive while it
     /// has no prompt; jcode drops such a session 30 s after its last client.
     unsent: Mutex<HashMap<String, JcodeClient>>,
+    /// By Session id, a connection that attached a moment ago, kept for
+    /// [`ATTACH_LINGER`]: jcode frees the runtime of a Session whose turn
+    /// failed only some time after its last connection closed, and until then
+    /// refuses, or never answers, an attach that follows.
+    recent: Arc<Mutex<HashMap<String, (JcodeClient, Instant)>>>,
     /// User config directory; `None` in tests and without a home directory.
     config_dir: Option<PathBuf>,
     /// Root of everything EHT writes; never inside a workspace.
@@ -927,17 +935,33 @@ impl Inner {
             }
             unsent.remove(session_id);
         }
-        let client = (self.connect)()?;
-        let Err(error) = client.attach_session(&session.native_ref) else {
-            if session.unsent != Some(false) {
+        let recent = lock(&self.recent).get(session_id).map(|(c, _)| c.clone());
+        if let Some(client) = recent.filter(|client| client.ping().is_ok()) {
+            return Ok((client, session));
+        }
+        let mut client = None;
+        let attached = after_release(|| {
+            let next = (self.connect)()?;
+            next.attach_session(&session.native_ref)?;
+            client = Some(next);
+            Ok(())
+        });
+        let Err(error) = attached else {
+            let client = client.ok_or_else(|| anyhow!("attached without a connection"))?;
+            if session.unsent == Some(false) {
+                self.keep_recent(session_id, client.clone());
+            } else {
                 unsent.insert(session.id.clone(), client.clone());
             }
             return Ok((client, session));
         };
+        let Some(error) = error.downcast_ref::<jcode_sdk::Error>() else {
+            return Err(error);
+        };
         if session.unsent == Some(false)
             || error.kind != ErrorKind::Harness(ErrorCode::UnknownSession)
         {
-            return Err(error.into());
+            return Err(error.clone().into());
         }
         let client = (self.connect)()?;
         // A stored transcript that fails to load is not an empty session.
@@ -946,7 +970,7 @@ impl Inner {
             .iter()
             .any(|stored| stored.session_id == session.native_ref)
         {
-            return Err(error.into());
+            return Err(error.clone().into());
         }
         let native =
             client.create_session(Some(session.workspace.path.to_string_lossy().into_owned()))?;
@@ -958,6 +982,22 @@ impl Inner {
         tracing::info!(session_id, native_ref = %session.native_ref, "lost empty SDK session replaced");
         self.emit_sessions();
         Ok((client, session))
+    }
+
+    fn keep_recent(&self, session_id: &str, client: JcodeClient) {
+        lock(&self.recent).insert(session_id.to_string(), (client, Instant::now()));
+        let recent = Arc::clone(&self.recent);
+        let expire = move || {
+            std::thread::sleep(ATTACH_LINGER);
+            lock(&recent).retain(|_, (_, since)| since.elapsed() < ATTACH_LINGER);
+        };
+        if let Err(error) = std::thread::Builder::new()
+            .name("eht-jcode-linger".to_string())
+            .spawn(expire)
+        {
+            tracing::warn!(%error, "could not expire a lingering connection");
+            lock(&self.recent).remove(session_id);
+        }
     }
 
     /// The native session holds a prompt now, so jcode keeps it by itself.
@@ -3676,10 +3716,16 @@ impl EhtApp {
         } else {
             self.inner.attach_native(&session.id)?.1
         };
-        let client = (self.inner.connect)()?;
-        // Subscribed first: the event can follow the reply at once.
-        let events = client.events(None);
-        client.attach_session(&session.native_ref)?;
+        let mut attached = None;
+        after_release(|| {
+            let client = (self.inner.connect)()?;
+            // Subscribed first: the event can follow the reply at once.
+            let events = client.events(None);
+            client.attach_session(&session.native_ref)?;
+            attached = Some((client, events));
+            Ok(())
+        })?;
+        let (client, events) = attached.ok_or_else(|| anyhow!("attached without a connection"))?;
         let failed = client
             .supports("mcp_ready")
             .then(|| await_mcp_ready(&events, &session.native_ref))
@@ -3853,6 +3899,7 @@ impl Inner {
             monitors,
             connect,
             unsent: Mutex::new(HashMap::new()),
+            recent: Arc::default(),
             config_dir,
             sessions: SessionStore::new(state_root.clone()),
             state_root,
@@ -4097,6 +4144,22 @@ fn put_effort(
     Ok(effort_sent)
 }
 
+/// Run `attach` until jcode has freed the runtime of the connection before.
+fn after_release(mut attach: impl FnMut() -> Result<()>) -> Result<()> {
+    let deadline = Instant::now() + ATTACH_LINGER;
+    loop {
+        match attach() {
+            Err(error)
+                if format!("{error:#}").contains("still has a runtime owner")
+                    && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            result => return result,
+        }
+    }
+}
+
 /// Attach/create, configure, and run one SDK turn. All blocking calls happen on
 /// the app's existing worker-thread boundary.
 #[expect(
@@ -4140,6 +4203,8 @@ fn drive_turn(
         ((inner.connect)()?, session.clone(), session.model.clone())
     } else {
         let (client, stored) = inner.attach_native(session_id)?;
+        // The turn owns it from here: its tools go with the connection.
+        lock(&inner.recent).remove(session_id);
         let session = Session {
             native_ref: stored.native_ref,
             effort_sent: stored.effort_sent,
@@ -4707,6 +4772,8 @@ mod tests {
 
     #[cfg(unix)]
     mod advisor;
+    #[cfg(unix)]
+    mod attach_release;
     mod config;
     #[cfg(unix)]
     mod effort;

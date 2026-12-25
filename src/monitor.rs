@@ -900,7 +900,7 @@ mod process {
         })
     }
 
-    /// Feed the monitor until it is gone or its command ended.
+    /// Feed the monitor and watch its deadline until it is gone.
     pub(super) fn supervise(monitors: &Monitors, id: &str, mut process: Process) {
         let mut lines = Vec::new();
         loop {
@@ -929,6 +929,11 @@ mod process {
         monitors.feed(id, lines);
         let status = process.reap();
         monitors.exited(id, status);
+        // Lines held by the hourly cap outlast the command, and the deadline
+        // still ends the monitor then.
+        while monitors.feed(id, []) {
+            std::thread::sleep(Duration::from_millis(u64::from(POLL_MILLIS.unsigned_abs())));
+        }
     }
 
     fn remember(group: i32) {

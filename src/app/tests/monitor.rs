@@ -361,6 +361,24 @@ fn a_command_that_ends_delivers_what_is_left_and_says_so() {
 }
 
 #[test]
+fn the_deadline_stops_a_monitor_that_holds_lines_of_an_ended_command() {
+    let mut screen = MonitorScreen::new();
+    screen.app.inner.monitors.set_caps(Caps {
+        per_hour: 0,
+        total: 3,
+    });
+    screen.start("echo held");
+    screen.until(|screen| screen.app.monitor_views().first().is_some_and(|v| v.exited));
+    screen.advance(Duration::from_hours(1));
+    screen.until_gone();
+    let cards = screen.cards();
+    assert!(
+        cards.contains("Monitor m1 stopped: reached its deadline"),
+        "{cards}"
+    );
+}
+
+#[test]
 fn a_flood_stops_the_monitor() {
     for command in [
         "echo $$ > shell; exec yes",

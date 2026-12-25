@@ -28,10 +28,10 @@ fn after_a_failed_turn_the_session_stays_usable() {
     for (what, message, partial, unaccepted) in FAILURES {
         let fake = FakeHarness::start();
         let app = app_with_sink(&fake, Arc::new(Recorder::default()));
-        let session = app
-            .create_session("auto", &std::env::temp_dir().to_string_lossy())
-            .unwrap();
-        // A first turn, so that jcode keeps the Session.
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().to_string_lossy();
+        let session = app.seed_session(dir.path(), "sdk-session", SessionStatus::Idle);
+        // A first turn, so that the Session has a transcript.
         send_and_settle(&fake, &app, &session.id);
         let model = lock(&fake.state).messages[0].0.clone();
         lock(&fake.state)
@@ -76,9 +76,7 @@ fn after_a_failed_turn_the_session_stays_usable() {
                 app.inner.state_root.clone(),
             )),
         });
-        second
-            .open_workspace(&std::env::temp_dir().to_string_lossy())
-            .unwrap();
+        second.open_workspace(&workspace).unwrap();
         refuse();
         second
             .resume_session(&session.id)
@@ -90,9 +88,8 @@ fn after_a_failed_turn_the_session_stays_usable() {
 fn a_request_that_follows_another_reuses_its_connection() {
     let fake = FakeHarness::start();
     let app = app_with_sink(&fake, Arc::new(Recorder::default()));
-    let session = app
-        .create_session("auto", &std::env::temp_dir().to_string_lossy())
-        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let session = app.seed_session(dir.path(), "sdk-session", SessionStatus::Idle);
     send_and_settle(&fake, &app, &session.id);
     let before = lock(&fake.state).attach_count;
     app.list_skills(&session.id).unwrap();

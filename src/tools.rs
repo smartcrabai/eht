@@ -16,6 +16,17 @@ use crate::types::{ContentType, GridBlock, as_finite_integral};
 /// repeat work (ADR-0031).
 pub const BLOCKED_TOOLS: [&str; 1] = ["schedule"];
 
+/// jcode tools that a turn `/loop` sends, and what it causes, do not get either:
+/// the usage of the agents `swarm` starts never reaches EHT, so the loop's token
+/// budget could not hold them.
+const LOOP_BLOCKED_TOOLS: [&str; 1] = ["swarm"];
+
+/// What to disable in a turn or a child session.
+pub(crate) fn blocked(of_loop: bool) -> Vec<&'static str> {
+    let of_loop = of_loop.then_some(LOOP_BLOCKED_TOOLS).into_iter().flatten();
+    BLOCKED_TOOLS.into_iter().chain(of_loop).collect()
+}
+
 /// A tool implementation: model-supplied JSON in, JSON result or an error
 /// message out. `Arc` shares a handler with one session's SDK event worker.
 pub type ToolHandler = Arc<dyn Fn(Value) -> Result<Value, String> + Send + Sync>;

@@ -22,12 +22,19 @@ struct Input {
     id: String,
     text: String,
     place: Place,
+    /// A repetition of `/loop`, which runs without some tools.
+    of_loop: bool,
 }
 
 impl Input {
     /// No other input starts with `/`: the composer runs it as a command.
     fn is_skill_call(&self) -> bool {
         crate::skills::invocation(&self.text).is_some()
+    }
+
+    /// Its turn holds nothing else.
+    fn is_alone(&self) -> bool {
+        self.of_loop || self.is_skill_call()
     }
 
     fn is_steered(&self) -> bool {
@@ -41,8 +48,29 @@ pub(crate) struct InputQueue(Vec<Input>);
 
 impl InputQueue {
     pub(crate) fn accept(&mut self, id: String, text: String) {
+        self.push(id, text, false);
+    }
+
+    /// Accept a repetition of `/loop`.
+    pub(crate) fn accept_repetition(&mut self, id: String, text: String) {
+        self.push(id, text, true);
+    }
+
+    fn push(&mut self, id: String, text: String, of_loop: bool) {
         let place = Place::Waiting;
-        self.0.push(Input { id, text, place });
+        self.0.push(Input {
+            id,
+            text,
+            place,
+            of_loop,
+        });
+    }
+
+    /// Whether the prompt of `turn` is a repetition.
+    pub(crate) fn is_repetition(&self, turn: u64) -> bool {
+        self.0
+            .iter()
+            .any(|input| input.of_loop && input.place == Place::Starting(turn))
     }
 
     pub(crate) fn is_waiting(&self) -> bool {
@@ -50,20 +78,21 @@ impl InputQueue {
     }
 
     /// Claim what waits as the prompt of `turn`. A skill call is a turn of its
-    /// own, because its body goes with that one message.
+    /// own, because its body goes with that one message, and so is a repetition
+    /// of `/loop`, because its tools differ.
     pub(crate) fn start(&mut self, turn: u64) -> Option<String> {
         let mut texts = Vec::new();
         for input in &mut self.0 {
             if input.place != Place::Waiting {
                 continue;
             }
-            let call = input.is_skill_call();
-            if call && !texts.is_empty() {
+            let alone = input.is_alone();
+            if alone && !texts.is_empty() {
                 break;
             }
             input.place = Place::Starting(turn);
             texts.push(input.text.as_str());
-            if call {
+            if alone {
                 break;
             }
         }
@@ -91,10 +120,11 @@ impl InputQueue {
 
     /// Claim the oldest waiting input for the running turn. Claiming comes
     /// before sending, so its injection can never be reported unknown.
-    /// A skill call waits for a turn of its own, and so does what follows it.
+    /// A skill call or a repetition waits for a turn of its own, and so does
+    /// what follows it.
     pub(crate) fn steer(&mut self) -> Option<(String, String)> {
         let input = self.0.iter_mut().find(|i| i.place == Place::Waiting)?;
-        if input.is_skill_call() {
+        if input.is_alone() {
             return None;
         }
         input.place = Place::Steered { held: false };
@@ -191,6 +221,19 @@ mod tests {
         queue.accept("d".into(), "later".into());
         assert_eq!(queue.started(3), ids(&["a", "b", "c"]));
         assert_eq!(queue.take_all(), ids(&["d"]));
+    }
+
+    #[test]
+    fn a_repetition_is_a_turn_of_its_own_and_is_never_steered() {
+        let mut queue = queue(&["a"]);
+        queue.accept_repetition("r".into(), "check".into());
+        queue.accept("b".into(), "text b".into());
+        assert_eq!(queue.start(1).as_deref(), Some("text a"));
+        assert!(!queue.is_repetition(1));
+        assert_eq!(queue.started(1), ids(&["a"]));
+        assert_eq!(queue.steer(), None);
+        assert_eq!(queue.start(2).as_deref(), Some("check"));
+        assert!(queue.is_repetition(2));
     }
 
     #[test]

@@ -276,9 +276,12 @@ these fall back to, and [model routing](#configuration). Turns you type yourself
 and their children, do not count. When children use up the budget the loop ends;
 those still running are not stopped.
 
-**Not counted:** agents that jcode's own `swarm` tool starts, and anything else
-jcode or a shell command runs outside these turns and child sessions. jcode does
-not report their usage to eht, so the token budget does not limit them.
+Turns the loop sends, the steps of a skill run one of them leads to, and their
+child sessions run **without jcode's `swarm` tool**: jcode does not report the
+usage of the agents it starts, so the token budget could not hold them. What you
+type into such a turn while it runs shares its tools; your own turns have `swarm`
+as before. Model calls jcode makes for itself, and processes a shell command
+starts, are not counted either.
 
 Change the budgets in [`config.yaml`](#configuration):
 

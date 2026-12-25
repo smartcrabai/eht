@@ -258,18 +258,19 @@ impl Ledger {
     }
 
     /// Note that `work` of `session_id` runs until the returned value drops.
-    pub(crate) fn begin(self: &Arc<Self>, session_id: &str, work: &str) -> Work {
+    /// `typed_turn` says that a turn which is not a repetition is under way
+    /// there, and so caused it.
+    pub(crate) fn begin(self: &Arc<Self>, session_id: &str, work: &str, typed_turn: bool) -> Work {
         let mut books = self.books();
-        let of_loop = books.turn.as_deref() == Some(session_id);
-        books
-            .works
-            .entry(work.to_string())
-            .or_insert(Counted {
-                of_loop,
-                running: 0,
-            })
-            .running += 1;
+        let of_loop = !typed_turn && books.turn.as_deref() == Some(session_id);
+        let counted = books.works.entry(work.to_string()).or_insert(Counted {
+            of_loop,
+            running: 0,
+        });
+        counted.running += 1;
+        let of_loop = counted.of_loop;
         Work {
+            of_loop,
             generation: books.generation,
             id: work.to_string(),
             ledger: Arc::clone(self),
@@ -281,11 +282,17 @@ impl Ledger {
 #[derive(Debug)]
 pub(crate) struct Work {
     ledger: Arc<Ledger>,
+    of_loop: bool,
     generation: u64,
     id: String,
 }
 
 impl Work {
+    /// Whether a repetition caused it.
+    pub(crate) fn of_loop(&self) -> bool {
+        self.of_loop
+    }
+
     /// Count tokens the work used.
     pub(crate) fn add(&self, tokens: u64) {
         let mut books = self.ledger.books();
@@ -365,6 +372,11 @@ impl Model {
             .as_ref()
             .map(|active| &active.session_id);
         turn.or(active).map(String::as_str)
+    }
+
+    /// The input of the latest repetition.
+    pub(crate) fn loop_input(&self) -> Option<&str> {
+        self.looping.input_id.as_deref()
     }
 
     /// What [`Ledger::sync`] wants to know.
@@ -683,6 +695,13 @@ impl Model {
     /// tokens. Only the Session's own events arrive here; child sessions are
     /// counted through the [`Ledger`].
     pub(crate) fn loop_stream(&mut self, session_ref: &str, payload: &Value) {
+        // Until the repetition is sent, what the Session reports belongs to
+        // the turn before it.
+        if let Some(turn) = &self.looping.turn
+            && self.has_pending_input(&turn.input_id)
+        {
+            return;
+        }
         let separate = self.separate_cache(session_ref);
         let Some(turn) = self.looping.turn.as_mut() else {
             return;

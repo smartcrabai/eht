@@ -43,6 +43,18 @@ bounded loop.
   session before anything is sent to it, and a turn does not start if jcode
   still lists it.
 
+- A repetition also runs without jcode's `swarm` tool (ADR-0021: EHT does not
+  use it). The agents it spawns are Sessions of the daemon whose usage the SDK
+  does not report, so disabling it is what keeps the token budget. It is
+  disabled when the turn and each of its fallback attempts are configured, the
+  turn is not sent while jcode still lists it, and the same goes for the steps
+  of a skill run the repetition led to and for every child session it causes.
+  jcode also refuses a disabled tool when it is called, sub-calls of `batch`
+  included.
+- A repetition is a turn of its own: it is never combined with typed input or
+  steered into a typed turn. Input typed while it runs may join it, and then has
+  its tools. The next typed turn is configured with `swarm` again.
+
 `tests/formal/loop.qnt` models the loop and is replayed against the
 implementation.
 
@@ -65,11 +77,10 @@ budgets.
   repetitions while its children run, so one turn can overshoot the token budget.
 - A cancelled child that does not report its end within 2 seconds may use tokens
   that are not counted.
-- jcode's `swarm` tool stays available in eht Sessions (ADR-0021 says eht does
-  not use it). The agents it spawns are Sessions of the daemon whose usage the
-  SDK does not report, so **the token budget does not cover them**. The same is
-  true of model calls jcode makes for itself and of processes a shell command
-  starts.
+- Model calls jcode makes for itself, and processes a shell command starts, are
+  not counted.
+- A turn jcode starts by itself for an input that reached it just after a
+  repetition ended keeps that repetition's tools.
 - A scheduled task that jcode already holds, made by another client or an
   earlier EHT, is not EHT's to remove.
 - EHT does not configure Sessions that jcode's own tools spawn. Whether they keep

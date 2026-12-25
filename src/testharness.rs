@@ -127,6 +127,8 @@ pub struct FakeHarnessState {
     /// Test hook: keep the turns of child sessions open, apart from the
     /// parent's.
     pub hold_children: bool,
+    /// Test hook: list this tool whatever the configuration disables.
+    pub kept_tool: Option<String>,
     children: Vec<turns::HeldTurn>,
     /// Questions asked in held turns, to number their calls.
     calls: usize,
@@ -301,6 +303,7 @@ impl FakeHarness {
                 "glob",
                 "grep",
                 "schedule",
+                "swarm",
             ];
             let mut tools: Vec<SessionToolDefinition> = builtin_names
                 .iter()
@@ -310,7 +313,8 @@ impl FakeHarness {
                             .enabled
                             .as_ref()
                             .is_none_or(|enabled| enabled.iter().any(|item| item == **name))
-                            && !config.disabled.iter().any(|item| item == **name)
+                            && (!config.disabled.iter().any(|item| item == **name)
+                                || state.kept_tool.as_deref() == Some(**name))
                     })
                 })
                 .map(|name| tool(name))

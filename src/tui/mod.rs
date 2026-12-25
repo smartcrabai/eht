@@ -247,6 +247,9 @@ fn event_loop(
             let (generation, turn) = model.loop_ledger_key();
             app.loop_ledger().sync(generation, turn);
             if let Some(action) = action {
+                if let Some(id) = model.loop_input() {
+                    app.expect_repetition(id);
+                }
                 route(app, tx, auth, action);
             }
             dirty |= model.revision != revision;

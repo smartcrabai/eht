@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use jcode_sdk::{ApiEvent, EventStream, JcodeClient};
 
 use crate::event::{StreamChunk, TokenUsage, TurnAccumulator};
-use crate::loop_run::Meter;
+use crate::loop_run::{Meter, Work};
 use crate::types::{ReasoningEffort, VisibilityCategory};
 
 /// Longest a child may run before it is cancelled as a backstop; the parent
@@ -120,7 +120,7 @@ pub(crate) fn run_subagent(
     slots: &SubagentSlots,
     gate: &dyn Fn() -> Result<(), String>,
     parent_cancelled: &dyn Fn() -> bool,
-    count: &dyn Fn(u64),
+    work: &Work,
 ) -> Result<SubagentOutcome, String> {
     slots.acquire(parent_cancelled)?;
     let _guard = SlotGuard(slots);
@@ -136,7 +136,7 @@ pub(crate) fn run_subagent(
         SUBAGENT_TIMEOUT,
         parent_cancelled,
         &|_| {},
-        count,
+        work,
     )
 }
 
@@ -150,7 +150,7 @@ struct Usage<'a> {
     separate_cache: Option<bool>,
     /// The latest attempt has ended.
     done: bool,
-    count: &'a dyn Fn(u64),
+    work: &'a Work,
 }
 
 impl Usage<'_> {
@@ -179,7 +179,7 @@ impl Usage<'_> {
                     cache_creation_input,
                     effective_budget,
                 };
-                (self.count)(self.meter.add(&usage, separate));
+                self.work.add(self.meter.add(&usage, separate));
             }
             ApiEvent::ToolDone { .. } => self.meter.next_call(),
             // The next attempt may be on another model.
@@ -239,7 +239,7 @@ pub(crate) fn run_child_session(
     timeout: Duration,
     parent_cancelled: &dyn Fn() -> bool,
     observer: &(dyn Fn(ChildObservation) + Sync),
-    count: &dyn Fn(u64),
+    work: &Work,
 ) -> Result<SubagentOutcome, String> {
     let options = jcode_sdk::CreateSessionOptions {
         working_dir,
@@ -252,45 +252,60 @@ pub(crate) fn run_child_session(
         .map_err(|e| format!("could not create the child session: {e}"))?;
     let child_ref = child.session_id.clone();
     // A child gets no tool that EHT blocks either; without that, no task.
-    let result = client
-        .configure_tools(
+    let result = block_tools(client, &child_ref, work.of_loop()).and_then(|()| {
+        let mut usage = Usage {
+            client,
+            child_ref: &child_ref,
+            events: client.events(Some(&child_ref)),
+            meter: Meter::default(),
+            separate_cache: None,
+            done: false,
+            work,
+        };
+        let outcome = drive_child(
+            client,
             &child_ref,
-            jcode_sdk::ToolConfiguration {
-                enabled: None,
-                disabled: crate::tools::BLOCKED_TOOLS.map(str::to_string).to_vec(),
-                custom: Vec::new(),
-            },
-        )
-        .map_err(|e| format!("could not configure the child session's tools: {e}"))
-        .and_then(|()| {
-            let mut usage = Usage {
-                client,
-                child_ref: &child_ref,
-                events: client.events(Some(&child_ref)),
-                meter: Meter::default(),
-                separate_cache: None,
-                done: false,
-                count,
-            };
-            let outcome = drive_child(
-                client,
-                &child_ref,
-                model,
-                effort,
-                fallback,
-                task,
-                timeout,
-                parent_cancelled,
-                observer,
-                &mut usage,
-            );
-            usage.finish();
-            outcome
-        });
+            model,
+            effort,
+            fallback,
+            task,
+            timeout,
+            parent_cancelled,
+            observer,
+            &mut usage,
+        );
+        usage.finish();
+        outcome
+    });
     // Best-effort: the runtime sweeps archived sessions; a failure here must
     // never fail the parent's task.
     let _ = client.archive_session(&child_ref);
     result
+}
+
+/// Take the blocked tools from a child and see that they are gone.
+fn block_tools(client: &JcodeClient, child_ref: &str, of_loop: bool) -> Result<(), String> {
+    let blocked = crate::tools::blocked(of_loop);
+    let failed =
+        |e: jcode_sdk::Error| format!("could not configure the child session's tools: {e}");
+    client
+        .configure_tools(
+            child_ref,
+            jcode_sdk::ToolConfiguration {
+                enabled: None,
+                disabled: blocked.iter().map(ToString::to_string).collect(),
+                custom: Vec::new(),
+            },
+        )
+        .map_err(failed)?;
+    let listed = client.list_tools(child_ref).map_err(failed)?;
+    match listed.iter().find(|t| blocked.contains(&t.name.as_str())) {
+        Some(tool) => Err(format!(
+            "the jcode harness left the blocked tool {} enabled",
+            tool.name
+        )),
+        None => Ok(()),
+    }
 }
 
 /// What a workflow or subagent consumer observes about a child turn.

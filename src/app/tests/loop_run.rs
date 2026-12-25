@@ -81,6 +81,9 @@ impl LoopScreen {
         self.sync_children();
         let sent = action.is_some();
         if let Some(action) = action {
+            if let Some(id) = self.screen.model.loop_input() {
+                self.screen.app.expect_repetition(id);
+            }
             self.act(action);
         }
         sent
@@ -839,7 +842,7 @@ fn the_model_can_neither_loop_nor_schedule() {
     let blocked = |screen: &LoopScreen| {
         let state = lock(&screen.fake.state);
         let config = state.configuration.clone().unwrap();
-        assert_eq!(config.disabled, ["schedule"]);
+        assert_eq!(config.disabled, ["schedule", "swarm"]);
         assert!(config.custom.iter().all(|tool| !tool.name.contains("loop")));
     };
     blocked(&screen);
@@ -859,7 +862,7 @@ fn the_model_can_neither_loop_nor_schedule() {
     blocked(&screen);
     assert_eq!(
         lock(&screen.fake.state).messages.last().unwrap().2,
-        ["schedule"]
+        ["schedule", "swarm"]
     );
 }
 
@@ -873,4 +876,163 @@ fn a_repetition_is_sent_like_typed_input() {
         matches!(action, Some(Action::Send { ref text, .. }) if text == "check"),
         "{action:?}"
     );
+}
+
+impl LoopScreen {
+    /// The tools disabled when each message was sent.
+    fn sent(&self) -> Vec<(String, Vec<String>)> {
+        lock(&self.fake.state)
+            .messages
+            .iter()
+            .map(|(_, content, disabled)| (content.clone(), disabled.clone()))
+            .collect()
+    }
+
+    fn has_tool(&self, name: &str) -> bool {
+        lock(&self.fake.state)
+            .effective_tools
+            .iter()
+            .any(|tool| tool == name)
+    }
+}
+
+fn disabled(content: &str, tools: &[&str]) -> (String, Vec<String>) {
+    let tools = tools.iter().map(ToString::to_string).collect();
+    (content.to_string(), tools)
+}
+
+const TYPED: &[&str] = &["schedule"];
+const LOOPED: &[&str] = &["schedule", "swarm"];
+
+#[test]
+fn a_repetition_runs_without_swarm_and_the_next_typed_turn_gets_it_back() {
+    let mut screen = LoopScreen::new("");
+    screen.start("/loop 1m check");
+    assert!(!screen.has_tool("swarm"));
+    screen.end_repetition();
+    screen.user_turn();
+    assert!(screen.has_tool("swarm"));
+    screen.finish_turn();
+    screen.pass_interval();
+    assert!(screen.tick(true));
+    screen.until_running();
+    assert!(!screen.has_tool("swarm"));
+    assert_eq!(
+        screen.sent(),
+        [
+            disabled("check", LOOPED),
+            disabled("by hand", TYPED),
+            disabled("check", LOOPED),
+        ]
+    );
+}
+
+#[test]
+fn an_input_steered_into_a_repetition_shares_its_tools_and_one_left_over_does_not() {
+    let mut screen = LoopScreen::new("");
+    screen.start("/loop 1m check");
+    screen.line("joins");
+    screen.until(|screen| !lock(&screen.fake.state).held.is_empty());
+    screen.fake.inject();
+    screen.until(|screen| screen.model.pending().next().is_none());
+    // Held by the daemon and never injected: it goes out as a typed turn.
+    screen.line("left over");
+    screen.until(|screen| !lock(&screen.fake.state).held.is_empty());
+    screen.fake.finish();
+    screen.until(|screen| lock(&screen.fake.state).messages.len() == 2 && screen.fake.holds_turn());
+    assert!(screen.has_tool("swarm"));
+    assert_eq!(
+        screen.sent(),
+        [disabled("check", LOOPED), disabled("left over", TYPED)]
+    );
+}
+
+#[test]
+fn a_repetition_is_never_steered_into_a_typed_turn() {
+    let mut screen = LoopScreen::new("");
+    screen.user_turn();
+    // As when a typed turn starts just before the repetition arrives.
+    let session = screen.session();
+    screen.app.expect_repetition("r1");
+    screen
+        .app
+        .accept_input(&session, "r1".into(), "check".into());
+    screen.app.deliver_inputs(&session).unwrap();
+    assert_eq!(lock(&screen.fake.state).held.len(), 0);
+    screen.fake.finish();
+    screen.until(|screen| lock(&screen.fake.state).messages.len() == 2);
+    assert_eq!(
+        screen.sent(),
+        [disabled("by hand", TYPED), disabled("check", LOOPED)]
+    );
+}
+
+#[test]
+fn a_repetition_is_not_sent_while_jcode_still_lists_swarm() {
+    let mut screen = LoopScreen::new("");
+    lock(&screen.fake.state).kept_tool = Some("swarm".to_string());
+    screen.line("/loop 1m check");
+    assert!(screen.tick(true));
+    screen.until_idle();
+    screen.tick(true);
+    assert!(!screen.running());
+    assert!(
+        screen
+            .entries()
+            .contains("left the blocked tool swarm enabled")
+    );
+    assert!(screen.stopped().contains("its turn failed"));
+    assert_eq!(screen.sent(), []);
+    // A typed turn may have it.
+    screen.user_turn();
+    assert_eq!(screen.sent(), [disabled("by hand", TYPED)]);
+}
+
+#[test]
+fn a_repetition_that_falls_back_still_runs_without_swarm() {
+    let mut screen = LoopScreen::new("models:\n  fallback: [second]\n");
+    screen.start("/loop 1m check");
+    screen
+        .fake
+        .fail_with("status: 404 Not Found: model_not_found");
+    screen.until(|screen| lock(&screen.fake.state).messages.len() == 2 && screen.fake.holds_turn());
+    let tools: Vec<_> = screen.sent().into_iter().map(|(_, tools)| tools).collect();
+    assert_eq!(tools, [LOOPED, LOOPED]);
+}
+
+#[test]
+fn only_the_child_sessions_of_a_repetition_lose_swarm() {
+    let mut screen = LoopScreen::new("");
+    screen.start("/loop 1m check");
+    let child = screen.subagent();
+    screen.finish_child(child).unwrap();
+    screen.end_repetition();
+    screen.user_turn();
+    screen.tick(false);
+    let child = screen.subagent();
+    screen.finish_child(child).unwrap();
+    let children: Vec<_> = screen
+        .sent()
+        .into_iter()
+        .filter(|(content, _)| content == "explore")
+        .collect();
+    assert_eq!(
+        children,
+        [disabled("explore", LOOPED), disabled("explore", TYPED)]
+    );
+}
+
+#[test]
+fn the_steps_of_a_skill_run_a_repetition_led_to_run_without_swarm() {
+    for (of_loop, tools) in [(true, LOOPED), (false, TYPED)] {
+        let mut screen = LoopScreen::new("");
+        let session = screen.session();
+        screen
+            .app
+            .inner
+            .start_skill_run(&session, "goal", of_loop)
+            .unwrap();
+        screen.until(|screen| screen.fake.holds_turn());
+        assert_eq!(screen.sent()[0].1, tools);
+    }
 }

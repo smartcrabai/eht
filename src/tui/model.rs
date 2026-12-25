@@ -1552,6 +1552,9 @@ impl Model {
             self.shown_names.extend(names);
             list.fill(models);
             self.revision += 1;
+            if let Some(problem) = payload["problem"].as_str() {
+                self.command_diagnostic(problem.to_string());
+            }
             return;
         }
         self.close_list();
@@ -2380,6 +2383,16 @@ mod tests {
         assert!(model.choices.is_none());
         assert_eq!(model.focus, Focus::Input);
         assert_eq!(model.input, "");
+    }
+
+    #[test]
+    fn a_model_list_with_a_problem_is_shown_with_its_reason() {
+        let mut model = with_sessions(&[("a", "idle")]);
+        let mut reply = models(loading(&mut model));
+        reply["problem"] = json!("profiles not listed");
+        model.apply_event("tui.models", &reply);
+        assert_eq!(highlighted(&model), Some("openai-api:gpt-a"));
+        assert_eq!(model.notice.as_deref(), Some("profiles not listed"));
     }
 
     #[test]

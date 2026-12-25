@@ -455,7 +455,9 @@ pub(crate) fn execute(app: &EhtApp, action: Action) -> Result<Option<Frame>> {
         } => {
             // A failure is part of the reply: the list is waiting for it.
             let reply = match app.list_models(&session_id) {
-                Ok(models) => json!({ "request": request, "models": models }),
+                Ok((models, problem)) => {
+                    json!({ "request": request, "models": models, "problem": problem })
+                }
                 Err(error) => json!({ "request": request, "error": format!("{error:#}") }),
             };
             Some(("tui.models".to_string(), reply))

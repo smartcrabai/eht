@@ -600,9 +600,13 @@ recalls the message.
 
 `/model`, `/effort`, `/mode`, `/plan` and `/show` without an argument open a
 list of their arguments; `/show` asks for the category and then the mode. The
-`/model` list holds the models of the logged-in providers and marks the current
-one. If it cannot be loaded, EHT says why and leaves `/model ` in the composer
-for typing a name. `/new`, `/open` and the other commands work as before.
+`/model` list holds the models of the logged-in providers, then the models of
+your own jcode provider profiles, and marks the current one. The latter are the
+`[[providers.<name>.models]]` entries of jcode's user config
+(`$JCODE_HOME/config.toml`, by default `~/.jcode/config.toml`), listed as
+`<name>:<id>`; only the names and ids are read. If that file cannot be read or
+is invalid, the rest of the list is shown with the reason. If the list cannot be
+loaded, EHT says why and leaves `/model ` in the composer for typing a name. `/new`, `/open` and the other commands work as before.
 
 Questions, approvals and permission requests share a non-modal bottom dock
 with `/workflows` and these lists.

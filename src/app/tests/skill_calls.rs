@@ -107,7 +107,7 @@ fn a_call_sends_the_arguments_with_the_body_and_says_what_was_loaded() {
     skills.screen.fake.finish();
     skills.settle();
 
-    assert_eq!(skills.screen.delivered(), ["the last commit"]);
+    assert_eq!(skills.screen.delivered(), ["/review the last commit"]);
     let reminder = skills.reminders()[0].clone().unwrap();
     assert!(reminder.ends_with("Read the diff."), "{reminder}");
     assert!(!reminder.contains("description:"), "{reminder}");
@@ -271,7 +271,10 @@ fn a_call_during_a_turn_waits_in_the_queue_for_a_turn_of_its_own() {
     skills.screen.fake.finish();
     skills.screen.until(|screen| screen.delivered().len() == 3);
     skills.settle();
-    assert_eq!(skills.screen.delivered(), ["hold", "later", "after it"]);
+    assert_eq!(
+        skills.screen.delivered(),
+        ["hold", "/review later", "after it"]
+    );
     let reminders = skills.reminders();
     // `after it` joined the call's turn, or followed it: no body went with it.
     assert_eq!(reminders.iter().filter(|r| r.is_some()).count(), 1);
@@ -342,4 +345,36 @@ fn an_unknown_command_stays_unknown() {
         transcript.contains("Unknown command /nothing"),
         "{transcript}"
     );
+}
+
+/// `--continue` shows the typed line; it is only shown, never run again.
+#[test]
+fn a_restored_call_is_shown_as_typed_and_not_run_again() {
+    let mut skills = Skills::new();
+    skills.list("review", "d", "body");
+    skills.screen.model.apply_event(
+        "history",
+        &json!({"sessionRef": "sdk-session", "events": [
+            ["prompt", {"sessionRef": "sdk-session", "text": "/review the last commit"}],
+        ]}),
+    );
+    skills.screen.sync();
+    assert_eq!(skills.screen.prompts(), ["/review the last commit"]);
+    assert_eq!(skills.screen.model.input, "");
+    assert_eq!(skills.screen.model.pending().count(), 0);
+    assert_eq!(skills.screen.delivered(), Vec::<String>::new());
+}
+
+#[test]
+fn a_skill_name_is_not_a_magic_word() {
+    let mut skills = Skills::new();
+    skills.list("ultracode-notes", "d", "body");
+    skills.call("/ultracode-notes today");
+    skills.settle();
+    assert_eq!(skills.screen.delivered(), ["/ultracode-notes today"]);
+    skills.call("/ultracode-notes ultracode");
+    skills.settle();
+    let sent = skills.screen.delivered().pop().unwrap();
+    assert!(sent.starts_with("The user invoked ultracode."), "{sent}");
+    assert!(sent.ends_with("/ultracode-notes ultracode"), "{sent}");
 }

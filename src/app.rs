@@ -958,24 +958,26 @@ impl Inner {
             .copied()
             .unwrap_or(false);
         let mode = lock(&self.modes).get(&session.id).copied();
-        // `/name args` sends the args; the skill's body goes beside them.
-        let mut skill = None;
-        if matches!(prompt, TurnPrompt::Inputs)
-            && let Some((name, args)) = crate::skills::invocation(&text)
-        {
-            skill = Some(name.to_string());
-            // An empty message would be replaced by jcode's own.
-            if !args.is_empty() {
-                text = args.to_string();
-            }
-        }
+        // A skill call goes as it was typed, so that the history shows it; the
+        // skill's body goes beside it.
+        let call = matches!(prompt, TurnPrompt::Inputs)
+            .then(|| crate::skills::invocation(&text))
+            .flatten()
+            .map(|(name, args)| (name.to_string(), args.to_string()));
         if mode.or(config.modes.default) == Some(DefaultMode::PlanGoal)
             && !lock(&self.skill_runs).contains_key(&session.id)
         {
             plan_mode = true;
             apply_plangoal_transform(&config, &mut session, &mut text);
         }
-        let prompt = expand_ultracode(&text);
+        // The name of a skill is not a Magic Word of the user's.
+        let prompt = match &call {
+            Some((_, args)) if crate::domain::magic_words::find_magic_words(args).is_empty() => {
+                text
+            }
+            _ => expand_ultracode(&text),
+        };
+        let skill = call.map(|(name, _)| name);
 
         let inner = Arc::clone(self);
         let id = session.id.clone();

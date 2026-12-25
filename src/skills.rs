@@ -15,9 +15,9 @@ use serde_json::Value;
 /// The largest SKILL.md body that is sent.
 pub(crate) const MAX_BODY_BYTES: usize = 256 * 1024;
 /// Room for the frontmatter in front of the body.
-const MAX_FRONTMATTER_BYTES: usize = 64 * 1024;
+pub(crate) const MAX_FRONTMATTER_BYTES: usize = 64 * 1024;
 /// Workspace folders that hold a project's skills.
-const PROJECT_DIRS: [&str; 3] = [".jcode/skills", ".agents/skills", ".claude/skills"];
+pub(crate) const PROJECT_DIRS: [&str; 3] = [".jcode/skills", ".agents/skills", ".claude/skills"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -168,6 +168,13 @@ pub(crate) fn claude_user(root: &Path) -> Vec<Skill> {
     found.into_values().collect()
 }
 
+/// The name in the start of a SKILL.md, if jcode could load it and EHT could
+/// call it.
+pub(crate) fn callable_name(head: &str) -> Option<String> {
+    let (name, _) = describe(split_frontmatter(head)?.0)?;
+    is_callable(&name).then_some(name)
+}
+
 /// The body of the SKILL.md at `path`, which is what the model gets.
 pub(crate) fn read_body(path: &Path) -> Result<String> {
     let limit = MAX_BODY_BYTES + MAX_FRONTMATTER_BYTES;
@@ -194,7 +201,7 @@ pub(crate) fn read_body(path: &Path) -> Result<String> {
 pub(crate) fn reminder(skill: &Skill, body: &str) -> String {
     format!(
         "The user called the skill `{name}` as /{name}. Follow the instructions of its \
-         SKILL.md below; the user's message holds the arguments. Files that it mentions are \
+         SKILL.md below; in the user's message, what follows /{name} are the arguments. Files that it mentions are \
          relative to {dir}.\n\n{body}",
         name = skill.name,
         dir = skill.dir().display(),

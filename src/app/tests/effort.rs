@@ -70,6 +70,7 @@ impl Fixture {
                 message: RATE_LIMIT.to_string(),
                 partial: false,
                 tool: false,
+                unaccepted: false,
             });
     }
 

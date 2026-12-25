@@ -147,6 +147,8 @@ pub struct FakeFailure {
     pub partial: bool,
     /// Run a tool before failing.
     pub tool: bool,
+    /// Fail before the message is accepted into the transcript.
+    pub unaccepted: bool,
 }
 
 #[cfg(unix)]
@@ -649,9 +651,12 @@ impl FakeHarness {
                                         .and_then(std::collections::VecDeque::pop_front)
                                 };
                                 if let Some(failure) = failure {
-                                    let mut events = vec![ApiEvent::MessageAccepted {
-                                        session_id: session_id.clone(),
-                                    }];
+                                    let mut events = Vec::new();
+                                    if !failure.unaccepted {
+                                        events.push(ApiEvent::MessageAccepted {
+                                            session_id: session_id.clone(),
+                                        });
+                                    }
                                     if failure.partial {
                                         events.push(ApiEvent::TextDelta {
                                             session_id: session_id.clone(),

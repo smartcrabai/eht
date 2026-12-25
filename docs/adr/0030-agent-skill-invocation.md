@@ -12,9 +12,9 @@ through the SDK it is plain text. EHT lets the user call a skill.
   description, directory). EHT has no scanner of its own, except for
   `~/.claude/skills`, which jcode copies only on its first run. Those skills
   have the lowest precedence and are not added to the model's list.
-- A call sends the arguments as the user message and `SKILL.md` as
-  `system_reminder`. Without arguments the message is `/name`, because jcode
-  turns an empty message with a reminder into an automatic one.
+- A call sends the line as typed, `/name [args]`, as the user message and
+  `SKILL.md` as `system_reminder`. Magic Words are looked for in the arguments
+  only, not in the skill's name.
 - The list is read again right before sending. A name that is gone is not sent,
   nor is a body over 256 KiB. Loading runs nothing, and `allowed-tools` grants
   nothing.
@@ -28,9 +28,12 @@ through the SDK it is plain text. EHT lets the user call a skill.
 
 ## Consequences
 
-- History, and so `--continue` and `--resume`, shows the message that was sent:
-  the arguments without `/name`, or `/name` alone. jcode leaves reminders out of
-  the history, so the body does not show.
+- History, and so `--continue` and `--resume`, shows the call as typed. jcode
+  leaves reminders out of the history, so the body does not show. A restored
+  line is only shown; it runs again only if the user recalls and submits it.
+- A model fallback (ADR-0027) that sends the prompt again sends the reminder
+  with it. Once jcode has accepted the prompt, the transcript holds both, and
+  EHT only asks the model to go on.
 - jcode refuses the list while a turn runs. Completion and `/skills` then show
   the last one.
 - A runtime without `runtime_commands` can list only `~/.claude/skills` and

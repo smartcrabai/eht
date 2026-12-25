@@ -71,6 +71,10 @@ your pre_tool hook "./guard.sh" runs this folder's link to "/usr/bin/true"
 
 To always run your own script, give its absolute path or `~/…`.
 
+Whenever EHT asks, it also names the folder's project [skills](#skills), as in
+`skills (this folder): changelog, review` (at most 50). Skills alone do not ask
+for approval, and adding one does not ask again.
+
 - Only `y` or `yes` opens the folder. Anything else, or a run without a
   terminal, exits without starting anything.
 - The approval is kept in `$XDG_STATE_HOME/eht/trust.json` for this path and
@@ -222,8 +226,10 @@ precedence; the model does not see these on its own.
 - Loading runs nothing, and `allowed-tools` grants nothing.
 - A call made during a turn waits and becomes its own turn. While a turn runs,
   completion and `/skills` show the last list read.
-- `--continue` and `--resume` show the arguments you typed without `/name` (or
-  `/name` if there were none), and never the attached body.
+- `--continue` and `--resume` show the call as you typed it, never the attached
+  body.
+- When eht asks you to [trust a folder](#folder-trust), it also names the
+  folder's project skills. Skills alone do not ask for approval.
 
 This needs a jcode that advertises `runtime_commands`. See
 [ADR-0030](docs/adr/0030-agent-skill-invocation.md).

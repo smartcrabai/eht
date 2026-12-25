@@ -41,6 +41,10 @@ A bare name, an absolute path, a missing file that no link of the workspace
 leads to, and a path such as `../x` that never passes through the workspace are
 not asked about.
 
+- Whenever it asks, the prompt also names the project skills of the folder
+  (`.jcode/skills`, `.agents/skills`, `.claude/skills`; callable names only, at
+  most 50 from at most 200 files). Skills alone ask nothing and are no part of
+  the approval: loading one runs nothing (ADR-0030).
 - The check runs before anything that starts or contacts the runtime, and again
   before every session create or attach and every turn, including child
   sessions, skill-run steps and `/open`.

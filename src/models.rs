@@ -1,4 +1,5 @@
-//! The `/model` list: the runtime's routes, narrowed to logged-in Providers.
+//! The `/model` list: the runtime's routes, narrowed to logged-in Providers,
+//! then the models of the jcode config's provider profiles.
 //!
 //! `JcodeClient::list_models` names no Provider, so the list is built from the
 //! routes of the runtime info. A route's `available` only says that some
@@ -112,14 +113,14 @@ pub fn model_name(spec: &str) -> &str {
 }
 
 #[cfg(not(test))]
-fn jcode_config() -> Option<PathBuf> {
+pub(crate) fn jcode_config() -> Option<PathBuf> {
     Some(crate::auth::jcode_home()?.join("config.toml"))
 }
 
 /// Tests never read the user's home.
 #[cfg(test)]
 #[expect(clippy::unnecessary_wraps, reason = "the shape of the real one")]
-fn jcode_config() -> Option<PathBuf> {
+pub(crate) fn jcode_config() -> Option<PathBuf> {
     Some(crate::dirs::test_state_root().join("jcode-home/config.toml"))
 }
 
@@ -139,6 +140,74 @@ fn has_profile(path: &Path, name: &str) -> bool {
             .ok()
             .and_then(|raw| toml::from_str::<JcodeConfig>(&raw).ok())
             .is_some_and(|config| config.providers.contains_key(name))
+}
+
+/// The `<name>:<id>` models of the `[[providers.<name>.models]]` entries of the
+/// jcode config at `path`, profiles by name and models as written. A missing
+/// file has none. Only names and ids are read, and the reason for a failure is
+/// fixed text: the file can hold API keys, and a TOML error quotes it.
+fn profile_models(path: &Path) -> Result<Vec<Choice>, &'static str> {
+    #[derive(Deserialize)]
+    struct JcodeConfig {
+        #[serde(default)]
+        providers: BTreeMap<String, Profile>,
+    }
+    #[derive(Deserialize)]
+    struct Profile {
+        #[serde(default)]
+        models: Vec<Model>,
+    }
+    #[derive(Deserialize)]
+    struct Model {
+        #[serde(default)]
+        id: String,
+    }
+    const UNREADABLE: &str =
+        "cannot read jcode's config.toml, so its profile models are not listed";
+    const INVALID: &str = "jcode's config.toml is not valid, so its profile models are not listed";
+
+    match std::fs::metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        // Reading a pipe would wait for a writer.
+        Ok(metadata) if metadata.is_file() => {}
+        _ => return Err(UNREADABLE),
+    }
+    let raw = std::fs::read_to_string(path).map_err(|_| UNREADABLE)?;
+    let config: JcodeConfig = toml::from_str(&raw).map_err(|_| INVALID)?;
+    let mut models = Vec::new();
+    for (provider, profile) in config.providers {
+        for Model { id } in profile.models {
+            if !id.is_empty() {
+                models.push(Choice {
+                    value: format!("{provider}:{id}"),
+                    name: id,
+                    provider: provider.clone(),
+                    current: false,
+                });
+            }
+        }
+    }
+    Ok(models)
+}
+
+/// Appends the profile models of the jcode config at `path` that are not listed
+/// yet, marking the Session's `chosen` one. Returns why the file gave none.
+pub(crate) fn add_profile_models(
+    choices: &mut Vec<Choice>,
+    chosen: Option<&str>,
+    path: &Path,
+) -> Option<&'static str> {
+    let models = match profile_models(path) {
+        Ok(models) => models,
+        Err(reason) => return Some(reason),
+    };
+    for mut model in models {
+        if choices.iter().all(|choice| choice.value != model.value) {
+            model.current = chosen == Some(model.value.as_str());
+            choices.push(model);
+        }
+    }
+    None
 }
 
 /// No quotes or backticks: `config::parse_problem` cuts a message at them.
@@ -250,9 +319,13 @@ impl<'de> Deserialize<'de> for ModelSpec {
     }
 }
 
-/// Whether `/model` itself writes `value` for one of these routes.
+/// Whether `/model` itself writes `value`, for one of these routes or for a
+/// profile model.
 pub(crate) fn offers(routes: &[ModelRouteInfo], value: &str) -> bool {
     routes.iter().any(|route| spec(route) == value)
+        || jcode_config()
+            .and_then(|path| profile_models(&path).ok())
+            .is_some_and(|models| models.iter().any(|model| model.value == value))
 }
 
 /// The id `jcode auth status` uses for a route's login, if it has one.
@@ -634,6 +707,111 @@ mod tests {
         std::fs::write(&path, "[providers.my-proxy]\nbroken =").unwrap();
         assert!(!has_profile(&path, "my-proxy"));
         assert!(!has_profile(dir.path(), "my-proxy"));
+    }
+
+    const PROFILES: &str = r#"
+[providers.my-proxy]
+base_url = "https://secret.invalid/v1"
+api_key = "sk-SECRET"
+headers = { authorization = "SECRET" }
+
+[[providers.my-proxy.models]]
+id = "qwen"
+reasoning_effort = "SECRET"
+
+[[providers.my-proxy.models]]
+id = "coder:instruct"
+
+[[providers.my-proxy.models]]
+id = "listed"
+
+[[providers.box.models]]
+id = "llama3:8b"
+
+[providers.no-models]
+"#;
+
+    /// The list with one route on top of the jcode config `toml`.
+    fn with_profiles(toml: &str, chosen: Option<&str>) -> (Vec<Choice>, Option<&'static str>) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        std::fs::write(&path, toml).unwrap();
+        let routes = [route("listed", "Mine", "openai-compatible:my-proxy")];
+        let mut list = choices(&routes, &[], chosen, None, None);
+        let problem = add_profile_models(&mut list, chosen, &path);
+        (list, problem)
+    }
+
+    fn values(list: &[Choice]) -> Vec<&str> {
+        list.iter().map(|choice| choice.value.as_str()).collect()
+    }
+
+    #[test]
+    fn profile_models_follow_the_routes_without_duplicates_or_secrets() {
+        let (list, problem) = with_profiles(PROFILES, Some("my-proxy:qwen"));
+        assert_eq!(problem, None);
+        assert_eq!(
+            values(&list),
+            [
+                "my-proxy:listed",
+                "box:llama3:8b",
+                "my-proxy:qwen",
+                "my-proxy:coder:instruct"
+            ]
+        );
+        assert_eq!(
+            list[2],
+            Choice {
+                value: "my-proxy:qwen".into(),
+                name: "qwen".into(),
+                provider: "my-proxy".into(),
+                current: true,
+            }
+        );
+        assert_eq!(list.iter().filter(|choice| choice.current).count(), 1);
+        assert!(!format!("{list:?}").contains("SECRET"));
+        assert!(!format!("{list:?}").contains("secret"));
+        // A listed value the routes already had stays the one that is marked.
+        let (list, _) = with_profiles(PROFILES, Some("my-proxy:listed"));
+        assert!(list[0].current);
+        assert_eq!(list.iter().filter(|choice| choice.current).count(), 1);
+    }
+
+    #[test]
+    fn a_profile_model_takes_an_effort_suffix() {
+        for choice in with_profiles(PROFILES, None).0 {
+            let typed = format!("{}:low", choice.value);
+            let read = ModelSpec::parse_with(&typed, |name| name == choice.provider);
+            assert_eq!(
+                read.map(|read| (read.model, read.effort)),
+                Ok((choice.value, Some(ReasoningEffort::Low)))
+            );
+        }
+    }
+
+    #[test]
+    fn a_broken_config_keeps_the_routes_and_quotes_nothing() {
+        for toml in [
+            "[providers.my-proxy]\napi_key = \"sk-SECRET",
+            "[providers.my-proxy]\nmodels = \"sk-SECRET\"",
+        ] {
+            let (list, problem) = with_profiles(toml, None);
+            assert_eq!(values(&list), ["my-proxy:listed"]);
+            let problem = problem.unwrap();
+            assert!(problem.contains("not valid"), "{problem}");
+            assert!(!problem.contains("SECRET") && !problem.contains('\n'));
+        }
+    }
+
+    #[test]
+    fn a_missing_config_is_no_problem_but_an_unreadable_one_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut list = Vec::new();
+        let missing = dir.path().join("config.toml");
+        assert_eq!(add_profile_models(&mut list, None, &missing), None);
+        let problem = add_profile_models(&mut list, None, dir.path());
+        assert!(problem.unwrap().contains("cannot read"));
+        assert_eq!(list, Vec::new());
     }
 
     #[test]

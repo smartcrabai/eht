@@ -8,9 +8,30 @@
 - Deadline 60 minutes (at most 24 hours, wall-clock time), at most 3 monitors, 20 notifications an hour and 200 in all each; a flood stops one. `/monitor` lists and stops them, and `/new`, `/open` and quit kill their process groups.
 - Refused while planning and in a `/loop` turn.
 
+## 0.5.0 - 2026-12-25
+
+**Upgrading from 0.4.0:** upgrade, quit every eht and jcode, and run `jcode server stop --force` once (it ends live sessions). Your config files are kept. **Sessions listed by 0.4.0 are not shown until you move their index**, see [State files move out of the workspace](#state-files-move-out-of-the-workspace). A folder that carries commands is now shown to you once before it opens.
+
+### Security
+
+- **eht 0.4.0 and earlier run a folder's commands as soon as you open it, without asking. Upgrade.** Running `eht` in a repository you cloned starts every MCP server in its `.jcode/mcp.json`, `.mcp.json` or `.claude/mcp.json` with your permissions and the jcode daemon's environment, because jcode starts them without approval ([jcode#1176](https://github.com/1jehuang/jcode/issues/1176)). The `hooks.pre_tool`, `hooks.post_tool` and `modes.finish` commands of its `.eht/config.yaml` also run unasked.
+- **A folder's `.eht/config.yaml` could silently turn off the checks in your own config**, in eht 0.4.0 and earlier: `hooks: {pre_tool: []}` removes your `pre_tool` gate. eht now names each such check and asks before it opens the folder, even when the folder has no command: a removed or replaced `pre_tool`, `post_tool` or finish command, a shorter `pre_tool_timeout_ms`, `grilling`, `quint` or `alloy` turned off, and a `plangoal` default replaced by `interactive`. It asks again when your values for them change.
+- **A folder could supply the program that your own hook or finish command runs**, in eht 0.4.0 and earlier: a relative program such as `./guard.sh` in `~/.config/eht/config.yaml` runs with the folder as its current directory. A folder could also ship `./guard.sh` as a link to `/bin/true` and so silence your `pre_tool` gate. eht now asks before the folder chooses the program of a command, yours or the folder's, as a file of its own or a link to any other, and asks again when the target or its content changes.
+- eht now lists these commands and asks before it opens such a folder, and asks again when any of those files changes ([folder trust](README.md#folder-trust)). Run without a terminal, it refuses an unapproved folder.
+- eht now starts `jcode serve` and `jcode api-bridge` in a directory of its own, so the daemon no longer loads the MCP servers of the directory you happened to be in. **After upgrading, quit eht and jcode and run `jcode server stop --force`** (it ends live sessions): a daemon that eht 0.4.0 or earlier started in an untrusted directory keeps that directory's MCP servers. `jcode server reload` is not enough, as it leaves the daemon running when the jcode binary has not changed.
+- A folder whose `.jcode/mcp.json`, `.mcp.json` and `.claude/mcp.json` together name more than 50 MCP servers is now refused before it opens, even if it was approved before.
+
+### State files move out of the workspace
+
+eht no longer creates or writes anything in `<workspace>/.eht`, so opening a repository never pollutes it. The session index, skill-run state and workflow journals now live under `$XDG_STATE_HOME/eht/workspaces/<slug>-<hash8>/` (default `~/.local/state/eht/...`), and saving a workflow from the `/workflows` view writes `~/.config/eht/workflows/`.
+
+- **Breaking: nothing is migrated.** Sessions and runs that eht 0.4.0 stored in `<workspace>/.eht` are not picked up: the workspace starts with a fresh session. The old files stay where they are, and you can delete them yourself. To get the session list back, run `eht <workspace>` once with 0.5.0, quit, and copy `<workspace>/.eht/sessions.json` over the `sessions.json` of that workspace's directory under `$XDG_STATE_HOME/eht/workspaces/` (default `~/.local/state/eht/workspaces/`). This replaces what 0.5.0 listed until then. Do it only for a `.eht` that you wrote yourself.
+- `.eht/config.yaml`, `.eht/workflows/` and `.eht/plugins/` are still read when present — they remain the way to share project settings, workflows and plugins — but eht only reads them and never writes them.
+
 ### `/model`
 
 - The `/model` list now also holds the models of your jcode provider profiles (`[[providers.<name>.models]]` in jcode's user `config.toml`), as `<name>:<id>`. A file that cannot be read or is invalid is reported in one line, and the rest of the list is shown.
+- Workflow agents without a `model` option and without `models.subagent` now run on the Session's `/model`, as `eht_subagent` children already did. Before, they ran on jcode's default model.
 
 ### `/mcp`
 
@@ -24,15 +45,6 @@
 ### Advisor
 
 - A failing `models.advisor` is now said on screen, in one line that names the model spec and the kind of failure: model not available, authentication, rate limit, timeout or other. Before, most failures were silent. It is not repeated until the model or the kind changes, or the advisor has answered in between. The turn goes on as before.
-
-### Security
-
-- **eht 0.4.0 and earlier run a folder's commands as soon as you open it, without asking. Upgrade.** Running `eht` in a repository you cloned starts every MCP server in its `.jcode/mcp.json`, `.mcp.json` or `.claude/mcp.json` with your permissions and the jcode daemon's environment, because jcode starts them without approval ([jcode#1176](https://github.com/1jehuang/jcode/issues/1176)). The `hooks.pre_tool`, `hooks.post_tool` and `modes.finish` commands of its `.eht/config.yaml` also run unasked.
-- **A folder's `.eht/config.yaml` could silently turn off the checks in your own config**, in eht 0.4.0 and earlier: `hooks: {pre_tool: []}` removes your `pre_tool` gate. eht now names each such check and asks before it opens the folder, even when the folder has no command: a removed or replaced `pre_tool`, `post_tool` or finish command, a shorter `pre_tool_timeout_ms`, `grilling`, `quint` or `alloy` turned off, and a `plangoal` default replaced by `interactive`. It asks again when your values for them change.
-- **A folder could supply the program that your own hook or finish command runs**, in eht 0.4.0 and earlier: a relative program such as `./guard.sh` in `~/.config/eht/config.yaml` runs with the folder as its current directory. A folder could also ship `./guard.sh` as a link to `/bin/true` and so silence your `pre_tool` gate. eht now asks before the folder chooses the program of a command, yours or the folder's, as a file of its own or a link to any other, and asks again when the target or its content changes.
-- eht now lists these commands and asks before it opens such a folder, and asks again when any of those files changes ([folder trust](README.md#folder-trust)). Run without a terminal, it refuses an unapproved folder.
-- eht now starts `jcode serve` and `jcode api-bridge` in a directory of its own, so the daemon no longer loads the MCP servers of the directory you happened to be in. **After upgrading, quit eht and jcode and run `jcode server stop --force`** (it ends live sessions): a daemon that eht 0.4.0 or earlier started in an untrusted directory keeps that directory's MCP servers. `jcode server reload` is not enough, as it leaves the daemon running when the jcode binary has not changed.
-- A folder whose `.jcode/mcp.json`, `.mcp.json` and `.claude/mcp.json` together name more than 50 MCP servers is now refused before it opens, even if it was approved before.
 
 ### `/loop`
 
@@ -81,14 +93,13 @@
 - Esc or Ctrl+C cancels a login and leaves the running turn alone.
 - An unknown command is reported without its arguments and, if it has any, not kept in history, so a key after a mistyped `/login` does not stay on screen.
 
+### Known limitations
+
+- Folder approval covers command lines, not what the scripts they run do afterwards. A command such as `sh ./guard.sh`, and a program found through a relative `PATH` entry, are not asked about.
+- jcode still starts project MCP servers without approval ([jcode#1176](https://github.com/1jehuang/jcode/issues/1176)); eht gates the folder instead, so plain `jcode` is not protected.
+- `/mcp add` refuses literal secrets in secret-named `--env` and `--header` only. A secret inside command arguments or a URL is written as typed and only masked on the confirmation.
+
 ## 0.4.0 - 2026-12-24
-
-### State files move out of the workspace
-
-eht no longer creates or writes anything in `<workspace>/.eht`, so opening a repository never pollutes it. The session index, skill-run state and workflow journals now live under `$XDG_STATE_HOME/eht/workspaces/<slug>-<hash8>/` (default `~/.local/state/eht/...`), and saving a workflow from the `/workflows` view writes `~/.config/eht/workflows/`.
-
-- **Breaking: nothing is migrated.** Sessions and runs stored in an existing `.eht` directory are not picked up; the workspace starts with one fresh session. You can delete old `.eht` directories yourself.
-- `.eht/config.yaml`, `.eht/workflows/` and `.eht/plugins/` are still read when present — they remain the way to share project settings, workflows and plugins — but eht only reads them and never writes them.
 
 ### Model fallback
 

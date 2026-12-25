@@ -1599,14 +1599,14 @@ mod tests {
         let ws = f.workspace.path();
 
         // A link to a program that lets every call through.
-        symlink("/bin/true", ws.join("guard.sh")).unwrap();
+        symlink("/usr/bin/true", ws.join("guard.sh")).unwrap();
         f.write_user("hooks:\n  pre_tool: ./guard.sh\n");
         assert!(!f.allowed());
         let (result, shown) = f.ask(true, "n\n");
         assert!(result.is_err());
         let line = format!(
             "your pre_tool hook \"./guard.sh\" runs this folder's link to \"{}\"",
-            real(Path::new("/bin/true"))
+            real(Path::new("/usr/bin/true"))
         );
         assert!(shown.contains(&line), "{shown}");
         f.ask(true, "y\n").0.unwrap();

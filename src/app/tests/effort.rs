@@ -313,6 +313,33 @@ fn a_workflow_agent_takes_the_effort_of_the_spec_it_names() {
 }
 
 #[test]
+fn children_without_a_model_of_their_own_run_on_the_chosen_one() {
+    let f = fixture("");
+    let config = f.app.inner.load_config(f.workspace.path()).unwrap();
+    let run = crate::workflow::WorkflowRun::new(
+        "run".into(),
+        "t".into(),
+        String::new(),
+        json!({}),
+        f.workspace.path().to_path_buf(),
+        f.session.id.clone(),
+    );
+    let context = f
+        .app
+        .inner
+        .workflow_context(&run, f.workspace.path(), &f.session.id, &config);
+    // Chosen after the run started, and then changed.
+    for chosen in ["chosen", "other"] {
+        f.model(chosen);
+        let before = lock(&f.fake.state).messages.len();
+        (context.run_agent)("task", None, Duration::from_secs(30), &|| false, &|_| {}).unwrap();
+        f.app.inner.run_subagent_task(&f.session.id, "t").unwrap();
+        assert_eq!(f.messages_after(before), [on(chosen, ""), on(chosen, "")]);
+    }
+    f.app.shutdown();
+}
+
+#[test]
 fn the_advisor_takes_its_specs_effort() {
     let f = fixture("models:\n  advisor: v:xhigh\n  reasoning_effort: low\n");
     let before = lock(&f.fake.state).messages.len();

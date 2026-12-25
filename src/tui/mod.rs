@@ -13,7 +13,8 @@ mod login_tests;
 pub mod model;
 pub mod view;
 
-use std::io::{self, Write};
+use std::io::{self, BufRead as _, Write};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
@@ -21,18 +22,23 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use base64::prelude::{BASE64_STANDARD, Engine as _};
 use ratatui::DefaultTerminal;
+use ratatui::crossterm::cursor::Show;
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
     Event, KeyboardEnhancementFlags, MouseEventKind, PopKeyboardEnhancementFlags,
     PushKeyboardEnhancementFlags,
 };
 use ratatui::crossterm::execute;
+use ratatui::crossterm::terminal::{
+    EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode,
+};
 use serde_json::{Value, json};
 
 use crate::app::{EhtApp, EventSink};
+use crate::mcp;
 use crate::types::ReasoningEffort;
 use auth_worker::AuthWorkers;
-use model::{Action, Model};
+use model::{Action, McpAction, Model};
 
 /// Whether `terminal-browser` is on `PATH`; checked once.
 fn browser_available() -> bool {
@@ -281,8 +287,13 @@ fn event_loop(
             }
             wait = Duration::ZERO;
             let (action, changed) = handle_event(model, event::read()?);
-            if let Some(action) = action {
-                route(app, tx, auth, action);
+            match action {
+                Some(Action::Mcp(McpAction::Login { workspace, name })) => {
+                    login_to_mcp_server(terminal, app, model, &workspace, &name)?;
+                    dirty = true;
+                }
+                Some(action) => route(app, tx, auth, action),
+                None => {}
             }
             dirty |= changed;
             if let Some(text) = model.clipboard.take() {
@@ -516,6 +527,7 @@ pub(crate) fn execute(app: &EhtApp, action: Action) -> Result<Option<Frame>> {
             };
             Some(("tui.loop".to_string(), reply))
         }
+        Action::Mcp(action) => execute_mcp(app, &mcp::Environment::current(), action),
         // `route` hands these to the login workers instead.
         Action::Auth(_) => None,
         Action::SetMode { session_id, mode } => {
@@ -547,6 +559,122 @@ pub(crate) fn execute(app: &EhtApp, action: Action) -> Result<Option<Frame>> {
             notice(format!("Saved {}", path.display()))
         }
     })
+}
+
+fn execute_mcp(app: &EhtApp, env: &mcp::Environment, action: McpAction) -> Option<Frame> {
+    let output = |session_id: Option<String>, text: Result<String>| {
+        let text = text.unwrap_or_else(|error| format!("{error:#}"));
+        let payload = json!({ "sessionId": session_id, "text": text });
+        Some(("tui.mcp.output".to_string(), payload))
+    };
+    match action {
+        McpAction::Overview {
+            session_id,
+            workspace,
+            request,
+            print,
+        } => {
+            // A failure is part of the reply: the list is waiting for it.
+            let reply = match app.mcp_overview(env, Path::new(&workspace), session_id.as_deref()) {
+                Ok(overview) => json!({ "overview": overview }),
+                Err(error) => json!({ "error": format!("{error:#}") }),
+            };
+            let mut reply = reply;
+            reply["workspace"] = json!(workspace);
+            reply["sessionId"] = json!(session_id);
+            reply["request"] = json!(request);
+            reply["print"] = json!(print);
+            Some(("tui.mcp".to_string(), reply))
+        }
+        McpAction::Names { workspace } => {
+            // Completion only: a failure shows when the command runs.
+            let overview = app.mcp_overview(env, Path::new(&workspace), None).ok()?;
+            let reply = json!({ "workspace": workspace, "overview": overview });
+            Some(("tui.mcp".to_string(), reply))
+        }
+        McpAction::Test {
+            session_id,
+            workspace,
+            name,
+        } => output(session_id, app.mcp_test(env, Path::new(&workspace), &name)),
+        McpAction::Logout {
+            session_id,
+            workspace,
+            name,
+        } => output(
+            session_id,
+            app.mcp_logout(env, Path::new(&workspace), &name),
+        ),
+        // The event loop runs it: it needs the terminal.
+        McpAction::Login { .. } => None,
+    }
+}
+
+/// `/mcp login`: jcode runs the OAuth flow on the terminal itself, so the UI
+/// steps aside until it is done. Turns go on; their events wait.
+fn login_to_mcp_server(
+    terminal: &mut DefaultTerminal,
+    app: &EhtApp,
+    model: &mut Model,
+    workspace: &str,
+    name: &str,
+) -> Result<()> {
+    let command = app.mcp_login_command(&mcp::Environment::current(), Path::new(workspace), name);
+    let mut command = match command {
+        Ok(command) => command,
+        Err(error) => {
+            model.command_diagnostic(format!("{error:#}"));
+            return Ok(());
+        }
+    };
+    let mut out = io::stdout();
+    leave_modes(&mut out)?;
+    execute!(out, LeaveAlternateScreen, Show)?;
+    disable_raw_mode()?;
+    writeln!(
+        out,
+        "EHT is paused while jcode signs in. Ctrl+C cancels the login.\n"
+    )?;
+    let status = run_interruptible(&mut command);
+    write!(out, "\nPress Enter to return to EHT ")?;
+    out.flush()?;
+    let _ = io::stdin().lock().read_line(&mut String::new());
+    enable_raw_mode()?;
+    execute!(out, EnterAlternateScreen)?;
+    if let Err(error) = enter_modes(&mut out) {
+        tracing::warn!(%error, "could not set the terminal modes");
+    }
+    terminal.clear()?;
+    match status {
+        Ok(status) if status.success() => model.notice = Some("MCP login finished".to_string()),
+        Ok(_) => model.command_diagnostic("MCP login did not finish".to_string()),
+        Err(error) => model.command_diagnostic(format!("could not run jcode: {error}")),
+    }
+    Ok(())
+}
+
+/// Run `command` so that Ctrl+C on the terminal stops it and not EHT. A caught
+/// signal, unlike an ignored one, is back to its default in the child.
+#[cfg(unix)]
+fn run_interruptible(command: &mut std::process::Command) -> io::Result<std::process::ExitStatus> {
+    extern "C" fn keep_running(_: libc::c_int) {}
+    let handler = keep_running as extern "C" fn(libc::c_int) as libc::sighandler_t;
+    // SAFETY: the handler does nothing, and the old ones are put back.
+    let previous = [libc::SIGINT, libc::SIGQUIT]
+        .map(|signal| (signal, unsafe { libc::signal(signal, handler) }));
+    let status = command.status();
+    for (signal, handler) in previous {
+        // SAFETY: `handler` is what `signal` returned for this signal.
+        unsafe {
+            libc::signal(signal, handler);
+        }
+    }
+    status
+}
+
+#[cfg(not(unix))]
+fn run_interruptible(command: &mut std::process::Command) -> io::Result<std::process::ExitStatus> {
+    command.status()
 }
 
 #[cfg(test)]

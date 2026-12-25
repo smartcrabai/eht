@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### `/mcp`
+
+- `/mcp` lists the MCP servers jcode runs: name, scope (`user`, `project`, `claude`), transport, on/off and status, with the entry that wins when a name is configured twice. Enter on a server offers `test`, and `login`/`logout` for a remote one ([MCP servers](README.md#mcp-servers)).
+- `/mcp list` prints the table; `/mcp test|login|logout <name>` run directly; `/` completion offers the subcommands and server names.
+- A config file that is not valid, which jcode skips without a word, is listed as `broken: <path>`. A failed remote server shows `/mcp login <name>`.
+- Browsing only: `add`, `remove`, `enable` and `disable` are not in this version.
+
 ### Advisor
 
 - A failing `models.advisor` is now said on screen, in one line that names the model spec and the kind of failure: model not available, authentication, rate limit, timeout or other. Before, most failures were silent. It is not repeated until the model or the kind changes, or the advisor has answered in between. The turn goes on as before.
@@ -13,6 +20,7 @@
 - **A folder could supply the program that your own hook or finish command runs**, in eht 0.4.0 and earlier: a relative program such as `./guard.sh` in `~/.config/eht/config.yaml` runs with the folder as its current directory. A folder could also ship `./guard.sh` as a link to `/bin/true` and so silence your `pre_tool` gate. eht now asks before the folder chooses the program of a command, yours or the folder's, as a file of its own or a link to any other, and asks again when the target or its content changes.
 - eht now lists these commands and asks before it opens such a folder, and asks again when any of those files changes ([folder trust](README.md#folder-trust)). Run without a terminal, it refuses an unapproved folder.
 - eht now starts `jcode serve` and `jcode api-bridge` in a directory of its own, so the daemon no longer loads the MCP servers of the directory you happened to be in. **After upgrading, quit eht and jcode and run `jcode server stop --force`** (it ends live sessions): a daemon that eht 0.4.0 or earlier started in an untrusted directory keeps that directory's MCP servers. `jcode server reload` is not enough, as it leaves the daemon running when the jcode binary has not changed.
+- A folder whose `.jcode/mcp.json`, `.mcp.json` and `.claude/mcp.json` together name more than 50 MCP servers is now refused before it opens, even if it was approved before.
 
 ### `/loop`
 

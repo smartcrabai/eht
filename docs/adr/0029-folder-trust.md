@@ -71,6 +71,9 @@ not asked about.
   name. A file that cannot be read or exceeds 1 MiB refuses the folder. A file
   that does not parse is reported as holding nothing; the parser accepts at
   least what jcode 1.11.7 accepts.
+- A folder whose MCP files together name more than 50 servers is refused, like a
+  file over 1 MiB: jcode would start them all, and nobody checks a prompt that
+  long. A name in two files counts once.
 - The daemon loads the MCP config of its own start directory for all sessions,
   so EHT starts `jcode serve` and `jcode api-bridge` itself, in
   `<state_root>/runtime-cwd`, instead of through the SDK's `ensure_runtime`.

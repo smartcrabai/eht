@@ -68,6 +68,11 @@ pub struct FakeHarnessState {
     pub message_sessions: Vec<String>,
     /// Reasoning efforts set, in order; a blank one clears.
     pub efforts_set: Vec<String>,
+    /// Tools listed beside the built-in ones, as MCP servers add them.
+    pub mcp_tools: Vec<String>,
+    /// The failed servers that `mcp_ready` names after an attach; `None` sends
+    /// no event.
+    pub mcp_failed: Option<Vec<String>>,
     /// Test hook: refuse to clear the reasoning effort.
     pub refuse_effort_clear: bool,
     /// How the next messages on a model fail, by model.
@@ -326,6 +331,7 @@ impl FakeHarness {
                     }
                 }
             }
+            tools.extend(state.mcp_tools.iter().map(|name| tool(name)));
             tools
         }
 
@@ -380,6 +386,7 @@ impl FakeHarness {
                                         "session_tools",
                                         "session_tool_policy",
                                         "soft_interrupt_ids",
+                                        "mcp_ready",
                                     ]
                                     .into_iter()
                                     .filter(|name| {
@@ -462,8 +469,22 @@ impl FakeHarness {
                                         session: info(&session_id),
                                     }
                                 };
+                                let failed = state.mcp_failed.clone();
                                 drop(state);
+                                let attached_now = matches!(answer, ApiEvent::Attached { .. });
                                 reply(&mut *lock(&writer), frame.id, answer);
+                                if let Some(failed_servers) = failed.filter(|_| attached_now) {
+                                    let ready = ApiEvent::McpReady {
+                                        session_id,
+                                        tool_count: 0,
+                                        failed_servers,
+                                    };
+                                    api::write_frame(
+                                        &mut *lock(&writer),
+                                        &ServerFrame::event(ready),
+                                    )
+                                    .unwrap();
+                                }
                             }
                             ApiRequest::ListSessions { .. } => {
                                 let sessions = lock(&server_state)

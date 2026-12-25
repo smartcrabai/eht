@@ -48,6 +48,8 @@ or `.claude/mcp.json`, which jcode starts without asking
 finish commands in `.eht/config.yaml`. Before EHT opens a folder that has any,
 it lists each command or URL, the file it comes from, the names of its env
 variables and headers, and the `${VAR}`s it reads, then asks `[y/N]`.
+A folder whose three MCP files name more than 50 servers is refused without
+asking; a name in two files counts once.
 
 It also asks when the folder's `.eht/config.yaml` turns off a check of your own
 config, even if the folder has no command, and names each one:
@@ -234,6 +236,55 @@ precedence; the model does not see these on its own.
 
 This needs a jcode that advertises `runtime_commands`. See
 [ADR-0030](docs/adr/0030-agent-skill-invocation.md).
+
+## MCP servers
+
+`/mcp` lists the MCP servers jcode runs, one row per configured entry:
+
+```
+NAME     SCOPE    TYPE   ON   STATUS
+archive  user     stdio  off  off
+docs     project  stdio  on   connected · 4 tools · wins (project)
+docs     user     stdio  on   overridden
+notes    user     stdio  on   connected · 3 tools
+tracker  claude   http   on   failed
+```
+
+| Command | Does |
+|---|---|
+| `/mcp` | The list. Type to filter; Enter on a server offers its actions. |
+| `/mcp list` | Prints the table into the chat. |
+| `/mcp test <name>` | `jcode mcp test`: starts the server, lists its tools, stops it. |
+| `/mcp login <name>` | `jcode mcp login`, for an `http` or `sse` server. |
+| `/mcp logout <name>` | `jcode mcp logout`: forgets the stored login. |
+
+- **Scope**: `user` is `~/.jcode/mcp.json`; `project` is `.jcode/mcp.json`,
+  `.mcp.json` or `.claude/mcp.json` in the workspace; `claude` is Claude Code's
+  `~/.claude.json` or `~/.claude/mcp.json`. When a name is in several, the row
+  jcode uses says where it `wins` from and the others say `overridden`.
+- **Broken files**: jcode skips a config file that is not valid without a word.
+  The list and `/mcp list` name it as `broken: <path>`.
+- **Status**: on/off and the transport come from `jcode mcp list --json`, which
+  connects to nothing. To learn which servers failed, EHT attaches to the current
+  Session, which makes jcode load its MCP servers as any attachment does. Tool
+  counts come from the Session's tool list where jcode puts MCP tools in it
+  (Claude models, or `tools.mcp_tools = "eager"`), else from the tool cache jcode
+  keeps (`mcp-schema-cache.json`). `status not reported` means jcode said neither,
+  as while a turn is running and its tool list has no MCP tools. A failed
+  `http` or `sse` server shows `/mcp login <name>`, the usual fix.
+- **Login** takes over the terminal until jcode is done, so the OAuth flow looks
+  as it does in `jcode mcp login`; Ctrl+C cancels it. Turns go on meanwhile and
+  EHT shows their output when you return.
+- EHT shows no `env` or header value: it masks the configured ones, and anything
+  shaped like a key or token, in what `test` and `logout` print. `login` writes to
+  your terminal directly, unmasked.
+- Like a session, `/mcp` runs nothing in a folder you have not
+  [trusted](#folder-trust).
+- EHT only reads the config. It registers no server of its own
+  ([ADR-0015](docs/adr/0015-jcode-sdk.md)), and adding, removing, enabling and
+  disabling servers is not in this version.
+
+This needs a jcode that has `jcode mcp list --json` (tried with 1.10.1).
 
 ## Loop
 

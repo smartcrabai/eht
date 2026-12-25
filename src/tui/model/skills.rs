@@ -51,7 +51,7 @@ impl Model {
                     && !login::is_command(&skill.name)
             })
             .map(|skill| Suggestion {
-                prefix: '/',
+                prefix: "/",
                 word: &skill.name,
                 arguments: "",
                 description: &skill.description,

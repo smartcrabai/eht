@@ -108,8 +108,10 @@ fn creating_a_session_is_refused() {
     // With no Session to hold it, the whole error is still on the screen.
     let mut model = crate::tui::model::Model::new("/w".into(), VisibilitySettings::default());
     model.command_diagnostic(format!("{error:#}"));
-    let screen = screen_rows(&render_turn(&model, 60, 24)).concat();
-    assert!(screen.contains("unknown field `oops`"), "{screen}");
+    // The path in front of it differs by OS, so the phrase may wrap anywhere.
+    let mut screen = screen_rows(&render_turn(&model, 60, 24)).concat();
+    screen.retain(|c| !c.is_whitespace());
+    assert!(screen.contains("unknownfield`oops`"), "{screen}");
     f.app.shutdown();
 }
 

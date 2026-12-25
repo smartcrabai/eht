@@ -1,13 +1,14 @@
 //! Folder trust (ADR-0029). jcode starts the MCP servers of a session's working
 //! directory without asking, and EHT runs the hook and finish commands of
 //! `.eht/config.yaml`, which can also turn off checks of the user's own config.
+//! It can also choose the program that such a command names by a relative path.
 //! A folder that does any of this is opened only after the user approved exactly
-//! this content and exactly what it turns off.
+//! this content, exactly what it turns off and exactly those programs.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::io::{self, BufRead, IsTerminal as _, Read as _, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -24,20 +25,25 @@ const MCP_FILES: [&str; 3] = [".jcode/mcp.json", ".mcp.json", ".claude/mcp.json"
 const CONFIG_FILE: &str = ".eht/config.yaml";
 const RECORD_FILE: &str = "trust.json";
 const MAX_FILE_BYTES: u64 = 1 << 20;
+/// A folder's link can lead to a file without a real end, such as one in `/proc`.
+const MAX_PROGRAM_BYTES: u64 = 1 << 30;
 
 /// One reading of a folder's gated files and of the user config.
 pub struct Folder {
     /// As EHT and jcode use it.
     path: PathBuf,
-    /// SHA-256 of the gated files.
+    /// SHA-256 of the gated files and of the files the folder's own commands run.
     digest: String,
     /// What an approval records: `digest`, followed by a hash of the user's
-    /// protections that the folder turns off, if any.
+    /// protections that the folder turns off and of its files that the user's
+    /// commands run, if any.
     approval: String,
     /// What would run, ready for the terminal. Empty when nothing would.
     entries: Vec<String>,
     /// The user's protections that the folder turns off, ready for the terminal.
     weakened: Vec<String>,
+    /// The commands whose program is a file of the folder, ready for the terminal.
+    files: Vec<String>,
     /// Files that hold no server because they do not parse.
     warnings: Vec<String>,
     /// The user config under the folder's own one, both from the very reading
@@ -47,8 +53,12 @@ pub struct Folder {
     user_invalid: bool,
 }
 
-/// `None` when there is no such file.
-fn read_gated(path: &Path) -> Result<Option<Vec<u8>>> {
+fn refusal(path: &Path) -> String {
+    format!("cannot open the folder: reading {}", printable_path(path))
+}
+
+/// A regular file; `None` when there is no such file.
+fn open_gated(path: &Path) -> Result<Option<std::fs::File>> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     // Opening a pipe must not wait for a writer.
@@ -57,7 +67,7 @@ fn read_gated(path: &Path) -> Result<Option<Vec<u8>>> {
         use std::os::unix::fs::OpenOptionsExt as _;
         options.custom_flags(libc::O_NONBLOCK);
     }
-    let refuse = || format!("cannot open the folder: reading {}", printable_path(path));
+    let refuse = || refusal(path);
     let file = match options.open(path) {
         Ok(file) => file,
         Err(error)
@@ -73,6 +83,15 @@ fn read_gated(path: &Path) -> Result<Option<Vec<u8>>> {
     if !file.metadata().with_context(refuse)?.is_file() {
         bail!("{}: not a regular file", refuse());
     }
+    Ok(Some(file))
+}
+
+/// `None` when there is no such file.
+fn read_gated(path: &Path) -> Result<Option<Vec<u8>>> {
+    let refuse = || refusal(path);
+    let Some(file) = open_gated(path)? else {
+        return Ok(None);
+    };
     let mut bytes = Vec::new();
     file.take(MAX_FILE_BYTES + 1)
         .read_to_end(&mut bytes)
@@ -81,6 +100,163 @@ fn read_gated(path: &Path) -> Result<Option<Vec<u8>>> {
         bail!("{}: larger than 1 MiB", refuse());
     }
     Ok(Some(bytes))
+}
+
+fn absorb(hash: &mut Sha256, parts: &[&[u8]]) {
+    for part in parts {
+        hash.update((part.len() as u64).to_le_bytes());
+        hash.update(part);
+    }
+}
+
+/// What the folder has a say in on the way from `root` to `program`.
+struct Walk {
+    /// An entry of `root` was looked up.
+    through: bool,
+    /// One of those entries was a symlink.
+    link: bool,
+    /// Where the walk ends, whether or not anything is there.
+    end: PathBuf,
+}
+
+/// Follows `program` from the canonical directory `root` one entry at a time, as
+/// the system does, since the resolved path alone does not tell which links led
+/// there.
+fn walk(root: &Path, program: &str) -> Walk {
+    let parts = |path: &Path| -> VecDeque<PathBuf> {
+        path.components()
+            .map(|part| PathBuf::from(part.as_os_str()))
+            .collect()
+    };
+    let mut rest = parts(Path::new(program));
+    let (mut through, mut link, mut links) = (false, false, 0);
+    let mut end = root.to_path_buf();
+    while let Some(part) = rest.pop_front() {
+        match part.components().next() {
+            Some(Component::CurDir) | None => {}
+            Some(Component::ParentDir) => {
+                end.pop();
+            }
+            Some(Component::RootDir | Component::Prefix(_)) => end.push(part),
+            Some(Component::Normal(_)) => {
+                let ours = end.starts_with(root);
+                through |= ours;
+                let next = end.join(&part);
+                match std::fs::read_link(&next) {
+                    // The system gives up after a number of links, too.
+                    Ok(target) if links < 40 => {
+                        links += 1;
+                        link |= ours;
+                        let mut target = parts(&target);
+                        target.append(&mut rest);
+                        rest = target;
+                    }
+                    _ => end = next,
+                }
+            }
+        }
+    }
+    Walk { through, link, end }
+}
+
+/// `None` when `target` is not a regular file, which is not opened.
+fn content_hash(target: &Path) -> Result<Option<[u8; 32]>> {
+    if !target.is_file() {
+        return Ok(None);
+    }
+    let Some(file) = open_gated(target)? else {
+        return Ok(None);
+    };
+    let mut file = file.take(MAX_PROGRAM_BYTES + 1);
+    let mut content = Sha256::new();
+    let mut chunk = vec![0; 1 << 16];
+    loop {
+        let read = file.read(&mut chunk).with_context(|| refusal(target))?;
+        if read == 0 {
+            break;
+        }
+        content.update(&chunk[..read]);
+    }
+    if file.limit() == 0 {
+        bail!("{}: larger than 1 GiB", refusal(target));
+    }
+    Ok(Some(content.finalize().into()))
+}
+
+/// A program that the folder chooses.
+struct FolderProgram {
+    /// As the command line spells it.
+    program: String,
+    /// Where it leads, when a link of the folder is on the way.
+    link: Option<PathBuf>,
+    /// Whether there is a file to run.
+    file: bool,
+}
+
+/// When the program of `line` is a relative path through `root`, the canonical
+/// workspace, hashes where it leads and what that holds. A command runs with the
+/// workspace as its current directory, so the folder chooses what such a path
+/// means: its own file, or with a link of its own any other one, or none.
+fn folder_program(
+    root: &Path,
+    key: &str,
+    line: &str,
+    hash: &mut Sha256,
+) -> Result<Option<FolderProgram>> {
+    let Some(program) = crate::hooks::parse_command(line)
+        .ok()
+        .and_then(|words| words.into_iter().next())
+        // A bare name is looked up in PATH.
+        .filter(|program| {
+            program.contains(std::path::is_separator) && Path::new(program).is_relative()
+        })
+    else {
+        return Ok(None);
+    };
+    let walk = walk(root, &program);
+    if !walk.through {
+        return Ok(None);
+    }
+    let target = std::fs::canonicalize(root.join(&program)).unwrap_or(walk.end);
+    let content = content_hash(&target)?;
+    // Without a link the folder only says whether its file is there.
+    if !walk.link && content.is_none() {
+        return Ok(None);
+    }
+    absorb(
+        hash,
+        &[
+            key.as_bytes(),
+            line.as_bytes(),
+            target.as_os_str().as_encoded_bytes(),
+            content.as_ref().map_or(&[][..], |content| content),
+        ],
+    );
+    Ok(Some(FolderProgram {
+        program,
+        link: walk.link.then_some(target),
+        file: content.is_some(),
+    }))
+}
+
+fn program_line(owner: &str, label: &str, found: &FolderProgram) -> String {
+    let shown = |text: &str| quoted(&mask_words(&[text]).concat());
+    let runs = match &found.link {
+        None => "file".to_string(),
+        Some(target) => format!(
+            "link to {}{}",
+            shown(&target.to_string_lossy()),
+            if found.file {
+                ""
+            } else {
+                ", which is not a file"
+            }
+        ),
+    };
+    format!(
+        "{owner} {label} {} runs this folder's {runs}",
+        shown(&found.program)
+    )
 }
 
 /// Reads the gated files of `workspace` and the user config in `user_dir` once.
@@ -120,6 +296,20 @@ pub fn inspect(user_dir: Option<&Path>, workspace: &Path) -> Result<Folder> {
             ));
         }
     }
+    let root = std::fs::canonicalize(&path).ok();
+    let own = config
+        .as_ref()
+        .map_or_else(|_| command_lines(&Config::default()), command_lines);
+    let mut own_files = Vec::new();
+    if let Some(root) = &root {
+        for (key, label, lines) in &own {
+            for line in lines {
+                if let Some(found) = folder_program(root, key, line, &mut hash)? {
+                    own_files.push(program_line("this folder's", label, &found));
+                }
+            }
+        }
+    }
     let digest = hex(&hash.finalize());
     let user = config::load_user(user_dir);
     let user_invalid = user.is_err();
@@ -130,17 +320,30 @@ pub fn inspect(user_dir: Option<&Path>, workspace: &Path) -> Result<Folder> {
         off = weakened(&user, &merged);
         Ok(merged)
     });
-    let approval = if off.lines.is_empty() {
+    let mut files = Vec::new();
+    if let (Some(root), Ok(merged)) = (&root, &config) {
+        // What runs and is not the folder's line is the user's.
+        for ((key, label, lines), (.., folders)) in command_lines(merged).iter().zip(&own) {
+            for line in lines.iter().filter(|line| !folders.contains(line)) {
+                if let Some(found) = folder_program(root, key, line, &mut off.hash)? {
+                    files.push(program_line("your", label, &found));
+                }
+            }
+        }
+    }
+    let approval = if off.lines.is_empty() && files.is_empty() {
         digest.clone()
     } else {
         format!("{digest}:{}", hex(&off.hash.finalize()))
     };
+    files.append(&mut own_files);
     Ok(Folder {
         path,
         digest,
         approval,
         entries,
         weakened: off.lines,
+        files,
         warnings,
         config,
         user_invalid,
@@ -151,8 +354,8 @@ pub fn inspect(user_dir: Option<&Path>, workspace: &Path) -> Result<Folder> {
 ///
 /// # Errors
 ///
-/// As [`inspect`], and when the folder has commands, or turns off protections of
-/// the user config, that are not approved.
+/// As [`inspect`], and when the folder has commands, turns off protections of
+/// the user config, or holds files that commands run, that are not approved.
 pub fn require(state_root: &Path, user_dir: Option<&Path>, workspace: &Path) -> Result<()> {
     checked(state_root, user_dir, workspace).map(drop)
 }
@@ -174,10 +377,12 @@ fn checked(state_root: &Path, user_dir: Option<&Path>, workspace: &Path) -> Resu
     let folder = inspect(user_dir, workspace)?;
     if folder.needs_approval() && !is_approved(state_root, &folder) {
         let path = printable_path(&folder.path);
-        let what = if folder.weakened.is_empty() {
+        let what = if !folder.weakened.is_empty() {
+            "turns off protections of your config"
+        } else if !folder.entries.is_empty() {
             "has commands"
         } else {
-            "turns off protections of your config"
+            "holds files that your commands run"
         };
         bail!(
             "{path} {what} that you have not approved, or they changed. Quit eht and run \
@@ -188,7 +393,8 @@ fn checked(state_root: &Path, user_dir: Option<&Path>, workspace: &Path) -> Resu
 }
 
 /// The check before EHT starts: asks on the terminal when `workspace` has
-/// commands, or turns off protections of the user config, that are not approved.
+/// commands, turns off protections of the user config, or holds files that
+/// commands run, that are not approved.
 ///
 /// # Errors
 ///
@@ -243,10 +449,19 @@ fn confirm(
         }
         writeln!(out, "\nContinue only if you accept this.")?;
     }
-    let what = if folder.entries.is_empty() {
+    if !folder.files.is_empty() {
+        writeln!(out, "eht: {path} holds files that commands run:\n")?;
+        for line in &folder.files {
+            writeln!(out, "  {line}")?;
+        }
+        writeln!(out, "\nContinue only if you trust these files.")?;
+    }
+    let what = if !folder.entries.is_empty() {
+        "commands"
+    } else if !folder.weakened.is_empty() {
         "changes"
     } else {
-        "commands"
+        "files"
     };
     if !interactive {
         bail!("not opening {path}: run eht in a terminal to review its {what}");
@@ -339,7 +554,7 @@ pub(crate) fn trust_with_user_for_tests(user_dir: Option<&Path>, workspace: &Pat
 
 impl Folder {
     fn needs_approval(&self) -> bool {
-        !self.entries.is_empty() || !self.weakened.is_empty()
+        !self.entries.is_empty() || !self.weakened.is_empty() || !self.files.is_empty()
     }
 }
 
@@ -352,10 +567,7 @@ struct Weakened {
 
 impl Weakened {
     fn add(&mut self, key: &str, value: &str, line: String) {
-        for part in [key, value] {
-            self.hash.update((part.len() as u64).to_le_bytes());
-            self.hash.update(part);
-        }
+        absorb(&mut self.hash, &[key.as_bytes(), value.as_bytes()]);
         self.lines.push(line);
     }
 }
@@ -363,27 +575,9 @@ impl Weakened {
 /// The checks that `user` turns on and `merged` turns off or replaces.
 fn weakened(user: &Config, merged: &Config) -> Weakened {
     let mut off = Weakened::default();
-    let commands = [
-        (
-            "hooks.pre_tool",
-            "pre_tool hook",
-            user.hooks.pre_tool.lines(),
-            merged.hooks.pre_tool.lines(),
-        ),
-        (
-            "hooks.post_tool",
-            "post_tool hook",
-            user.hooks.post_tool.lines(),
-            merged.hooks.post_tool.lines(),
-        ),
-        (
-            "modes.finish",
-            "finish command",
-            user.modes.finish.clone().unwrap_or_default(),
-            merged.modes.finish.clone().unwrap_or_default(),
-        ),
-    ];
-    for (key, label, wanted, kept) in commands {
+    for ((key, label, wanted), (.., kept)) in
+        command_lines(user).into_iter().zip(command_lines(merged))
+    {
         for line in wanted {
             if !line.trim().is_empty() && !kept.contains(&line) {
                 let shown = quoted(&mask_line(&line));
@@ -534,16 +728,29 @@ fn server_entry(file: &str, name: &str, server: &McpServer) -> String {
     out
 }
 
-fn command_entries(config: &Config, entries: &mut Vec<String>) {
-    let groups = [
-        ("hooks.pre_tool", config.hooks.pre_tool.lines()),
-        ("hooks.post_tool", config.hooks.post_tool.lines()),
+/// Every command of a config: its key, its name for the user and its lines.
+fn command_lines(config: &Config) -> [(&'static str, &'static str, Vec<String>); 3] {
+    [
+        (
+            "hooks.pre_tool",
+            "pre_tool hook",
+            config.hooks.pre_tool.lines(),
+        ),
+        (
+            "hooks.post_tool",
+            "post_tool hook",
+            config.hooks.post_tool.lines(),
+        ),
         (
             "modes.finish",
+            "finish command",
             config.modes.finish.clone().unwrap_or_default(),
         ),
-    ];
-    for (key, lines) in groups {
+    ]
+}
+
+fn command_entries(config: &Config, entries: &mut Vec<String>) {
+    for (key, _, lines) in command_lines(config) {
         for line in lines.into_iter().filter(|line| !line.trim().is_empty()) {
             let mut out = format!(
                 "  {CONFIG_FILE}: {key}\n    command: {}\n",
@@ -1140,5 +1347,206 @@ mod tests {
         assert!(out.contains("API_KEY=*** make"), "{out}");
         let error = format!("{:#}", f.config().unwrap_err());
         assert!(!error.contains("guard"), "{error}");
+    }
+
+    #[test]
+    fn a_folder_file_that_a_user_command_runs_is_asked_about() {
+        for (user, shown) in [
+            (
+                "hooks:\n  pre_tool: ./guard.sh --strict\n",
+                r#"your pre_tool hook "./guard.sh" runs this folder's file"#,
+            ),
+            (
+                "hooks:\n  post_tool: [\"'./guard.sh'\"]\n",
+                r#"your post_tool hook "./guard.sh" runs this folder's file"#,
+            ),
+            (
+                "modes:\n  finish: [./guard.sh && true]\n",
+                r#"your finish command "./guard.sh" runs this folder's file"#,
+            ),
+        ] {
+            let f = Fixture::new();
+            f.write_user(user);
+            assert!(f.allowed(), "no file yet: {user}");
+            f.write("guard.sh", "exit 0\n");
+            assert!(!f.allowed(), "{user}");
+            let (result, out) = f.ask(true, "n\n");
+            assert!(result.is_err(), "{user}");
+            assert!(out.contains(shown), "{out}");
+            assert!(!f.state.path().join(RECORD_FILE).exists());
+            f.ask(true, "y\n").0.unwrap();
+            assert!(f.allowed(), "{user}");
+            f.write("guard.sh", "exit 1\n");
+            assert!(!f.allowed(), "replaced: {user}");
+            assert!(f.config().is_err(), "replaced: {user}");
+            f.write("guard.sh", "exit 0\n");
+            assert!(f.allowed(), "restored: {user}");
+        }
+    }
+
+    #[test]
+    fn a_folder_file_that_a_folder_command_runs_is_asked_about() {
+        let f = Fixture::new();
+        f.write_user("hooks:\n  pre_tool: ./guard.sh\n");
+        f.write("guard.sh", "exit 0\n");
+        f.write("scripts/own.sh", "exit 0\n");
+        f.write(".eht/config.yaml", "hooks:\n  pre_tool: scripts/own.sh\n");
+        let (_, out) = f.ask(false, "");
+        assert!(
+            out.contains(r#"this folder's pre_tool hook "scripts/own.sh" runs this folder's file"#),
+            "{out}"
+        );
+        // The folder replaced the user's hook, which therefore runs nothing.
+        assert!(
+            !out.contains("your pre_tool hook \"./guard.sh\" runs"),
+            "{out}"
+        );
+        f.ask(true, "y\n").0.unwrap();
+        f.write("scripts/own.sh", "exit 1\n");
+        assert!(!f.allowed());
+        f.ask(true, "y\n").0.unwrap();
+
+        // Still checked while the user config is invalid.
+        f.write_user("oops: 1\n");
+        assert!(f.allowed());
+        f.write("scripts/own.sh", "exit 2\n");
+        assert!(!f.allowed());
+    }
+
+    #[test]
+    fn a_program_that_is_not_a_folder_file_asks_nothing() {
+        let f = Fixture::new();
+        f.write("guard.sh", "");
+        std::fs::create_dir(f.workspace.path().join("dir")).unwrap();
+        std::fs::write(f.user.path().join("outside.sh"), "").unwrap();
+        let name = f.user.path().file_name().unwrap().to_str().unwrap();
+        let absolute = f.workspace.path().join("guard.sh");
+        for program in [
+            "guard.sh".to_string(),
+            "sh guard.sh".to_string(),
+            "./missing.sh".to_string(),
+            "./dir".to_string(),
+            format!("../{name}/outside.sh"),
+            absolute.display().to_string(),
+        ] {
+            f.write_user(&format!("hooks:\n  pre_tool: {program}\n"));
+            let (result, out) = f.ask(false, "");
+            result.unwrap();
+            assert_eq!(out, "", "{program}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folder_files_are_found_through_symlinks() {
+        use std::os::unix::fs::symlink;
+        let f = Fixture::new();
+        f.write("a.sh", "same");
+        f.write("b.sh", "same");
+        let link = f.workspace.path().join("link.sh");
+        symlink("a.sh", &link).unwrap();
+        // From outside into the folder.
+        let outside = f.user.path().join("into.sh");
+        symlink(&link, &outside).unwrap();
+        let name = f.user.path().file_name().unwrap().to_str().unwrap();
+        for program in ["./link.sh".to_string(), format!("../{name}/into.sh")] {
+            f.write_user(&format!("hooks:\n  pre_tool: {program}\n"));
+            assert!(!f.allowed(), "{program}");
+        }
+        f.ask(true, "y\n").0.unwrap();
+        std::fs::remove_file(&link).unwrap();
+        symlink("b.sh", &link).unwrap();
+        assert!(!f.allowed(), "retargeted");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_link_that_leads_out_is_asked_about() {
+        use std::os::unix::fs::symlink;
+        let f = Fixture::new();
+        let out = std::fs::canonicalize(f.user.path()).unwrap();
+        for name in ["one", "two"] {
+            std::fs::create_dir(out.join(name)).unwrap();
+            std::fs::write(out.join(name).join("guard.sh"), "same").unwrap();
+        }
+        let real = |path: &Path| std::fs::canonicalize(path).unwrap().display().to_string();
+        let ws = f.workspace.path();
+
+        // A link to a program that lets every call through.
+        symlink("/bin/true", ws.join("guard.sh")).unwrap();
+        f.write_user("hooks:\n  pre_tool: ./guard.sh\n");
+        assert!(!f.allowed());
+        let (result, shown) = f.ask(true, "n\n");
+        assert!(result.is_err());
+        let line = format!(
+            "your pre_tool hook \"./guard.sh\" runs this folder's link to \"{}\"",
+            real(Path::new("/bin/true"))
+        );
+        assert!(shown.contains(&line), "{shown}");
+        f.ask(true, "y\n").0.unwrap();
+        assert!(f.allowed());
+
+        // A directory that leads out, then retargeted to the same content.
+        symlink(out.join("one"), ws.join("scripts")).unwrap();
+        f.write_user("hooks:\n  pre_tool: scripts/guard.sh\n");
+        assert!(!f.allowed());
+        let (_, shown) = f.ask(true, "y\n");
+        let line = format!("link to \"{}\"", out.join("one/guard.sh").display());
+        assert!(shown.contains(&line), "{shown}");
+        assert!(f.allowed());
+        std::fs::remove_file(ws.join("scripts")).unwrap();
+        symlink(out.join("two"), ws.join("scripts")).unwrap();
+        assert!(!f.allowed(), "retargeted");
+        f.ask(true, "y\n").0.unwrap();
+        std::fs::write(out.join("two/guard.sh"), "other").unwrap();
+        assert!(!f.allowed(), "the target replaced");
+
+        // Links to nothing, to a directory, to a device and to themselves.
+        for target in ["/nonexistent/x", "/", "/dev/null", "none"] {
+            symlink(target, ws.join("none")).unwrap();
+            f.write_user("hooks:\n  pre_tool: ./none\n");
+            let (_, shown) = f.ask(false, "");
+            assert!(shown.contains(", which is not a file"), "{target}: {shown}");
+            std::fs::remove_file(ws.join("none")).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_path_through_the_folder_is_the_folders() {
+        use std::os::unix::fs::symlink;
+        let f = Fixture::new();
+        std::fs::write(f.user.path().join("x"), "").unwrap();
+        std::fs::create_dir(f.workspace.path().join("sub")).unwrap();
+        let out = f.user.path().file_name().unwrap().to_str().unwrap();
+        let ws = f.workspace.path().file_name().unwrap().to_str().unwrap();
+        // A link outside the folder is none of the folder's.
+        symlink("x", f.user.path().join("y")).unwrap();
+        for (program, allowed) in [
+            (format!("../{out}/x"), true),
+            (format!("../{out}/y"), true),
+            (format!("./../{out}/x"), true),
+            (format!("sub/../../{out}/x"), false),
+            (format!("../{ws}/sub/../../{out}/x"), false),
+        ] {
+            f.write_user(&format!("hooks:\n  pre_tool: {program}\n"));
+            assert_eq!(f.allowed(), allowed, "{program}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn folder_file_lines_are_masked_and_escaped() {
+        let f = Fixture::new();
+        f.write("API_KEY=abc/123", "");
+        f.write("d/x\u{202e}", "");
+        f.write_user(
+            "hooks:\n  pre_tool: \"./d/x\\u202e\"\nmodes:\n  finish: ['API_KEY=abc/123 make']\n",
+        );
+        let (_, out) = f.ask(false, "");
+        assert!(!out.contains('\u{202e}'), "{out}");
+        assert!(out.contains(r"./d/x\u{202e}"), "{out}");
+        assert!(out.contains(r#""API_KEY=***" runs"#), "{out}");
+        assert!(!out.contains("abc"), "{out}");
     }
 }

@@ -59,15 +59,28 @@ config, even if the folder has no command, and names each one:
   `true`;
 - `modes.default: interactive` where you set `plangoal`.
 
+Commands run in the folder, so the folder chooses what a relative program such as
+`./guard.sh` means, even in your own config. EHT asks when the program of your
+hook or finish command, or of the folder's, is a file reached through the folder,
+or goes through a symlink of the folder, wherever that leads:
+
+```
+your pre_tool hook "./guard.sh" runs this folder's file
+your pre_tool hook "./guard.sh" runs this folder's link to "/usr/bin/true"
+```
+
+To always run your own script, give its absolute path or `~/…`.
+
 - Only `y` or `yes` opens the folder. Anything else, or a run without a
   terminal, exits without starting anything.
 - The approval is kept in `$XDG_STATE_HOME/eht/trust.json` for this path and
   this content. Any change to one of the four files asks again, and so does a
-  change of your own values for the checks the folder turns off. While EHT is
-  running, such a change gets no new session or turn: quit and run `eht <dir>`
-  to review it. `/open` refuses an unapproved folder the same way.
-- You approve the command lines, not the programs and scripts they run. Read
-  those too.
+  change to such a program or to where it leads, or of your own values for the
+  checks the folder turns off. While EHT is running, such a change gets no new
+  session or turn: quit and run `eht <dir>` to review it. `/open` refuses an
+  unapproved folder the same way.
+- You approve the command lines and the programs listed above, not other files
+  they read or run, such as the script in `sh ./guard.sh`. Read those too.
 - Plain `jcode` does not ask. See [ADR-0029](docs/adr/0029-folder-trust.md)
   for the other limits.
 

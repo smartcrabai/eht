@@ -391,7 +391,11 @@ const COMMANDS: [(&str, &str, &str); 19] = [
         "<Nm|Nh> <instruction>|status|stop",
         "repeat an instruction at an interval",
     ),
-    ("mcp", "[list|test|login|logout]", "browse MCP servers"),
+    (
+        "mcp",
+        "[list|test|login|logout|add|remove|enable|disable]",
+        "browse and configure MCP servers",
+    ),
     ("mode", "[interactive|plangoal]", "set the session mode"),
     ("model", "[id]", "set the model"),
     ("new", "[provider]", "start a new session"),
@@ -408,7 +412,7 @@ const COMMANDS: [(&str, &str, &str); 19] = [
     ("workflows", "", "show workflow runs"),
 ];
 
-const HELP: &str = "/new [provider]  /open <dir>  /workflows  /browse  /copy  /skills  /mcp [list|test|login|logout <name>]  /<skill> [args]  /loop <Nm|Nh> <instruction>  /loop status|stop  /model [id]  /effort [level]  /mode [interactive|plangoal]  /plan [on|off]  /login [provider]  /logout [provider]  /auth  /show [tool|output|thought hidden|rolling|full]  /quit · a command without its argument opens a list · Enter: send · Ctrl-J: newline · Up/Down: history · Tab: complete / or @, move focus while a panel, list or question is open, else switch mode · Shift-Tab: move focus back, else reasoning effort (default, low, medium, high) · Esc: interrupt · Ctrl-C: interrupt or clear, twice to quit · Ctrl-E: expand · wheel/PgUp/PgDn: scroll · End: latest · Ctrl-D: quit · ? in an empty message: this help";
+const HELP: &str = "/new [provider]  /open <dir>  /workflows  /browse  /copy  /skills  /mcp [list|test|login|logout|add|remove|enable|disable <name>]  /<skill> [args]  /loop <Nm|Nh> <instruction>  /loop status|stop  /model [id]  /effort [level]  /mode [interactive|plangoal]  /plan [on|off]  /login [provider]  /logout [provider]  /auth  /show [tool|output|thought hidden|rolling|full]  /quit · a command without its argument opens a list · Enter: send · Ctrl-J: newline · Up/Down: history · Tab: complete / or @, move focus while a panel, list or question is open, else switch mode · Shift-Tab: move focus back, else reasoning effort (default, low, medium, high) · Esc: interrupt · Ctrl-C: interrupt or clear, twice to quit · Ctrl-E: expand · wheel/PgUp/PgDn: scroll · End: latest · Ctrl-D: quit · ? in an empty message: this help";
 
 impl Model {
     #[must_use]
@@ -1897,6 +1901,14 @@ impl Model {
         if name == "loop" {
             let arguments = command.trim_start().strip_prefix(name).unwrap_or("");
             return self.loop_command(arguments);
+        }
+        // Its quotes are read as typed.
+        if name == "mcp" && rest.first() == Some(&"add") {
+            let after = |text: &str, word: &str| {
+                let text = text.trim_start();
+                text.strip_prefix(word).unwrap_or(text).to_string()
+            };
+            return self.mcp_add(&after(&after(command, name), "add"));
         }
         match (name, rest.as_slice()) {
             ("new", [] | [_]) => self.abandon_loop("/new"),

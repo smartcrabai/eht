@@ -3578,6 +3578,59 @@ impl EhtApp {
         mcp::login_command(env, workspace, name)
     }
 
+    /// `/mcp add` (ADR-0032). Only what the user typed reaches this; the model
+    /// has no tool for it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the folder is not trusted or nothing was written.
+    pub fn mcp_add(
+        &self,
+        env: &mcp::Environment,
+        workspace: &std::path::Path,
+        server: &mcp::write::NewServer,
+    ) -> Result<String> {
+        self.inner.require_trust(workspace)?;
+        let written = mcp::write::add(env, workspace, server)?;
+        Ok(self.mcp_written(written, workspace))
+    }
+
+    /// `/mcp remove`, `enable` and `disable` (ADR-0032).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the folder is not trusted or nothing was written.
+    pub fn mcp_change(
+        &self,
+        env: &mcp::Environment,
+        workspace: &std::path::Path,
+        name: &str,
+        scope: mcp::Scope,
+        change: mcp::write::Change,
+    ) -> Result<String> {
+        self.inner.require_trust(workspace)?;
+        let written = mcp::write::change(env, workspace, name, scope, change)?;
+        Ok(self.mcp_written(written, workspace))
+    }
+
+    /// Say when a change applies. A project change alters what the folder's
+    /// approval covers, and EHT leaves the record alone (ADR-0029): then no
+    /// Session or turn starts until EHT was run again, `/new` included.
+    fn mcp_written(&self, written: mcp::write::Written, workspace: &std::path::Path) -> String {
+        let mcp::write::Written { message, changed } = written;
+        if !changed {
+            return message;
+        }
+        if self.inner.require_trust(workspace).is_ok() {
+            return format!("{message}\nChanges apply from the next /new.");
+        }
+        let path = crate::trust::printable(&workspace.to_string_lossy());
+        format!(
+            "{message}\nQuit eht and run `eht {path}` to review and use the change: this \
+             session takes no further turns."
+        )
+    }
+
     /// Where the tokens of a loop's child sessions are counted.
     #[must_use]
     pub fn loop_ledger(&self) -> Arc<crate::loop_run::Ledger> {

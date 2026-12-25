@@ -67,6 +67,10 @@ This cutover removes the per-turn CLI/NDJSON driver and app-wide MCP bridge whil
 
 ## Superseded
 
+ADR-0032 narrows "EHT leaves the user's MCP configuration untouched": EHT still
+registers no server of its own, but `/mcp` now edits the MCP config when the user
+asks for it.
+
 ADR-0028 moves the session index out of the workspace: it is no longer
 workspace-local `.eht/sessions.json` but `sessions.json` under
 `$XDG_STATE_HOME/eht/workspaces/<slug>-<hash8>/` (default

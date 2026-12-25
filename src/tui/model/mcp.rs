@@ -1,15 +1,18 @@
 //! `/mcp` in the terminal UI: the server list, the actions of one server and
-//! their results. Read-only towards the MCP config ([`crate::mcp`]).
+//! their results. The config changes only when the user types or picks it
+//! ([`crate::mcp::write`]).
 
 use serde::Deserialize;
 use serde_json::Value;
 
 use super::{Action, EntryKind, Focus, Model, Query, Suggestion};
-use crate::mcp::{LATER_SUBCOMMANDS, Overview, SUBCOMMANDS, Server};
+use crate::mcp::write::{self, Change, NewServer};
+use crate::mcp::{Overview, SUBCOMMANDS, Scope, Server};
 use crate::models::Choice;
 use crate::tui::choices::{ChoiceList, ListKind};
 
-const USAGE: &str = "Usage: /mcp [list | test <name> | login <name> | logout <name>]";
+const USAGE: &str = "Usage: /mcp [list | test <name> | login <name> | logout <name> | add <name> … \
+    | remove|enable|disable <name> [--scope user|project]]";
 
 /// Something a worker must do for `/mcp`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,6 +38,19 @@ pub enum McpAction {
     },
     /// Takes over the terminal until jcode is done.
     Login { workspace: String, name: String },
+    Add {
+        session_id: Option<String>,
+        workspace: String,
+        server: NewServer,
+    },
+    /// Remove, enable or disable.
+    Change {
+        session_id: Option<String>,
+        workspace: String,
+        name: String,
+        scope: Scope,
+        change: Change,
+    },
 }
 
 impl McpAction {
@@ -52,6 +68,8 @@ impl McpAction {
 pub(crate) struct State {
     /// The rows of the open list.
     overview: Overview,
+    /// The scope of the entry whose actions are open.
+    subject_scope: Option<Scope>,
     /// Names to complete and whether each is a remote server.
     names: Vec<(String, bool)>,
     names_workspace: String,
@@ -82,11 +100,8 @@ impl Model {
             [subcommand @ ("test" | "login" | "logout"), name @ ..] if !name.is_empty() => {
                 return Some(self.mcp_run(subcommand, name.join(" ")));
             }
-            [subcommand, ..] if LATER_SUBCOMMANDS.contains(subcommand) => {
-                self.notice = Some(format!(
-                    "`/mcp {subcommand}` is not in this version, see PR2"
-                ));
-                return None;
+            [subcommand @ ("remove" | "enable" | "disable"), words @ ..] => {
+                return self.mcp_typed_change(subcommand, words);
             }
             _ => {
                 self.notice = Some(USAGE.to_string());
@@ -94,6 +109,51 @@ impl Model {
             }
         };
         Some(Action::Mcp(action))
+    }
+
+    /// What follows `/mcp add`, as typed. A refusal names no value.
+    pub(super) fn mcp_add(&mut self, arguments: &str) -> Option<Action> {
+        match write::parse_add(arguments) {
+            Ok(server) => Some(Action::Mcp(McpAction::Add {
+                session_id: self.current().map(|session| session.id.clone()),
+                workspace: self.mcp_workspace(),
+                server,
+            })),
+            Err(refusal) => {
+                self.notice = Some(refusal);
+                None
+            }
+        }
+    }
+
+    /// `<name> [--scope user|project]` of `remove`, `enable` or `disable`.
+    fn mcp_typed_change(&mut self, subcommand: &str, words: &[&str]) -> Option<Action> {
+        let mut words = words.to_vec();
+        let mut scope = Some(Scope::User);
+        if let Some(at) = words.iter().position(|word| *word == "--scope") {
+            let end = words.len().min(at + 2);
+            let value = words.drain(at..end).nth(1);
+            scope = value.and_then(write::parse_scope);
+        }
+        let Some(scope) = scope.filter(|_| !words.is_empty()) else {
+            self.notice = Some(USAGE.to_string());
+            return None;
+        };
+        Some(self.mcp_change(subcommand, words.join(" "), scope))
+    }
+
+    fn mcp_change(&mut self, subcommand: &str, name: String, scope: Scope) -> Action {
+        Action::Mcp(McpAction::Change {
+            session_id: self.current().map(|session| session.id.clone()),
+            workspace: self.mcp_workspace(),
+            name,
+            scope,
+            change: match subcommand {
+                "enable" => Change::Enable,
+                "disable" => Change::Disable,
+                _ => Change::Remove,
+            },
+        })
     }
 
     /// `test`, `login` or `logout` of one server.
@@ -164,10 +224,23 @@ impl Model {
             self.revision += 1;
             return None;
         }
-        let mut actions = vec![("test", "connect once and list its tools")];
+        let mut actions = vec![("test", "connect once and list its tools".to_string())];
         if server.remote() {
-            actions.push(("login", "sign in with OAuth, in this terminal"));
-            actions.push(("logout", "forget the stored login"));
+            actions.push(("login", "sign in with OAuth, in this terminal".to_string()));
+            actions.push(("logout", "forget the stored login".to_string()));
+        }
+        // Claude Code's entries are read-only.
+        let scope = server.scope.filter(|scope| *scope != Scope::Claude);
+        if let Some(scope) = scope {
+            // A project change needs the folder approved again (ADR-0029).
+            let (file, applies) = if scope == Scope::Project {
+                (".mcp.json", "after eht is run again")
+            } else {
+                ("jcode's mcp.json", "from the next /new")
+            };
+            let toggle = if server.enabled { "disable" } else { "enable" };
+            actions.push((toggle, format!("in {file}, {applies}")));
+            actions.push(("remove", format!("from {file}")));
         }
         let name = server.name.clone();
         let session_id = self.choices.as_ref()?.session_id.clone();
@@ -179,12 +252,13 @@ impl Model {
                 .map(|(word, description)| Choice {
                     value: word.to_string(),
                     name: word.to_string(),
-                    provider: description.to_string(),
+                    provider: description,
                     current: false,
                 })
                 .collect(),
         );
         self.choices = Some(list);
+        self.mcp.subject_scope = scope;
         self.notice = None;
         self.revision += 1;
         None
@@ -193,7 +267,10 @@ impl Model {
     pub(super) fn choose_mcp_action(&mut self, action: &str) -> Option<Action> {
         let name = self.choices.as_ref()?.subject.clone();
         self.close_list();
-        let action = self.mcp_run(action, name);
+        let action = match (action, self.mcp.subject_scope) {
+            ("remove" | "enable" | "disable", Some(scope)) => self.mcp_change(action, name, scope),
+            _ => self.mcp_run(action, name),
+        };
         self.show_progress(Some(&action));
         Some(action)
     }
@@ -246,7 +323,15 @@ impl Model {
             .mcp
             .names
             .iter()
-            .filter(|(name, remote)| name.starts_with(typed) && (*remote || action == "test"))
+            .filter(|(name, remote)| {
+                name.starts_with(typed)
+                    && match action {
+                        "login" | "logout" => *remote,
+                        "test" => true,
+                        // A completed name is parsed again with what follows.
+                        _ => !name.starts_with('-') && !name.contains(char::is_whitespace),
+                    }
+            })
             .map(|(name, _)| Suggestion {
                 prefix: "",
                 word: name,

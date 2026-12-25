@@ -586,7 +586,7 @@ impl Model {
 
     /// No turn, question, waiting input, `PlanGoal` mode or skill run, as far as
     /// the UI knows.
-    fn is_free(&self, session_id: &str) -> bool {
+    pub(crate) fn is_free(&self, session_id: &str) -> bool {
         let Some(session) = self.sessions.iter().find(|s| s.id == session_id) else {
             return false;
         };

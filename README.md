@@ -434,6 +434,43 @@ EHT also takes jcode's `schedule` tool away from every session it starts or
 drives, child sessions included: its tasks live in the jcode daemon, run without
 a budget and outlast eht. See [ADR-0031](docs/adr/0031-session-loop.md).
 
+## Monitors
+
+While it works, the model can ask to run a long-running command and be woken by
+what it prints (`eht_monitor`), for example
+`tail -F app.log | grep --line-buffered ERROR`, instead of polling.
+
+**Every start asks you**, and so does every extension: the prompt shows the
+command, the deadline and the notification caps, and there is no "always allow".
+The lines the command prints are sent to the model. `hooks.pre_tool` applies to
+the call. It is refused without asking while planning (Plan Mode, or
+[PlanGoal mode](#usage) before a skill run) and in a [`/loop`](#loop) turn.
+
+| Limit | Value |
+| --- | --- |
+| Monitors at once | 3 |
+| Deadline (wall-clock time) | 60 minutes, or up to 24 hours from the approval |
+| Notifications of one monitor | 20 in any hour, 200 in all |
+| One notification | lines of 1 second: 20 lines of 500 characters, the rest counted |
+| Flood | over 200 lines a minute for two minutes, or 5000 in one: stopped |
+
+A notification starts a turn when the Session is idle. Until then, and at the
+hourly cap, lines wait and go out together. The status line shows the time and
+notifications left (`monitor 59m · 19/h · 199 left`).
+
+```
+/monitor              list the monitors
+/monitor stop m1      stop one
+/monitor stop all     stop all
+```
+
+A monitor also ends when its command does, at its deadline, after its last
+notification, and on `/new`, `/open` or quit; stopping kills the command's whole
+process group. Esc interrupts the turn, not the monitor. Nothing is saved:
+`--continue`, `--resume` and a restart start without monitors. If eht is killed
+with `kill -9`, its commands keep running until they next write or you kill them.
+See [ADR-0034](docs/adr/0034-output-monitor.md).
+
 ## Session settings
 
 - **Provider**: The SDK does not expose provider selection when creating a
@@ -683,7 +720,7 @@ cargo test --workspace
 ```
 
 `tests/formal/workflow.qnt`, `tests/formal/tui_session.qnt`,
-`tests/formal/skills.qnt` and `tests/formal/loop.qnt` are also replayed against the implementation; this needs Node.js 22:
+`tests/formal/skills.qnt`, `tests/formal/loop.qnt` and `tests/formal/monitor.qnt` are also replayed against the implementation; this needs Node.js 22:
 
 ```sh
 cd tests/formal

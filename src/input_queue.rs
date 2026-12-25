@@ -17,13 +17,23 @@ enum Place {
     Steered { held: bool },
 }
 
+/// Who made an input.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Origin {
+    #[default]
+    Typed,
+    /// A repetition of `/loop`, which runs without some tools.
+    Loop,
+    /// A notification of this monitor: output of a command, not the user's.
+    Monitor(String),
+}
+
 #[derive(Debug)]
 struct Input {
     id: String,
     text: String,
     place: Place,
-    /// A repetition of `/loop`, which runs without some tools.
-    of_loop: bool,
+    origin: Origin,
 }
 
 impl Input {
@@ -34,7 +44,7 @@ impl Input {
 
     /// Its turn holds nothing else.
     fn is_alone(&self) -> bool {
-        self.of_loop || self.is_skill_call()
+        self.origin != Origin::Typed || self.is_skill_call()
     }
 
     fn is_steered(&self) -> bool {
@@ -47,22 +57,18 @@ impl Input {
 pub(crate) struct InputQueue(Vec<Input>);
 
 impl InputQueue {
+    #[cfg(test)]
     pub(crate) fn accept(&mut self, id: String, text: String) {
-        self.push(id, text, false);
+        self.accept_from(id, text, Origin::Typed);
     }
 
-    /// Accept a repetition of `/loop`.
-    pub(crate) fn accept_repetition(&mut self, id: String, text: String) {
-        self.push(id, text, true);
-    }
-
-    fn push(&mut self, id: String, text: String, of_loop: bool) {
+    pub(crate) fn accept_from(&mut self, id: String, text: String, origin: Origin) {
         let place = Place::Waiting;
         self.0.push(Input {
             id,
             text,
             place,
-            of_loop,
+            origin,
         });
     }
 
@@ -70,7 +76,23 @@ impl InputQueue {
     pub(crate) fn is_repetition(&self, turn: u64) -> bool {
         self.0
             .iter()
-            .any(|input| input.of_loop && input.place == Place::Starting(turn))
+            .any(|input| input.origin == Origin::Loop && input.place == Place::Starting(turn))
+    }
+
+    /// The monitor whose notification the prompt of `turn` is.
+    pub(crate) fn monitor_of(&self, turn: u64) -> Option<String> {
+        self.0.iter().find_map(|input| match &input.origin {
+            Origin::Monitor(id) if input.place == Place::Starting(turn) => Some(id.clone()),
+            _ => None,
+        })
+    }
+
+    /// Take the waiting notifications of `monitors`, which were stopped.
+    pub(crate) fn take_monitors(&mut self, monitors: &[String]) -> Vec<String> {
+        self.remove(|input| {
+            input.place == Place::Waiting
+                && matches!(&input.origin, Origin::Monitor(id) if monitors.contains(id))
+        })
     }
 
     pub(crate) fn is_waiting(&self) -> bool {
@@ -79,7 +101,8 @@ impl InputQueue {
 
     /// Claim what waits as the prompt of `turn`. A skill call is a turn of its
     /// own, because its body goes with that one message, and so is a repetition
-    /// of `/loop`, because its tools differ.
+    /// of `/loop`, because its tools differ, and a notification of a monitor,
+    /// which is not the user's.
     pub(crate) fn start(&mut self, turn: u64) -> Option<String> {
         let mut texts = Vec::new();
         for input in &mut self.0 {
@@ -226,7 +249,7 @@ mod tests {
     #[test]
     fn a_repetition_is_a_turn_of_its_own_and_is_never_steered() {
         let mut queue = queue(&["a"]);
-        queue.accept_repetition("r".into(), "check".into());
+        queue.accept_from("r".into(), "check".into(), Origin::Loop);
         queue.accept("b".into(), "text b".into());
         assert_eq!(queue.start(1).as_deref(), Some("text a"));
         assert!(!queue.is_repetition(1));
@@ -234,6 +257,20 @@ mod tests {
         assert_eq!(queue.steer(), None);
         assert_eq!(queue.start(2).as_deref(), Some("check"));
         assert!(queue.is_repetition(2));
+    }
+
+    #[test]
+    fn a_notification_is_a_turn_of_its_own_and_goes_with_its_monitor() {
+        let mut queue = queue(&["a"]);
+        queue.accept_from("n".into(), "| out".into(), Origin::Monitor("m1".into()));
+        assert_eq!(queue.start(1).as_deref(), Some("text a"));
+        assert_eq!(queue.started(1), ids(&["a"]));
+        assert_eq!(queue.steer(), None);
+        assert_eq!(queue.take_monitors(&ids(&["m2"])), ids(&[]));
+        assert_eq!(queue.start(2).as_deref(), Some("| out"));
+        assert_eq!(queue.monitor_of(2).as_deref(), Some("m1"));
+        queue.unstart(2);
+        assert_eq!(queue.take_monitors(&ids(&["m1"])), ids(&["n"]));
     }
 
     #[test]

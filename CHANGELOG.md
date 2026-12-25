@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Monitors
+
+- The model can run a long-running command with `eht_monitor` and be woken by its output lines. Every start and extension asks you first ([monitors](README.md#monitors)).
+- Deadline 60 minutes (at most 24 hours, wall-clock time), at most 3 monitors, 20 notifications an hour and 200 in all each; a flood stops one. `/monitor` lists and stops them, and `/new`, `/open` and quit kill their process groups.
+- Refused while planning and in a `/loop` turn.
+
 ## 0.5.0 - 2026-12-25
 
 **Upgrading from 0.4.0:** upgrade, quit every eht and jcode, and run `jcode server stop --force` once (it ends live sessions). Your config files are kept. The sessions listed by 0.4.0 are imported when you open their folder, see [State files move out of the workspace](#state-files-move-out-of-the-workspace). A folder that carries commands is now shown to you once before it opens.

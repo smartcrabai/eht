@@ -118,8 +118,9 @@ fn suggestion_grids() {
             "/mo",
             COMMAND_HINT,
             vec![
-                "› /mode [interactive|plangoal]  set the session mode",
-                "  /model [id]                   set the model",
+                "› /mode [interactive|plangoal]   set the session mode",
+                "  /model [id]                    set the model",
+                "  /monitor [stop <id>|stop all]  list and stop monitors",
             ],
         ),
         (

@@ -178,8 +178,16 @@ impl MonitorScreen {
         });
     }
 
+    /// Wait until the monitor left the list and its card says why: the report
+    /// follows the removal, on the thread that watches the command.
     pub(super) fn until_gone(&mut self) {
-        self.until(|screen| screen.app.monitor_views().is_empty());
+        self.until(|screen| {
+            let entries = screen.model.transcript("sdk-session");
+            screen.app.monitor_views().is_empty()
+                && entries
+                    .iter()
+                    .any(|entry| entry.text.contains(" stopped: "))
+        });
         self.tick();
     }
 

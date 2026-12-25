@@ -18,6 +18,7 @@ pub mod plan_mode;
 pub mod routing;
 pub mod session;
 pub mod skill_state;
+pub mod skills;
 pub mod spec_review;
 pub mod subagent;
 pub mod telemetry;

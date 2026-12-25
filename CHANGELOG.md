@@ -9,6 +9,12 @@
 - eht now lists these commands and asks before it opens such a folder, and asks again when any of those files changes ([folder trust](README.md#folder-trust)). Run without a terminal, it refuses an unapproved folder.
 - eht now starts `jcode serve` and `jcode api-bridge` in a directory of its own, so the daemon no longer loads the MCP servers of the directory you happened to be in. **After upgrading, quit eht and jcode and run `jcode server stop --force`** (it ends live sessions): a daemon that eht 0.4.0 or earlier started in an untrusted directory keeps that directory's MCP servers. `jcode server reload` is not enough, as it leaves the daemon running when the jcode binary has not changed.
 
+### Agent Skills
+
+- `/name [arguments]` calls a skill: the arguments are sent as your message with its `SKILL.md` attached, and eht says which directory it loaded ([skills](README.md#skills)).
+- `/` completion lists skills after the commands, and `/skills` shows each one's scope and directory. A command wins over a skill of the same name.
+- Skills in `~/.claude/skills` can be called too, even those added after jcode's first run.
+
 ### Model fallback for subagents
 
 - `eht_subagent` children and workflow agents now switch models like a turn does, on `models.subagent_fallback`, or on `models.fallback` when that is unset. **If you already set `models.fallback`, children use it too**; `models.subagent_fallback: []` keeps them on their model.

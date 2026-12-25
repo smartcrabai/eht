@@ -115,8 +115,12 @@ impl Screen {
     /// Carry out an action on this thread; a failure becomes a notice.
     pub(super) fn act(&mut self, action: Action) {
         crate::tui::accept(&self.app, &action);
-        if let Err(error) = crate::tui::execute(&self.app, action) {
-            self.model.notice = Some(error.to_string());
+        match crate::tui::execute(&self.app, action) {
+            Ok(Some((name, reply))) if name == "tui.skills" => {
+                self.model.apply_event(&name, &reply);
+            }
+            Ok(_) => {}
+            Err(error) => self.model.notice = Some(error.to_string()),
         }
         self.sync();
     }

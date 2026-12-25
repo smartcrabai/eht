@@ -104,6 +104,12 @@ pub struct FakeHarnessState {
     pub logouts: Vec<Vec<String>>,
     /// Test hook: refuse API keys, repeating the key in the error.
     pub refuse_api_key: bool,
+    /// What the `skills` runtime command lists: (name, description, path).
+    pub skills: Vec<(String, String, String)>,
+    /// How many `skills` runtime commands to refuse as busy first.
+    pub busy_skill_lists: usize,
+    /// Every message's hidden system reminder, in order.
+    pub reminders: Vec<Option<String>>,
     /// Test hook: no runtime commands, as jcode before 1.0.0.
     pub without_runtime_commands: bool,
     /// Test hook: refuse permission answers, as a bridge without support does.
@@ -492,6 +498,28 @@ impl FakeHarness {
                                         code: api::ErrorCode::UnknownRequest,
                                         message: "unknown request: runtime_command".into(),
                                     }
+                                } else if command == api::RuntimeCommand::Skills
+                                    && state.busy_skill_lists > 0
+                                {
+                                    state.busy_skill_lists -= 1;
+                                    ApiEvent::Error {
+                                        code: api::ErrorCode::Internal,
+                                        message: "Session is busy. Retry this runtime command after the current turn.".into(),
+                                    }
+                                } else if command == api::RuntimeCommand::Skills {
+                                    let skills: Vec<_> = state
+                                        .skills
+                                        .iter()
+                                        .map(|(name, description, path)| {
+                                            json!({"name": name, "description": description, "path": path})
+                                        })
+                                        .collect();
+                                    ApiEvent::RuntimeCommandResult {
+                                        session_id,
+                                        command,
+                                        data: json!({"skills": skills}),
+                                        message: "skills".into(),
+                                    }
                                 } else {
                                     state.logouts.push(args);
                                     ApiEvent::RuntimeCommandResult {
@@ -577,10 +605,12 @@ impl FakeHarness {
                             ApiRequest::SendMessage {
                                 session_id,
                                 content,
+                                system_reminder,
                                 ..
                             } => {
                                 let failure = {
                                     let mut state = lock(&server_state);
+                                    state.reminders.push(system_reminder);
                                     state.sent_sessions.push(session_id.clone());
                                     state.delivered.push(content.clone());
                                     state.message_sessions.push(session_id.clone());

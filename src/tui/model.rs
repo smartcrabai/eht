@@ -20,6 +20,7 @@ use super::composer::{Composer, Query};
 use super::files::FileIndex;
 
 pub(crate) mod login;
+pub(crate) mod skills;
 use crate::app::SessionView;
 use crate::event::{TokenUsage, ToolBlock, ToolState};
 use crate::models::Choice;
@@ -94,6 +95,13 @@ pub enum Action {
     WorkflowRestartAgent(String, usize),
     /// `s`: save the run's script as a named workflow file.
     WorkflowSave(String),
+    /// Read the Session's skills; the reply carries `request` back. `show`
+    /// is `/skills`, which also prints them.
+    ListSkills {
+        session_id: String,
+        request: u64,
+        show: bool,
+    },
     /// `/login`, `/logout` and `/auth`; runs on the login workers.
     Auth(AuthAction),
 }
@@ -330,6 +338,8 @@ pub struct Model {
     /// Model ids by the `/model` argument that reaches them, from the lists
     /// loaded so far; a profile the user named is not otherwise recognised.
     shown_names: HashMap<String, String>,
+    /// The skills of the Session they were last asked for.
+    skills: skills::Cache,
     /// Numbers the `/model` loads and the logins, to drop a reply nothing
     /// waits for.
     last_request: u64,
@@ -351,10 +361,12 @@ pub(crate) struct Suggestion<'a> {
     /// Arguments the command takes.
     pub arguments: &'a str,
     pub description: &'a str,
+    /// Where a skill comes from; `None` for a command or a path.
+    pub scope: Option<&'static str>,
 }
 
 /// Commands offered after `/`: name, arguments, description.
-const COMMANDS: [(&str, &str, &str); 16] = [
+const COMMANDS: [(&str, &str, &str); 17] = [
     ("auth", "", "show the login status"),
     ("browse", "", "open the latest card in terminal-browser"),
     ("copy", "", "copy the latest response"),
@@ -374,10 +386,11 @@ const COMMANDS: [(&str, &str, &str); 16] = [
         "[tool|output|thought <mode>]",
         "set what the transcript shows",
     ),
+    ("skills", "", "list skills and where they load from"),
     ("workflows", "", "show workflow runs"),
 ];
 
-const HELP: &str = "/new [provider]  /open <dir>  /workflows  /browse  /copy  /model [id]  /effort [level]  /mode [interactive|plangoal]  /plan [on|off]  /login [provider]  /logout [provider]  /auth  /show [tool|output|thought hidden|rolling|full]  /quit · a command without its argument opens a list · Enter: send · Ctrl-J: newline · Up/Down: history · Tab: complete / or @, move focus while a panel, list or question is open, else switch mode · Shift-Tab: move focus back, else reasoning effort (default, low, medium, high) · Esc: interrupt · Ctrl-C: interrupt or clear, twice to quit · Ctrl-E: expand · wheel/PgUp/PgDn: scroll · End: latest · Ctrl-D: quit · ? in an empty message: this help";
+const HELP: &str = "/new [provider]  /open <dir>  /workflows  /browse  /copy  /skills  /<skill> [args]  /model [id]  /effort [level]  /mode [interactive|plangoal]  /plan [on|off]  /login [provider]  /logout [provider]  /auth  /show [tool|output|thought hidden|rolling|full]  /quit · a command without its argument opens a list · Enter: send · Ctrl-J: newline · Up/Down: history · Tab: complete / or @, move focus while a panel, list or question is open, else switch mode · Shift-Tab: move focus back, else reasoning effort (default, low, medium, high) · Esc: interrupt · Ctrl-C: interrupt or clear, twice to quit · Ctrl-E: expand · wheel/PgUp/PgDn: scroll · End: latest · Ctrl-D: quit · ? in an empty message: this help";
 
 impl Model {
     #[must_use]
@@ -775,6 +788,14 @@ impl Model {
                 self.push(session_ref, EntryKind::Card, &text);
             }
             "tui.models" => self.receive_models(payload),
+            "tui.skills" => self.receive_skills(payload),
+            "skill.loaded" => {
+                if let (Some(session_ref), Some(text)) =
+                    (payload["sessionRef"].as_str(), payload["text"].as_str())
+                {
+                    self.push(session_ref, EntryKind::Card, text);
+                }
+            }
             "plan.mode" => {
                 if let (Some(id), Some(active)) = (
                     payload.get("sessionId").and_then(Value::as_str),
@@ -1013,7 +1034,7 @@ impl Model {
     }
 
     /// Insert pasted text into the focused text field. Pasting never submits.
-    pub(crate) fn on_paste(&mut self, text: &str) {
+    pub(crate) fn on_paste(&mut self, text: &str) -> Option<Action> {
         self.quit_armed = None;
         if self.focus == Focus::Choices
             && let Some(list) = self.choices.as_mut()
@@ -1021,11 +1042,11 @@ impl Model {
             // The filter is on screen, and a key is what gets pasted at a
             // login: a Provider name is typed.
             if list.kind.is_auth() {
-                return;
+                return None;
             }
             list.edit_filter(|filter| filter.extend(text.chars().filter(|c| !c.is_control())));
             self.revision += 1;
-            return;
+            return None;
         }
         let question = self.questions.first();
         let answering = self.focus == Focus::Question && question.is_some_and(|q| !q.permission);
@@ -1033,16 +1054,18 @@ impl Model {
         // never to the composer.
         if self.login.is_some() && !answering {
             self.paste_into_panel(text);
-            return;
+            return None;
         }
         if answering {
             self.question_answer.insert(text);
             self.question_scroll = None;
-        } else {
-            self.focus = Focus::Input;
-            self.input.insert(text);
-            self.load_files();
+            return None;
         }
+        self.focus = Focus::Input;
+        let typing_command = self.typing_command();
+        self.input.insert(text);
+        self.load_files();
+        self.refresh_skills(typing_command)
     }
 
     /// List the workspace once a path is asked for.
@@ -1063,16 +1086,26 @@ impl Model {
         }
         match self.input.query() {
             None => Vec::new(),
-            Some((_, Query::Command(typed))) => COMMANDS
-                .iter()
-                .filter(|(name, ..)| name.starts_with(typed))
-                .map(|(word, arguments, description)| Suggestion {
-                    prefix: '/',
-                    word,
-                    arguments,
-                    description,
-                })
-                .collect(),
+            Some((_, Query::Command(typed))) => {
+                let mut offered: Vec<_> = COMMANDS
+                    .iter()
+                    .filter(|(name, ..)| name.starts_with(typed))
+                    .map(|(word, arguments, description)| Suggestion {
+                        prefix: '/',
+                        word,
+                        arguments,
+                        description,
+                        scope: None,
+                    })
+                    .chain(self.skill_suggestions(typed))
+                    .collect();
+                // So that Enter runs the skill that was typed in full, not a
+                // command whose name only starts like it.
+                if let Some(exact) = offered.iter().position(|offer| offer.word == typed) {
+                    offered[..=exact].rotate_right(1);
+                }
+                offered
+            }
             Some((_, Query::File(typed))) => {
                 let typed = typed.to_lowercase();
                 let mut paths: Vec<_> = self
@@ -1099,6 +1132,7 @@ impl Model {
                         word,
                         arguments: "",
                         description: "",
+                        scope: None,
                     })
                     .collect()
             }
@@ -1283,9 +1317,10 @@ impl Model {
             }
             return self.submit();
         }
+        let typing_command = self.typing_command();
         self.input.on_key(key);
         self.load_files();
-        None
+        self.refresh_skills(typing_command)
     }
 
     /// Ctrl+C. `armed`: the second press in a row quits. With a login open
@@ -1735,7 +1770,14 @@ impl Model {
             self.notice = Some("No Session yet: /new creates one".to_string());
             return None;
         }
-        let line = self.input.submit(login::may_remember);
+        // Moved out while the composer changes.
+        let cache = std::mem::take(&mut self.skills);
+        let line = self.input.submit(|line| {
+            login::may_remember(line)
+                || crate::skills::invocation(line.trim())
+                    .is_some_and(|(name, _)| !login::is_command(name) && cache.has(name))
+        });
+        self.skills = cache;
         let line = line.as_str();
         if line.is_empty() {
             return None;
@@ -1748,11 +1790,17 @@ impl Model {
             }
             return action;
         }
+        self.send_input(line)
+    }
+
+    /// Accept `text` as an input of the current Session: a message, or a
+    /// `/name [args]` skill call.
+    fn send_input(&mut self, text: &str) -> Option<Action> {
         let session = self.current()?;
         let input = PendingInput {
             id: uuid::Uuid::new_v4().to_string(),
             session_id: session.id.clone(),
-            text: line.to_string(),
+            text: text.to_string(),
             queued: session.is_busy() || self.pending().next().is_some(),
         };
         self.pending.push(input.clone());
@@ -1808,6 +1856,10 @@ impl Model {
                 self.focus = Focus::Workflows;
                 self.workflows.level = WfLevel::Runs;
                 None
+            }
+            ("skills", []) => {
+                let session_id = need_session(&mut self.notice)?;
+                Some(self.list_skills(session_id, true))
             }
             ("model", []) => self.open_list(ListKind::Model),
             ("effort", []) => self.open_list(ListKind::Effort),
@@ -1883,6 +1935,10 @@ impl Model {
                 self.visibility.set_mode(category, mode);
                 self.invalidate_transcript();
                 Some(Action::SetVisibility(category, mode))
+            }
+            _ if self.may_be_skill(name) => {
+                need_session(&mut self.notice)?;
+                self.send_input(&format!("/{command}"))
             }
             _ => {
                 // A mistyped `/login` may carry a key: an unknown command
@@ -1987,16 +2043,33 @@ mod tests {
         KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL)
     }
 
-    fn type_line(model: &mut Model, line: &str) -> Option<Action> {
-        for c in line.chars() {
-            model.on_key(key(KeyCode::Char(c)));
+    /// Answer a request for the skills as an app without any does.
+    fn answer_skills(model: &mut Model, action: Option<Action>) -> Option<Action> {
+        match action {
+            Some(Action::ListSkills {
+                session_id,
+                request,
+                show: false,
+            }) => {
+                model.apply_event(
+                    "tui.skills",
+                    &json!({"sessionId": session_id, "request": request, "skills": []}),
+                );
+                None
+            }
+            action => action,
         }
+    }
+
+    fn type_line(model: &mut Model, line: &str) -> Option<Action> {
+        type_draft(model, line);
         model.on_key(key(KeyCode::Enter))
     }
 
     fn type_draft(model: &mut Model, text: &str) {
         for c in text.chars() {
-            assert_eq!(model.on_key(key(KeyCode::Char(c))), None);
+            let action = model.on_key(key(KeyCode::Char(c)));
+            assert_eq!(answer_skills(model, action), None);
         }
     }
 
@@ -2935,7 +3008,9 @@ mod tests {
             |model| {
                 model.on_key(key(KeyCode::Up));
             },
-            |model| model.on_paste("pasted"),
+            |model| {
+                model.on_paste("pasted");
+            },
             // Too late, and no tick has run since.
             |model| model.quit_armed = Some(Instant::now()),
         ] {

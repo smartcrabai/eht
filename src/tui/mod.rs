@@ -285,10 +285,7 @@ fn event_loop(
 fn handle_event(model: &mut Model, event: Event) -> (Option<Action>, bool) {
     let changed = match event {
         Event::Key(key) => return model.handle_key(key),
-        Event::Paste(text) => {
-            model.on_paste(&text);
-            true
-        }
+        Event::Paste(text) => return (model.on_paste(&text), true),
         Event::Mouse(mouse) => {
             let scroll = model.scroll;
             match mouse.kind {
@@ -430,6 +427,25 @@ pub(crate) fn execute(app: &EhtApp, action: Action) -> Result<Option<Frame>> {
                 Err(error) => json!({ "request": request, "error": format!("{error:#}") }),
             };
             Some(("tui.models".to_string(), reply))
+        }
+        Action::ListSkills {
+            session_id,
+            request,
+            show,
+        } => {
+            // A failure is part of the reply: completion is waiting for it.
+            let (skills, problem) = match app.list_skills(&session_id) {
+                Ok(list) => (list.skills, list.problem),
+                Err(error) => (Vec::new(), Some(format!("{error:#}"))),
+            };
+            let reply = json!({
+                "sessionId": session_id,
+                "request": request,
+                "show": show,
+                "skills": skills,
+                "problem": problem,
+            });
+            Some(("tui.skills".to_string(), reply))
         }
         Action::SetPlanMode { session_id, active } => {
             app.set_plan_mode(&session_id, active)?;

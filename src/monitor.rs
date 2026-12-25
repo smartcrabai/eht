@@ -1049,8 +1049,8 @@ mod tests {
     #[test]
     fn terminal_sequences_and_hidden_characters_are_stripped() {
         let line = "\u{1b}[1;31mred\u{1b}[0m \u{1b}]8;;http://x\u{7}link\u{1b}]8;;\u{1b}\\ \
-                    a\tb\r\u{8}\u{202e}c\u{200b}\u{9b}2J\u{1b}(Bd 日本";
-        assert_eq!(sanitize(line), "red link a bcd 日本");
+                    a\tb\r\u{8}\u{202e}c\u{200b}\u{9b}2J\u{1b}(Bd café";
+        assert_eq!(sanitize(line), "red link a bcd café");
     }
 
     #[test]

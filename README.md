@@ -471,6 +471,27 @@ process group. Esc interrupts the turn, not the monitor. Nothing is saved:
 with `kill -9`, its commands keep running until they next write or you kill them.
 See [ADR-0034](docs/adr/0034-output-monitor.md).
 
+## Turns jcode starts
+
+The model can run a command in the background and ask to be woken when it ends
+(`bash` with `run_in_background` and `wake`). eht stays attached to the Session
+on screen after a turn, so that jcode can start that turn while you are away.
+It is shown like any other, marked `woken by jcode`, under the same folder
+trust, hooks, questions and mode. What you type meanwhile joins it, and Esc
+cancels it.
+
+eht does not listen in these cases, and jcode then hands the notice to the model
+with your next prompt:
+
+- before the Session's first turn in this eht process, or after you leave it
+  with `/new`, `/open` or `/resume`;
+- in a Session that ran a [`/loop`](#loop) turn, so that nothing the loop left
+  behind escapes its token budget and tool restrictions;
+- after a turn that failed or was cancelled, after a change of mode or Plan
+  Mode, and after the connection to jcode closed (eht says so once).
+
+See [ADR-0035](docs/adr/0035-turns-jcode-starts.md).
+
 ## Session settings
 
 - **Provider**: The SDK does not expose provider selection when creating a

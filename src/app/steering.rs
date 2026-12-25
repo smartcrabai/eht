@@ -11,11 +11,11 @@ use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use jcode_sdk::api::ApiEvent;
-use jcode_sdk::{ErrorKind, EventStream, JcodeClient};
+use jcode_sdk::{ErrorKind, JcodeClient};
 use serde_json::json;
 
 use super::{
-    ActiveRun, EVENT_POLL_INTERVAL, Inner, RunControl, TurnPrompt, expand_ultracode, lock,
+    ActiveRun, EVENT_POLL_INTERVAL, Feed, Inner, RunControl, TurnPrompt, expand_ultracode, lock,
 };
 use crate::input_queue::InputQueue;
 
@@ -178,7 +178,7 @@ impl Inner {
         session_id: &str,
         control: &RunControl,
         client: &JcodeClient,
-        events: &EventStream,
+        events: &Feed,
         mut stopped: bool,
     ) -> Settled {
         let taken = self.close_steering(session_id, control);

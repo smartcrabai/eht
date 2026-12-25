@@ -3591,8 +3591,8 @@ impl EhtApp {
         server: &mcp::write::NewServer,
     ) -> Result<String> {
         self.inner.require_trust(workspace)?;
-        let message = mcp::write::add(env, workspace, server)?;
-        Ok(self.mcp_written(message, workspace, server.scope))
+        let written = mcp::write::add(env, workspace, server)?;
+        Ok(self.mcp_written(written, workspace))
     }
 
     /// `/mcp remove`, `enable` and `disable` (ADR-0032).
@@ -3609,26 +3609,26 @@ impl EhtApp {
         change: mcp::write::Change,
     ) -> Result<String> {
         self.inner.require_trust(workspace)?;
-        let message = mcp::write::change(env, workspace, name, scope, change)?;
-        Ok(self.mcp_written(message, workspace, scope))
+        let written = mcp::write::change(env, workspace, name, scope, change)?;
+        Ok(self.mcp_written(written, workspace))
     }
 
-    /// A project change alters what the folder's approval covers. EHT leaves the
-    /// record alone, so it asks again (ADR-0029).
-    fn mcp_written(
-        &self,
-        mut message: String,
-        workspace: &std::path::Path,
-        scope: mcp::Scope,
-    ) -> String {
-        if scope == mcp::Scope::Project && self.inner.require_trust(workspace).is_err() {
-            let path = crate::trust::printable(&workspace.to_string_lossy());
-            message = format!(
-                "{message}\nThe folder's content changed: quit eht and run `eht {path}` to \
-                 approve it. Until then no Session or turn starts here."
-            );
+    /// Say when a change applies. A project change alters what the folder's
+    /// approval covers, and EHT leaves the record alone (ADR-0029): then no
+    /// Session or turn starts until EHT was run again, `/new` included.
+    fn mcp_written(&self, written: mcp::write::Written, workspace: &std::path::Path) -> String {
+        let mcp::write::Written { message, changed } = written;
+        if !changed {
+            return message;
         }
-        message
+        if self.inner.require_trust(workspace).is_ok() {
+            return format!("{message}\nChanges apply from the next /new.");
+        }
+        let path = crate::trust::printable(&workspace.to_string_lossy());
+        format!(
+            "{message}\nQuit eht and run `eht {path}` to review and use the change: this \
+             session takes no further turns."
+        )
     }
 
     /// Where the tokens of a loop's child sessions are counted.

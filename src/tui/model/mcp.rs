@@ -232,13 +232,14 @@ impl Model {
         // Claude Code's entries are read-only.
         let scope = server.scope.filter(|scope| *scope != Scope::Claude);
         if let Some(scope) = scope {
-            let file = if scope == Scope::Project {
-                ".mcp.json"
+            // A project change needs the folder approved again (ADR-0029).
+            let (file, applies) = if scope == Scope::Project {
+                (".mcp.json", "after eht is run again")
             } else {
-                "jcode's mcp.json"
+                ("jcode's mcp.json", "from the next /new")
             };
             let toggle = if server.enabled { "disable" } else { "enable" };
-            actions.push((toggle, format!("in {file}, from the next /new")));
+            actions.push((toggle, format!("in {file}, {applies}")));
             actions.push(("remove", format!("from {file}")));
         }
         let name = server.name.clone();

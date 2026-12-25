@@ -23,11 +23,12 @@ fn exists(fixture: &Fixture, path: &str) -> bool {
 }
 
 fn added(fixture: &Fixture, line: &str) -> Result<String> {
-    add(&fixture.env, &fixture.workspace, &parse_add(line).unwrap())
+    let server = parse_add(line).unwrap();
+    add(&fixture.env, &fixture.workspace, &server).map(|written| written.message)
 }
 
 fn changed(fixture: &Fixture, name: &str, scope: Scope, what: Change) -> Result<String> {
-    change(&fixture.env, &fixture.workspace, name, scope, what)
+    change(&fixture.env, &fixture.workspace, name, scope, what).map(|written| written.message)
 }
 
 #[cfg(unix)]
@@ -47,7 +48,6 @@ fn add_writes_only_jcodes_file_or_with_project_scope_the_workspaces() {
 
     let message = added(&fixture, "a -- npx -y @scope/server /tmp").unwrap();
     assert!(message.contains("Added MCP server `a`"), "{message}");
-    assert!(message.ends_with(APPLIES), "{message}");
     assert_eq!(
         json_of(&fixture, USER),
         json!({"mcpServers": {"a": {"command": "npx", "args": ["-y", "@scope/server", "/tmp"]}}})
@@ -317,7 +317,6 @@ fn disable_and_enable_set_what_jcode_reads() {
     );
     let message = changed(&fixture, "a", Scope::User, Change::Disable).unwrap();
     assert!(message.starts_with("Disabled MCP server `a`"), "{message}");
-    assert!(message.ends_with(APPLIES), "{message}");
     assert_eq!(json_of(&fixture, USER)["servers"]["a"]["enabled"], false);
     let message = changed(&fixture, "a", Scope::User, Change::Disable).unwrap();
     assert!(message.contains("already disabled"), "{message}");

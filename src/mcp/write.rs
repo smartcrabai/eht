@@ -486,14 +486,31 @@ fn unset_variables(target: &Target) -> Vec<String> {
     names
 }
 
-const APPLIES: &str = "Changes apply from the next /new.";
+/// What `add` or `change` did.
+#[derive(Debug)]
+pub struct Written {
+    /// What to tell the user, without when it applies: that depends on whether
+    /// the folder is still approved.
+    pub message: String,
+    /// False when the entry already was as asked.
+    pub changed: bool,
+}
 
-/// `/mcp add`; what to tell the user.
+impl Written {
+    fn changed(message: String) -> Self {
+        Self {
+            message,
+            changed: true,
+        }
+    }
+}
+
+/// `/mcp add`.
 ///
 /// # Errors
 ///
 /// Returns why nothing was written.
-pub fn add(env: &Environment, workspace: &Path, server: &NewServer) -> Result<String> {
+pub fn add(env: &Environment, workspace: &Path, server: &NewServer) -> Result<Written> {
     let _writing = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
     let (path, dir) = writable(env, workspace, server.scope)?;
     // jcode imports Codex's servers only while its own file is missing, so let
@@ -557,8 +574,7 @@ pub fn add(env: &Environment, workspace: &Path, server: &NewServer) -> Result<St
             }
         );
     }
-    let _ = write!(message, "\n{APPLIES}");
-    Ok(message)
+    Ok(Written::changed(message))
 }
 
 /// Why `name` cannot be changed in the file of `scope`, which lacks it.
@@ -590,8 +606,7 @@ fn elsewhere(env: &Environment, workspace: &Path, name: &str, scope: Scope) -> a
     }
 }
 
-/// `/mcp remove`, `enable` or `disable` in the file of `scope`; what to tell the
-/// user.
+/// `/mcp remove`, `enable` or `disable` in the file of `scope`.
 ///
 /// # Errors
 ///
@@ -603,7 +618,7 @@ pub fn change(
     name: &str,
     scope: Scope,
     change: Change,
-) -> Result<String> {
+) -> Result<Written> {
     let _writing = WRITING.lock().unwrap_or_else(PoisonError::into_inner);
     let (path, dir) = writable(env, workspace, scope)?;
     let mut file = File::open(path.clone(), &dir)?;
@@ -623,8 +638,7 @@ pub fn change(
                 printable(&used.to_string_lossy())
             );
         }
-        let _ = write!(message, "\n{APPLIES}");
-        return Ok(message);
+        return Ok(Written::changed(message));
     }
     let enable = change == Change::Enable;
     let state = if enable { "enabled" } else { "disabled" };
@@ -639,7 +653,10 @@ pub fn change(
         );
     }
     if current.is_enabled() == enable {
-        return Ok(format!("`{shown_name}` is already {state} in {shown}."));
+        return Ok(Written {
+            message: format!("`{shown_name}` is already {state} in {shown}."),
+            changed: false,
+        });
     }
     let mut fields: Object = serde_json::from_str(entry.get())
         .map_err(|_| anyhow!("`{shown_name}` in {shown} is not an object: nothing was changed"))?;
@@ -655,9 +672,9 @@ pub fn change(
     file.servers.set(name, raw(fields.render(4))?);
     file.store()?;
     let verb = if enable { "Enabled" } else { "Disabled" };
-    Ok(format!(
-        "{verb} MCP server `{shown_name}` in {shown}.\n{APPLIES}"
-    ))
+    Ok(Written::changed(format!(
+        "{verb} MCP server `{shown_name}` in {shown}."
+    )))
 }
 
 #[cfg(test)]

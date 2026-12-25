@@ -353,7 +353,7 @@ fn a_server_offers_the_changes_of_its_scope() {
         "{shown}"
     );
     assert!(
-        shown.contains("in .mcp.json, from the next /new"),
+        shown.contains("in .mcp.json, after eht is run again"),
         "{shown}"
     );
     press(&mut model, KeyCode::Down);

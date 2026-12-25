@@ -293,8 +293,9 @@ tracker  claude   http   on   failed
 ### Changing servers
 
 `add`, `remove`, `disable` and `enable` run only when you type them or pick them
-from a server's actions; the model has no tool for them. **Changes apply from the
-next `/new`.**
+from a server's actions; the model has no tool for them. **A change to the user
+file applies from the next `/new`; a change to `.mcp.json` needs EHT run again
+(below).**
 
 ```
 /mcp add files -- npx -y @modelcontextprotocol/server-filesystem /tmp
@@ -322,7 +323,9 @@ next `/new`.**
   directory or the workspace.
 - **Project changes need your approval again**: `.mcp.json` is part of what
   [folder trust](#folder-trust) approves. After `--scope project`, quit EHT and
-  run `eht <workspace>`; until then no Session or turn starts there.
+  run `eht <workspace>` to review and use the change. Until then no Session or
+  turn starts there, `/new` included, and the open Session takes no further
+  turns. A change that leaves the folder without commands needs no review.
 
 This needs a jcode that has `jcode mcp list --json` (tried with 1.10.1).
 

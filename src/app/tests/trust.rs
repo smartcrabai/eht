@@ -200,14 +200,14 @@ fn a_project_change_by_mcp_asks_for_the_folder_again() {
         .app
         .mcp_add(&jcode.env, h.workspace.path(), &server)
         .unwrap();
-    assert!(!message.contains("approve"), "{message}");
+    assert!(message.ends_with("from the next /new."), "{message}");
 
     let server = write::parse_add("new --scope project -- c").unwrap();
     let message = h
         .app
         .mcp_add(&jcode.env, h.workspace.path(), &server)
         .unwrap();
-    assert!(message.contains("to approve it"), "{message}");
+    assert!(message.contains("run `eht "), "{message}");
     assert_eq!(record(h.workspace.path()), before);
     let path = h.workspace.path().to_string_lossy().into_owned();
     assert_refused(h.app.create_native_session(AUTO_PROVIDER, &path));
@@ -224,4 +224,76 @@ fn a_project_change_by_mcp_asks_for_the_folder_again() {
         std::fs::read(h.workspace.path().join(".mcp.json")).unwrap(),
         written
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn every_project_write_says_to_run_eht_again_and_refuses_from_then_on() {
+    use crate::mcp::{Scope, write};
+
+    let h = fixture();
+    let jcode = crate::mcp::tests::Fixture::new("echo '[]'");
+    let workspace = h.workspace.path();
+    let session = h
+        .app
+        .seed_session(workspace, "sdk-session", SessionStatus::Idle);
+    let path = workspace.to_string_lossy().into_owned();
+    let restart = format!(
+        "\nQuit eht and run `eht {path}` to review and use the change: this session takes no \
+         further turns."
+    );
+    let approve = |servers: &str| {
+        std::fs::write(workspace.join(".mcp.json"), servers).unwrap();
+        crate::trust::trust_for_tests(workspace);
+        h.app.resume_session(&session.id).unwrap();
+    };
+    let refused = |message: String| {
+        assert!(message.ends_with(&restart), "{message}");
+        assert!(!message.contains("/new"), "{message}");
+        assert_refused(h.app.send_prompt(&session.id, "hello"));
+        assert_refused(h.app.create_native_session(AUTO_PROVIDER, &path));
+        assert_refused(h.app.resume_session(&session.id));
+    };
+    let change = |name, scope, what| {
+        h.app
+            .mcp_change(&jcode.env, workspace, name, scope, what)
+            .unwrap()
+    };
+    let two = r#"{"mcpServers":{"s":{"command":"c"},"t":{"command":"c"}}}"#;
+
+    approve(two);
+    let server = write::parse_add("new --scope project -- c").unwrap();
+    refused(h.app.mcp_add(&jcode.env, workspace, &server).unwrap());
+    approve(two);
+    refused(change("s", Scope::Project, write::Change::Disable));
+    approve(r#"{"mcpServers":{"s":{"command":"c","enabled":false}}}"#);
+    refused(change("s", Scope::Project, write::Change::Enable));
+    approve(two);
+    refused(change("s", Scope::Project, write::Change::Remove));
+
+    // The user file is not the folder's: its changes apply from `/new`.
+    approve(two);
+    let server = write::parse_add("mine -- c").unwrap();
+    let message = h.app.mcp_add(&jcode.env, workspace, &server).unwrap();
+    assert!(
+        message.ends_with("\nChanges apply from the next /new."),
+        "{message}"
+    );
+    for what in [write::Change::Disable, write::Change::Remove] {
+        let message = change("mine", Scope::User, what);
+        assert!(
+            message.ends_with("\nChanges apply from the next /new."),
+            "{message}"
+        );
+    }
+    assert!(h.app.create_native_session(AUTO_PROVIDER, &path).is_ok());
+
+    // Without a command left there is nothing to approve.
+    approve(r#"{"mcpServers":{"s":{"command":"c"}}}"#);
+    let message = change("s", Scope::Project, write::Change::Remove);
+    assert!(
+        message.ends_with("\nChanges apply from the next /new."),
+        "{message}"
+    );
+    assert!(h.app.create_native_session(AUTO_PROVIDER, &path).is_ok());
 }

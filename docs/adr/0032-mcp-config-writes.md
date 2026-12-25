@@ -23,8 +23,11 @@ ADR-0015 had EHT leave the user's MCP configuration untouched. Browsing alone
   `AUTHORIZATION` takes only `${VAR}` references. No message repeats a value, and
   a refused line is not kept in the composer's history.
 - A project change alters what folder trust (ADR-0029) approved. EHT does not
-  update the approval, so it asks again before the next session or turn.
-- Changes apply from the next `/new`. Running sessions are left alone.
+  update the approval. It refuses every new session and turn there, `/new`
+  included, until it was quit and run again and the user reviewed the folder, and
+  its message says so.
+- A change to the user file applies from the next `/new`. Running sessions are
+  left alone.
 - Before it creates a missing user file, EHT runs `jcode mcp list`: jcode imports
   Codex's servers only while that file is missing.
 

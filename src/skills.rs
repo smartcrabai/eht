@@ -306,7 +306,7 @@ mod tests {
         );
         assert_eq!(clean("\u{202e}x\u{0}\u{9b}31m\u{85}y\u{2028}z"), "x31my z");
         assert_eq!(clean("unfinished \u{1b}[31"), "unfinished");
-        assert_eq!(clean("日本語 👩‍💻"), "日本語 👩‍💻");
+        assert_eq!(clean("café 👩‍💻"), "café 👩‍💻");
     }
 
     #[test]

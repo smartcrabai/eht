@@ -5,15 +5,17 @@ use quint_connect::{Driver, State, Step, quint_run, switch};
 use serde::Deserialize;
 
 use super::steering::Screen;
-use super::woken::{REF, attached, until_status};
+use super::woken::{REF, opened, task, until_status};
 use super::*;
 
 #[derive(Debug, Deserialize, PartialEq)]
+#[expect(clippy::struct_excessive_bools, reason = "the model's variables")]
 struct SpecState {
     turn: String,
     listening: bool,
     looped: bool,
     planning: bool,
+    pending: bool,
 }
 
 struct World {
@@ -21,21 +23,21 @@ struct World {
     id: String,
     turn: &'static str,
     planning: bool,
+    pending: bool,
     /// Numbers the inputs of the loop's turns.
     loops: u32,
 }
 
 impl World {
-    /// The model starts with no turn behind it, so EHT does not listen yet.
     fn new() -> Self {
-        let (screen, id) = attached(None);
-        screen.app.inner.detach(&id);
+        let (screen, id) = opened(None);
         lock(&screen.fake.state).hold_every_turn = true;
         Self {
             screen,
             id,
             turn: "none",
             planning: false,
+            pending: false,
             loops: 0,
         }
     }
@@ -82,7 +84,25 @@ impl World {
         self.ended();
     }
 
+    fn start_task(&mut self) {
+        task(&self.screen, "t", &json!({}));
+        self.pending = true;
+    }
+
+    /// The task ends and wakes nobody, as a cancelled one does.
+    fn drop_task(&mut self) {
+        task(
+            &self.screen,
+            "t",
+            &json!({"status": "failed", "wake": false}),
+        );
+        self.pending = false;
+        wait_until(|| !lock(&self.screen.app.inner.attached).contains_key(&self.id));
+    }
+
     fn wake(&mut self) {
+        task(&self.screen, "t", &json!({"status": "completed"}));
+        self.pending = false;
         assert!(self.screen.fake.wake(REF), "EHT is not attached");
         until_status(&mut self.screen, SessionStatus::Running);
         self.turn = "woken";
@@ -115,6 +135,8 @@ impl Driver for WokenDriver {
             loopTurn => world.loop_turn(),
             finish => world.finish(),
             cancel => world.cancel(),
+            startTask => world.start_task(),
+            dropTask => world.drop_task(),
             wake => world.wake(),
             togglePlan => world.toggle_plan(),
         })
@@ -131,6 +153,7 @@ impl State<WokenDriver> for SpecState {
             listening: lock(&inner.attached).contains_key(&world.id),
             looped: lock(&inner.looped).contains(&world.id),
             planning: world.planning,
+            pending: world.pending,
         })
     }
 }

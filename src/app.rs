@@ -20,10 +20,11 @@ mod steering;
 mod woken;
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::fs::File;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Result, anyhow, bail};
 use jcode_sdk::api::{ApiEvent, ErrorCode};
@@ -274,6 +275,10 @@ struct RunControl {
     monitor: Option<String>,
     /// A turn that may not write: Plan Mode or `PlanGoal` planning.
     planning: AtomicBool,
+    /// Set for a turn that jcode started.
+    woken_at: OnceLock<SystemTime>,
+    /// The lock a turn that jcode started holds on from the idle connection.
+    waiting: OnceLock<Arc<File>>,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -574,6 +579,8 @@ struct Inner {
     question_wait: Mutex<Duration>,
     runs: Mutex<HashMap<String, ActiveRun>>,
     /// By Session id, the connection that stays attached between two turns.
+    /// Where jcode keeps the status files of its background tasks.
+    task_dir: Mutex<PathBuf>,
     attached: Mutex<HashMap<String, Attached>>,
     /// The Session on screen, the only one EHT stays attached to.
     current: Mutex<Option<String>>,
@@ -3859,6 +3866,7 @@ impl Inner {
             pending: Mutex::new(HashMap::new()),
             question_wait: Mutex::new(QUESTION_CONTINUATION_TIMEOUT),
             runs: Mutex::new(HashMap::new()),
+            task_dir: Mutex::new(woken::task_dir()),
             attached: Mutex::default(),
             current: Mutex::default(),
             looped: Mutex::default(),
@@ -4267,7 +4275,8 @@ fn drive_turn(
     inner.remember_provider(session_id, runtime.provider.as_deref());
     woken::after_the_old_owner(|| {
         configure_session_tools(&client, &native_ref, &tools, plan_mode, control.of_loop)
-    })?;
+    })
+    .map_err(|error| inner.explain_refusal(&session.workspace.path, &native_ref, error))?;
     {
         let runs = lock(&inner.runs);
         if runs.get(session_id).is_none_or(|run| run.turn != turn) {

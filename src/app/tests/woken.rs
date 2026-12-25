@@ -10,13 +10,48 @@ use crate::tui::model::Action;
 
 pub(super) const REF: &str = "sdk-session";
 
-/// A Session that had one turn of the user's, with the real connections: one per
-/// turn, and EHT still attached after it. `config` is the folder's config.
+/// Write the status file jcode keeps of a background task, as `fields` over one
+/// that runs and wakes [`REF`] when it ends.
+pub(super) fn task(screen: &Screen, name: &str, fields: &Value) {
+    let mut task = json!({
+        "task_id": name, "tool_name": "bash", "session_id": REF,
+        "status": "running", "notify": true, "wake": true,
+    });
+    for (key, value) in fields.as_object().unwrap() {
+        task[key] = value.clone();
+    }
+    std::fs::write(
+        task_dir(screen).join(format!("{name}.status.json")),
+        task.to_string(),
+    )
+    .unwrap();
+}
+
+fn task_dir(screen: &Screen) -> std::path::PathBuf {
+    screen.workspace.path().join("tasks")
+}
+
+/// Whether EHT listens between turns.
+fn listens(screen: &Screen, id: &str) -> bool {
+    lock(&screen.app.inner.attached).contains_key(id)
+}
+
+/// A Session with a background task pending that had one turn of the user's,
+/// with the real connections: one per turn, and EHT still attached after it.
+/// `config` is the folder's config.
 pub(super) fn attached(config: Option<&str>) -> (Screen, String) {
+    let (mut screen, id) = opened(config);
+    task(&screen, "pending", &json!({}));
+    turn_of_the_user(&mut screen, "hello");
+    (screen, id)
+}
+
+/// A resumed Session with no turn and no task yet.
+pub(super) fn opened(config: Option<&str>) -> (Screen, String) {
     let fake = FakeHarness::start();
     let sink = Arc::new(Recorder::default());
     let app = app_with_sink(&fake, Arc::clone(&sink));
-    let mut screen = Screen::on(app, sink, fake);
+    let screen = Screen::on(app, sink, fake);
     if let Some(config) = config {
         let dir = screen.workspace.path().join(".eht");
         std::fs::create_dir_all(&dir).unwrap();
@@ -25,7 +60,8 @@ pub(super) fn attached(config: Option<&str>) -> (Screen, String) {
     }
     let id = screen.app.list_sessions()[0].id.clone();
     screen.app.resume_session(&id).unwrap();
-    turn_of_the_user(&mut screen, "hello");
+    std::fs::create_dir_all(task_dir(&screen)).unwrap();
+    *lock(&screen.app.inner.task_dir) = task_dir(&screen);
     (screen, id)
 }
 
@@ -136,7 +172,7 @@ fn a_permission_and_a_question_of_a_woken_turn_reach_the_user() {
     wake(&mut screen);
     screen.fake.ask_permission("request-1");
     until_status(&mut screen, SessionStatus::WaitingForInput);
-    assert!(screen.rows().contains("Allow bash?"), "{}", screen.rows());
+    screen.until(|screen| screen.rows().contains("Allow bash?"));
     screen.fake.finish();
     until_status(&mut screen, SessionStatus::Idle);
 }
@@ -327,4 +363,114 @@ fn quitting_cancels_a_woken_turn() {
     screen.app.shutdown();
     assert_eq!(lock(&screen.fake.state).cancel_count, 1);
     wait_until(|| !screen.fake.is_attached(REF));
+}
+
+#[test]
+fn with_no_background_work_the_turn_leaves_nothing_attached() {
+    let (mut screen, id) = opened(None);
+    turn_of_the_user(&mut screen, "hello");
+    assert!(!listens(&screen, &id));
+    wait_until(|| !screen.fake.is_attached(REF));
+}
+
+#[test]
+fn eht_stays_attached_only_for_a_task_that_can_wake_the_session() {
+    for (fields, stays) in [
+        (json!({}), true),
+        (json!({"wake": false, "tool_name": "selfdev-build"}), true),
+        // jcode reviews a long command that reports, wake or not.
+        (json!({"wake": false}), true),
+        (json!({"wake": false, "notify": false}), false),
+        (
+            json!({"wake": false, "notify": false, "stall_wake_seconds": 60}),
+            true,
+        ),
+        (json!({"wake": false, "tool_name": "agentgrep"}), false),
+        (json!({"session_id": "another"}), false),
+        (json!({"status": "failed", "wake": false}), false),
+        // Left "running" by a daemon that died.
+        (json!({"owner_pid": i32::MAX}), false),
+        (json!({"owner_pid": i32::MAX, "detached": true}), true),
+    ] {
+        let (mut screen, id) = opened(None);
+        task(&screen, "t", &fields);
+        turn_of_the_user(&mut screen, "hello");
+        assert_eq!(listens(&screen, &id), stays, "{fields}");
+    }
+}
+
+#[test]
+fn after_the_woken_turn_with_nothing_pending_eht_detaches() {
+    let (mut screen, id) = attached(None);
+    task(&screen, "pending", &json!({"status": "completed"}));
+    wake(&mut screen);
+    screen.fake.finish();
+    until_status(&mut screen, SessionStatus::Idle);
+    wait_until(|| !screen.fake.is_attached(REF));
+    assert!(!listens(&screen, &id));
+}
+
+#[test]
+fn a_task_that_ends_without_a_wake_releases_the_connection() {
+    let (screen, id) = attached(None);
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(listens(&screen, &id), "released while the task runs");
+    task(
+        &screen,
+        "pending",
+        &json!({"status": "failed", "wake": false}),
+    );
+    wait_until(|| !screen.fake.is_attached(REF));
+    assert!(!listens(&screen, &id));
+}
+
+#[test]
+fn a_second_client_is_told_why_it_is_refused_until_nothing_is_pending() {
+    let (mut screen, id) = attached(None);
+    // Also after the connection went through a turn that jcode started and one
+    // more of the user's.
+    wake(&mut screen);
+    screen.fake.finish();
+    until_status(&mut screen, SessionStatus::Idle);
+    turn_of_the_user(&mut screen, "more");
+    let sink = Arc::new(Recorder::default());
+    let second = app_with_sink(&screen.fake, Arc::clone(&sink));
+    let other = second.seed_session(screen.workspace.path(), REF, SessionStatus::Idle);
+    second.send_prompt(&other.id, "from the second").unwrap();
+    wait_until(|| {
+        sink.payloads("stream")
+            .iter()
+            .any(|payload| payload["error"] == true)
+    });
+    let errors: Vec<_> = sink
+        .payloads("stream")
+        .into_iter()
+        .filter(|payload| payload["error"] == true)
+        .map(|payload| payload["text"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        errors,
+        [
+            "another eht window is waiting for a background task in this session: close it, \
+             or send again when the task is done"
+        ]
+    );
+    assert_eq!(sent(&screen), ["hello", "more"]);
+
+    task(
+        &screen,
+        "pending",
+        &json!({"status": "failed", "wake": false}),
+    );
+    wait_until(|| !listens(&screen, &id));
+    send_and_settle(&screen.fake, &second, &other.id);
+}
+
+#[test]
+fn a_second_client_works_when_nothing_was_left_pending() {
+    let (mut screen, _) = opened(None);
+    turn_of_the_user(&mut screen, "hello");
+    let second = app_with_sink(&screen.fake, Arc::new(Recorder::default()));
+    let other = second.seed_session(screen.workspace.path(), REF, SessionStatus::Idle);
+    send_and_settle(&screen.fake, &second, &other.id);
 }

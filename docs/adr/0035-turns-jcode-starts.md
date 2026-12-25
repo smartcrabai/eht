@@ -15,9 +15,15 @@ results are accepted.
 
 ## Decision
 
-- After a turn that ends well, eht keeps that connection attached and reads it
-  on a thread that blocks. Nothing polls. It listens only to the Session on
-  screen, after a turn of its own in this process.
+- An attached client also owns the Session's tools: a second eht on the same
+  Session is refused while the first stays attached. So eht stays attached only
+  while jcode may still wake the Session, and otherwise closes the connection
+  with the turn, as before.
+- While something is pending after a turn that ends well, eht keeps that
+  connection and reads it on a thread. Every 2 seconds the thread looks whether
+  anything is still pending, and closes the connection when nothing is. It
+  listens only to the Session on screen, after a turn of its own in this
+  process.
 - A woken turn runs through the same code as a prompt's turn: hooks, permission
   requests and questions, interrupt, the queue for what you type, status. A
   `woken by jcode` line marks it.
@@ -39,6 +45,32 @@ results are accepted.
   and a message sent then would block the connection that has to return the
   turn's tool results.
 - A dropped connection is reported once. The next prompt attaches again.
+- While it is attached, eht holds a lock on a file under its state directory. A
+  second eht that jcode refuses finds it and says that another eht window is
+  waiting for a background task, instead of showing jcode's refusal.
+
+## What is pending
+
+The SDK has no call that lists background tasks, and no event says that one is
+pending. The closest reliable signal is what jcode itself acts on: one
+`<id>.status.json` per task in `jcode-bg-tasks` under the temporary directory.
+This is not an API, so it was read in jcode 1.11.7. A task of the Session is
+pending when
+
+- it is running, its daemon is alive (or it is detached), and it has `wake`, or
+  `stall_wake_seconds`, or it is a `bash` or `selfdev-build` task with `notify`.
+  jcode reviews such a command after 5 minutes, then less often, whether or not
+  `wake` was asked, and `notify` is on unless the model turns it off;
+- or it ended with `wake` less than 10 seconds ago, so that the turn may still
+  be on its way.
+
+A file that cannot be read counts as nothing pending, as does a daemon that has
+another `TMPDIR` than eht. The mistake is then the old behaviour: the notice
+waits for the next prompt.
+
+Two other things can make jcode start a turn and leave no such file: messages
+and worker reports of a `swarm`, and a background `await_members`. eht does not
+stay attached for them. jcode then queues them for the next prompt.
 
 `schedule` stays blocked (ADR-0031). `tests/formal/woken.qnt` models when eht
 listens and is replayed against the implementation.
@@ -47,6 +79,9 @@ listens and is replayed against the implementation.
 
 - A woken turn costs tokens without a prompt of yours, as it does in jcode's own
   clients.
+- A long-running command, such as a development server started in the
+  background, keeps eht attached for as long as it runs, because jcode may wake
+  the model for it.
 - A woken turn of a Session you left (`/new`, `/open`, `/resume`) that already
   runs is read to its end; no further one is started there.
 - If jcode wakes a Session in the moment between eht configuring the tools and

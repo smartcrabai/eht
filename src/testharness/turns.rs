@@ -50,6 +50,21 @@ impl FakeHarnessState {
             .push((session_id.into(), Arc::downgrade(writer)));
     }
 
+    /// Make `writer`'s connection the owner of the session's tools, unless
+    /// another open one is.
+    pub(super) fn own_tools(&mut self, session_id: &str, writer: &Writer) -> bool {
+        let taken = self
+            .tool_owners
+            .get(session_id)
+            .and_then(Weak::upgrade)
+            .is_some_and(|owner| !Arc::ptr_eq(&owner, writer));
+        if !taken {
+            self.tool_owners
+                .insert(session_id.into(), Arc::downgrade(writer));
+        }
+        !taken
+    }
+
     /// The latest connection that is still attached to `session_id`.
     fn attached_writer(&mut self, session_id: &str) -> Option<Writer> {
         self.attached_writers

@@ -5,7 +5,7 @@
 ### Turns jcode starts
 
 - When a background command wakes the model while eht is idle, the turn is now shown (marked `woken by jcode`), its eht tool calls are answered, and Esc or Ctrl+C cancels it. Before, jcode held the notice until your next prompt ([turns jcode starts](README.md#turns-jcode-starts)).
-- eht stays attached to the Session on screen after a turn to get them, but not after a `/loop` turn, a failed or cancelled turn, or a change of mode or Plan Mode.
+- eht stays attached to the Session on screen only while a background task may still wake it, and not after a `/loop` turn, a failed or cancelled turn, or a change of mode or Plan Mode. A second eht on that Session is told that another window is waiting.
 
 ### Monitors
 

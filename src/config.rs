@@ -41,6 +41,9 @@ pub struct ModelsConfig {
     pub plan: Option<ModelSpec>,
     /// Model for `eht_subagent` child sessions; unset uses the parent's.
     pub subagent: Option<ModelSpec>,
+    /// Models a child session continues on; unset uses `fallback`, empty turns
+    /// it off.
+    pub subagent_fallback: Option<Vec<ModelSpec>>,
     /// Model for the read-only advisor; unset disables the advisor.
     pub advisor: Option<ModelSpec>,
     /// Reasoning effort of a model spec that names none; unset keeps the jcode default.
@@ -184,6 +187,10 @@ impl Config {
                 fallback: over.models.fallback.or(self.models.fallback),
                 plan: over.models.plan.or(self.models.plan),
                 subagent: over.models.subagent.or(self.models.subagent),
+                subagent_fallback: over
+                    .models
+                    .subagent_fallback
+                    .or(self.models.subagent_fallback),
                 advisor: over.models.advisor.or(self.models.advisor),
                 reasoning_effort: over
                     .models

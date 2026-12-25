@@ -231,6 +231,7 @@ Every field is documented for AI agents in the
 models:
   default: claude-opus-4-5:low # model for new Sessions, optionally :<effort>
   fallback: [gpt-5.5]          # models a failing turn continues on
+  subagent_fallback: [gpt-5.5:low] # the same for children; unset: fallback, []: never
   reasoning_effort: high       # for specs without :<effort>
 ui:
   visibility:                  # hidden|rolling|full
@@ -242,6 +243,15 @@ ui:
 
 List models of another provider in `models.fallback`: jcode holds a
 rate-limited provider for some minutes and fails all of its models.
+
+Subagents and workflow agents fall back too, on `models.subagent_fallback`, or
+on `models.fallback` when that is unset; `[]` keeps them on their model. The
+rules are the Session's, with one difference: a child that already showed text
+or ran a tool continues without asking, in the same child session, and is never
+given its task again. A child on a named profile needs the connection prefix to
+reach another provider (`claude-api:claude-sonnet-4-6`): a bare id stays on
+that profile. A model that failed is skipped by children and the
+Session alike for 30 minutes.
 
 Every model in `models.*` and `routing.candidates` may end in `:<effort>`
 (`none|minimal|low|medium|high|xhigh|max`), as in `claude-opus-5-6:low`. Colons

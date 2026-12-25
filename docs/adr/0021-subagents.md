@@ -11,6 +11,9 @@ the child's `TurnDone` and returns the accumulated report text as the tool
 result; a cancellation or the thirty-minute backstop returns the partial
 report as a tool error, which the parent model reads.
 
+A child whose model fails continues on another one
+([ADR-0027](0027-model-fallback.md#child-sessions)).
+
 Concurrency is capped at two running children process-wide (a counting
 semaphore in `Inner`); a third invocation waits for a slot and abandons the
 wait if the parent turn is cancelled. Cancellation wiring: the handler polls

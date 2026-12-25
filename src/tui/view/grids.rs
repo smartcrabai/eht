@@ -721,6 +721,7 @@ fn oversized_workflows_grids_keep_the_selection_visible() {
             result: None,
             error: None,
             tool_calls: vec![],
+            model: None,
         };
         model.set_workflow_runs(vec![WorkflowRunView {
             id: "oversized-run".into(),

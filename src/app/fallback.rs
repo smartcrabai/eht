@@ -1,5 +1,6 @@
 //! Model fallback (ADR-0027): when a turn fails for a reason another model can
-//! fix, continue it on the next model of `models.fallback`.
+//! fix, continue it on the next model of `models.fallback`. Child sessions go
+//! by the same rules with `models.subagent_fallback`.
 //!
 //! The shared rules (which failures count, the cooldown, the next step) come
 //! from `jcode-fallback`. What is EHT's own: it never continues by itself once
@@ -19,9 +20,12 @@ use jcode_sdk::api::ApiEvent;
 use jcode_sdk::{EventStream, JcodeClient};
 use serde_json::json;
 
-use super::{EVENT_POLL_INTERVAL, Inner, RunControl, apply_effort, configure_session_tools};
+use super::{
+    EVENT_POLL_INTERVAL, Inner, RunControl, apply_effort, configure_session_tools, put_effort,
+};
 use crate::config::Config;
 use crate::models::{self, ModelSpec};
+use crate::subagent::ChildFallback;
 use crate::tools::{EhtTool, Question};
 use crate::types::{ReasoningEffort, Session};
 
@@ -49,6 +53,8 @@ pub(super) struct Fallback {
     efforts: Vec<Option<ReasoningEffort>>,
     /// The config the turn started with.
     config: Config,
+    /// The key of the configured list, for advice to the user.
+    list_key: &'static str,
     current: usize,
     next: usize,
     /// Retries already spent on the current model.
@@ -65,6 +71,22 @@ pub(super) struct Fallback {
     plan_mode: bool,
 }
 
+/// What the rules say follows a failed attempt, of a turn or of a child.
+enum Decision {
+    /// Nothing more to try: show this.
+    GiveUp(String),
+    /// Try the same model again after `delay`.
+    Retry { delay: Duration, notice: String },
+    /// Go on with the entry `index` of the chain. There is no notice for a model
+    /// jcode skipped.
+    Switch {
+        index: usize,
+        failed: String,
+        class: RetryClass,
+        notice: Option<String>,
+    },
+}
+
 /// What became of a failed attempt.
 pub(super) enum Recovery {
     /// Another attempt is on its way; its events follow.
@@ -76,16 +98,16 @@ pub(super) enum Recovery {
 }
 
 impl Fallback {
-    /// `None` without `models.fallback`: the turn then runs as it always did.
+    /// `None` with an empty list: the request then runs as it always did.
     pub(super) fn new(
         session_id: &str,
         primary: ModelSpec,
+        configured: &[ModelSpec],
         config: &Config,
         prompt: &str,
         tools: Arc<[EhtTool]>,
         plan_mode: bool,
     ) -> Option<Self> {
-        let configured = config.models.fallback.as_deref().unwrap_or_default();
         let mut chain = vec![primary.model];
         let mut efforts = vec![primary.effort];
         for spec in configured {
@@ -99,6 +121,7 @@ impl Fallback {
             chain,
             efforts,
             config: config.clone(),
+            list_key: "models.fallback",
             current: 0,
             next: 1,
             attempts: 0,
@@ -199,16 +222,23 @@ impl Inner {
         native_ref: &str,
         fallback: &mut Fallback,
     ) -> Result<()> {
-        let Some(left) = self.cooldowns.remaining(fallback.model()) else {
+        let Some((resting, left)) = self.skip_resting(fallback)? else {
             // A Session without a model is already on the runtime's own.
             let switch = session.model.is_some();
             return self.use_model(client, session, native_ref, fallback, switch);
         };
+        self.use_model(client, session, native_ref, fallback, true)?;
+        self.notice(native_ref, rest_notice(&resting, left, fallback.model()));
+        Ok(())
+    }
+
+    /// Move past a first model that rests; `Some` names it and the time left.
+    fn skip_resting(&self, fallback: &mut Fallback) -> Result<Option<(String, Duration)>> {
+        let Some(left) = self.cooldowns.remaining(fallback.model()) else {
+            return Ok(None);
+        };
         let resting = fallback.model().to_string();
-        let Some(index) =
-            self.cooldowns
-                .next_candidate(&fallback.chain, &mut fallback.next, |_| true)
-        else {
+        if !self.next_model(fallback) {
             let all: Vec<_> = fallback
                 .chain
                 .iter()
@@ -221,70 +251,73 @@ impl Inner {
                 "Every model is resting: {}. Nothing was sent.",
                 all.join(", ")
             );
-        };
-        self.remember_runtime_model(client, session, native_ref)?;
-        fallback.current = index;
-        self.use_model(client, session, native_ref, fallback, true)?;
-        self.notice(
-            native_ref,
-            format!(
-                "{resting} is resting ({} min left). Using {}.",
-                minutes(left),
+        }
+        Ok(Some((resting, left)))
+    }
+
+    /// Take the next model of the chain that does not rest, if there is one.
+    fn next_model(&self, fallback: &mut Fallback) -> bool {
+        let next = self
+            .cooldowns
+            .next_candidate(&fallback.chain, &mut fallback.next, |_| true);
+        if let Some(index) = next {
+            fallback.current = index;
+        }
+        next.is_some()
+    }
+
+    /// Put the current model in place, going on to the next one while jcode
+    /// refuses it or its effort. Nothing was sent to a refused one, so it does
+    /// not rest. `put` is told whether to set the model; `say` reports.
+    fn accepted_model(
+        &self,
+        fallback: &mut Fallback,
+        mut switch: bool,
+        say: &dyn Fn(String),
+        put: &mut dyn FnMut(&Fallback, bool) -> Result<()>,
+    ) -> Result<()> {
+        while let Err(error) = put(fallback, switch) {
+            switch = true;
+            let refused = fallback.model().to_string();
+            if !self.next_model(fallback) {
+                return Err(error);
+            }
+            say(format!(
+                "{refused} cannot be used: {error}. Using {}.",
                 fallback.model()
-            ),
-        );
+            ));
+        }
         Ok(())
     }
 
-    /// Set the current model, unless the runtime is on it, and its effort,
-    /// going on to the next one while jcode refuses either. Nothing was sent to
-    /// a refused one, so it does not rest.
+    /// Set the current model, unless the runtime is on it, and its effort.
     fn use_model(
         &self,
         client: &JcodeClient,
         session: &Session,
         native_ref: &str,
         fallback: &mut Fallback,
-        mut switch: bool,
+        switch: bool,
     ) -> Result<()> {
-        loop {
-            let set = if switch {
-                client.set_model(native_ref, fallback.model())
-            } else {
-                Ok(())
-            };
-            let applied = set.map_err(anyhow::Error::from).and_then(|()| {
-                // Read anew: an earlier attempt changed what was sent.
-                let Some(stored) = self.sessions.get(&session.id) else {
-                    return Ok(());
-                };
-                let attempt = Session {
-                    model_effort: fallback.efforts[fallback.current],
-                    ..stored
-                };
-                apply_effort(self, client, native_ref, &attempt, &fallback.config)
-            });
-            let Err(error) = applied else {
+        let say = |line| self.notice(native_ref, line);
+        self.accepted_model(fallback, switch, &say, &mut |fallback, switch| {
+            if switch {
+                // Only before leaving the request's own model.
+                if fallback.current > 0 {
+                    self.remember_runtime_model(client, session, native_ref)?;
+                }
+                client.set_model(native_ref, fallback.model())?;
+            }
+            // Read anew: an earlier attempt changed what was sent.
+            let Some(stored) = self.sessions.get(&session.id) else {
                 return Ok(());
             };
-            switch = true;
-            let refused = fallback.model().to_string();
-            let Some(index) =
-                self.cooldowns
-                    .next_candidate(&fallback.chain, &mut fallback.next, |_| true)
-            else {
-                return Err(error);
+            let attempt = Session {
+                model_effort: fallback.efforts[fallback.current],
+                ..stored
             };
-            self.remember_runtime_model(client, session, native_ref)?;
-            fallback.current = index;
-            self.notice(
-                native_ref,
-                format!(
-                    "{refused} cannot be used: {error}. Using {}.",
-                    fallback.model()
-                ),
-            );
-        }
+            apply_effort(self, client, native_ref, &attempt, &fallback.config)
+        })
     }
 
     /// A Session without a model of its own returns to the runtime's one after
@@ -358,17 +391,75 @@ impl Inner {
         if control.is_cancelled() {
             return Ok(Recovery::Stopped(None));
         }
+        match self.decide(client, native_ref, fallback, message)? {
+            Decision::GiveUp(report) => Ok(Recovery::Failed(report)),
+            Decision::Retry { delay, notice } => {
+                let failed = fallback.model().to_string();
+                self.notice(native_ref, format!("{notice} · Esc to stop"));
+                let stopped = sleep_unless(delay, || {
+                    if control.is_cancelled() {
+                        Some(Recovery::Stopped(None))
+                    } else if self.with_inputs(session_id, |queue| queue.is_waiting()) {
+                        Some(Recovery::Stopped(Some(format!(
+                            "Stopped retrying {failed}: taking your new input."
+                        ))))
+                    } else {
+                        None
+                    }
+                });
+                match stopped {
+                    Some(stopped) => Ok(stopped),
+                    None => self.resume(control, client, native_ref, fallback),
+                }
+            }
+            Decision::Switch {
+                index,
+                failed,
+                class,
+                notice,
+            } => {
+                if fallback.acted {
+                    let to = fallback.chain[index].clone();
+                    if !self.ask_to_continue(session_id, &failed, class, &to) {
+                        let report = (!control.is_cancelled()).then(|| message.to_string());
+                        return Ok(Recovery::Stopped(report));
+                    }
+                } else if let Some(notice) = notice {
+                    self.notice(native_ref, format!("{notice} · Esc to stop"));
+                }
+                if control.is_cancelled() {
+                    return Ok(Recovery::Stopped(None));
+                }
+                if let Some(session) = self.sessions.get(session_id) {
+                    self.remember_runtime_model(client, &session, native_ref)?;
+                }
+                fallback.current = index;
+                fallback.attempts = 0;
+                self.resume(control, client, native_ref, fallback)
+            }
+        }
+    }
+
+    /// The rules for the failure `message`: which failures switch, the retries
+    /// on the same model, and the cooldown of the one left behind.
+    fn decide(
+        &self,
+        client: &JcodeClient,
+        native_ref: &str,
+        fallback: &mut Fallback,
+        message: &str,
+    ) -> Result<Decision> {
         let held = message.contains(HELD);
         if is_auth_failure(message) {
             let login = runtime_login(client, native_ref)?;
-            return Ok(Recovery::Failed(format!(
+            return Ok(Decision::GiveUp(format!(
                 "Run `eht login{login}`: the login was rejected. Not switching models.\n{message}"
             )));
         }
         // A held model was not sent to: go on whatever first put it on hold.
         let Some(class) = classify_retryable(message).or(held.then_some(RetryClass::RateLimit))
         else {
-            return Ok(Recovery::Failed(message.to_string()));
+            return Ok(Decision::GiveUp(message.to_string()));
         };
         let failed = fallback.model().to_string();
         // Only a model that was really sent to rests.
@@ -398,19 +489,13 @@ impl Inner {
                 NextAction::Switch(next) => index = Some(next),
                 NextAction::Backoff(delay) => {
                     fallback.attempts += 1;
-                    self.notice(
-                        native_ref,
-                        format!(
-                            "{failed}: {} ({}). Retrying in {}s · Esc to stop",
-                            class.label(),
-                            failure_detail(class, message),
-                            delay.as_secs().max(1)
-                        ),
+                    let notice = format!(
+                        "{failed}: {} ({}). Retrying in {}s",
+                        class.label(),
+                        failure_detail(class, message),
+                        delay.as_secs().max(1)
                     );
-                    if let Some(stopped) = self.wait(session_id, control, delay, &failed) {
-                        return Ok(stopped);
-                    }
-                    return self.resume(control, client, native_ref, fallback);
+                    return Ok(Decision::Retry { delay, notice });
                 }
                 NextAction::GiveUp => {}
             }
@@ -419,33 +504,22 @@ impl Inner {
             self.cooldowns.start(&failed);
         }
         let Some(index) = index else {
-            return Ok(Recovery::Failed(Self::exhausted(fallback, held, message)));
+            return Ok(Decision::GiveUp(Self::exhausted(fallback, held, message)));
         };
-        let to = fallback.chain[index].clone();
-        if fallback.acted {
-            if !self.ask_to_continue(session_id, &failed, class, &to) {
-                let report = (!control.is_cancelled()).then(|| message.to_string());
-                return Ok(Recovery::Stopped(report));
-            }
-        } else if !held {
-            self.notice(
-                native_ref,
-                format!(
-                    "{failed}: {} ({}). Switching to {to} · Esc to stop",
-                    class.label(),
-                    failure_detail(class, message)
-                ),
-            );
-        }
-        if control.is_cancelled() {
-            return Ok(Recovery::Stopped(None));
-        }
-        if let Some(session) = self.sessions.get(session_id) {
-            self.remember_runtime_model(client, &session, native_ref)?;
-        }
-        fallback.current = index;
-        fallback.attempts = 0;
-        self.resume(control, client, native_ref, fallback)
+        let notice = (!held).then(|| {
+            format!(
+                "{failed}: {} ({}). Switching to {}",
+                class.label(),
+                failure_detail(class, message),
+                fallback.chain[index]
+            )
+        });
+        Ok(Decision::Switch {
+            index,
+            failed,
+            class,
+            notice,
+        })
     }
 
     fn exhausted(fallback: &mut Fallback, held: bool, message: &str) -> String {
@@ -455,35 +529,13 @@ impl Inner {
         if held {
             format!(
                 "{skipped}No model left to try. Add a model of another provider to \
-                 models.fallback, or try again in about {} min.",
+                 {}, or try again in about {} min.",
+                fallback.list_key,
                 minutes(held_for(message))
             )
         } else {
             format!("{skipped}{message}")
         }
-    }
-
-    /// Wait out a backoff. Returns how the turn ends if it must not go on.
-    fn wait(
-        &self,
-        session_id: &str,
-        control: &RunControl,
-        delay: Duration,
-        failed: &str,
-    ) -> Option<Recovery> {
-        let deadline = Instant::now() + delay;
-        while Instant::now() < deadline {
-            if control.is_cancelled() {
-                return Some(Recovery::Stopped(None));
-            }
-            if self.with_inputs(session_id, |queue| queue.is_waiting()) {
-                return Some(Recovery::Stopped(Some(format!(
-                    "Stopped retrying {failed}: taking your new input."
-                ))));
-            }
-            std::thread::sleep(EVENT_POLL_INTERVAL.min(delay));
-        }
-        None
     }
 
     /// The request already did something: the user decides.
@@ -554,6 +606,234 @@ impl Inner {
         } else {
             Recovery::Stopped(None)
         })
+    }
+}
+
+fn rest_notice(resting: &str, left: Duration, using: &str) -> String {
+    format!(
+        "{resting} is resting ({} min left). Using {using}.",
+        minutes(left)
+    )
+}
+
+/// Wait out a backoff, or stop waiting as soon as `stop` gives a reason.
+fn sleep_unless<T>(delay: Duration, stop: impl Fn() -> Option<T>) -> Option<T> {
+    let deadline = Instant::now() + delay;
+    while Instant::now() < deadline {
+        if let Some(reason) = stop() {
+            return Some(reason);
+        }
+        std::thread::sleep(EVENT_POLL_INTERVAL.min(delay));
+    }
+    None
+}
+
+/// The fallback of one child session: the parent's chain and rules, without the
+/// question, since a child has nobody to ask.
+pub(super) struct ChildModels<'a> {
+    pub(super) inner: &'a Inner,
+    pub(super) client: &'a JcodeClient,
+    pub(super) config: &'a Config,
+    /// The child's own spec; `None` is jcode's default model.
+    pub(super) primary: Option<ModelSpec>,
+    pub(super) task: &'a str,
+    /// Where the notices show: the parent Session.
+    pub(super) screen: &'a str,
+    /// What the notices call the child.
+    pub(super) who: &'static str,
+    pub(super) gate: &'a dyn Fn() -> Result<(), String>,
+    pub(super) state: Option<Fallback>,
+    /// An effort override is on the child session.
+    pub(super) effort_sent: bool,
+}
+
+impl ChildModels<'_> {
+    /// `models.subagent_fallback`, else `models.fallback`.
+    pub(super) fn list(config: &Config) -> &[ModelSpec] {
+        let models = &config.models;
+        models
+            .subagent_fallback
+            .as_deref()
+            .or(models.fallback.as_deref())
+            .unwrap_or_default()
+    }
+
+    fn say(&self, line: &str) {
+        let line = format!("{}: {line}", self.who);
+        tracing::warn!("{line}");
+        self.inner.notice(self.screen, line);
+    }
+
+    /// Set the current model, if `switch`, and its effort on the child.
+    fn put(
+        &mut self,
+        child_ref: &str,
+        fallback: &mut Fallback,
+        switch: bool,
+    ) -> Result<(), String> {
+        let mut effort_sent = self.effort_sent;
+        let put = self.inner.accepted_model(
+            fallback,
+            switch,
+            &|line| self.say(&line),
+            &mut |fallback, switch| {
+                if switch {
+                    self.client.set_model(child_ref, fallback.model())?;
+                }
+                let effort = fallback.efforts[fallback.current];
+                effort_sent = put_effort(self.client, child_ref, effort, effort_sent)?;
+                Ok(())
+            },
+        );
+        self.effort_sent = effort_sent;
+        put.map_err(|error| format!("could not set the child model: {error:#}"))
+    }
+
+    fn resume(
+        &mut self,
+        child_ref: &str,
+        fallback: &mut Fallback,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<bool, String> {
+        if stopped() {
+            return Ok(false);
+        }
+        (self.gate)()?;
+        self.put(child_ref, fallback, true)?;
+        if stopped() {
+            return Ok(false);
+        }
+        // The task is in the transcript: ask to go on, never send it again.
+        if fallback.accepted {
+            self.client
+                .send_system_reminder(child_ref, jcode_sdk::turn_retry::CONTINUATION_REMINDER)
+        } else {
+            self.client
+                .send_message(child_ref, self.task, Vec::new(), None)
+        }
+        .map_err(|error| format!("could not continue the child: {error}"))?;
+        Ok(true)
+    }
+
+    fn follow(
+        &mut self,
+        child_ref: &str,
+        fallback: &mut Fallback,
+        failure: &str,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<bool, String> {
+        let decision = self
+            .inner
+            .decide(self.client, child_ref, fallback, failure)
+            .map_err(|error| format!("{failure}\nfallback failed: {error:#}"))?;
+        match decision {
+            Decision::GiveUp(report) => return Err(report),
+            Decision::Retry { delay, notice } => {
+                self.say(&notice);
+                if sleep_unless(delay, || stopped().then_some(())).is_some() {
+                    return Ok(false);
+                }
+                // Another request gave up on this model while this one waited.
+                // A wait only happens once no other model is left, so one that
+                // another request gave up on meanwhile ends this child.
+                let model = fallback.model();
+                if self.inner.cooldowns.remaining(model).is_some() {
+                    return Err(format!(
+                        "{model} is resting since another request failed on it, \
+                         and no other model is left.\n{failure}"
+                    ));
+                }
+            }
+            Decision::Switch { index, notice, .. } => {
+                if let Some(notice) = notice {
+                    self.say(&notice);
+                }
+                fallback.current = index;
+                fallback.attempts = 0;
+            }
+        }
+        self.resume(child_ref, fallback, stopped)
+    }
+}
+
+impl ChildFallback for ChildModels<'_> {
+    fn start(&mut self, child_ref: &str) -> Result<bool, String> {
+        // jcode's default has no name in the config: ask the child for it.
+        let switch = self.primary.is_some();
+        let primary = if let Some(spec) = self.primary.clone() {
+            spec
+        } else {
+            let Some(model) =
+                runtime_model(self.client, child_ref).map_err(|error| format!("{error:#}"))?
+            else {
+                return Ok(false);
+            };
+            ModelSpec {
+                model,
+                effort: None,
+            }
+        };
+        let Some(mut fallback) = Fallback::new(
+            "",
+            primary,
+            Self::list(self.config),
+            self.config,
+            self.task,
+            Arc::from([]),
+            false,
+        ) else {
+            return Ok(false);
+        };
+        if self.config.models.subagent_fallback.is_some() {
+            fallback.list_key = "models.subagent_fallback";
+        }
+        let resting = self
+            .inner
+            .skip_resting(&mut fallback)
+            .map_err(|error| format!("{error:#}"))?;
+        self.put(child_ref, &mut fallback, switch || resting.is_some())?;
+        if let Some((resting, left)) = resting {
+            self.say(&rest_notice(&resting, left, fallback.model()));
+        }
+        self.state = Some(fallback);
+        Ok(true)
+    }
+
+    fn answering(&mut self) {
+        let Some(fallback) = &mut self.state else {
+            return;
+        };
+        if let Some(line) = fallback.take_held() {
+            let model = fallback.model().to_string();
+            self.say(&format!("Now using {model}. {line}"));
+        }
+    }
+
+    fn switched_to(&self) -> Option<&str> {
+        let fallback = self.state.as_ref()?;
+        (fallback.current > 0).then(|| fallback.model())
+    }
+
+    fn recover(
+        &mut self,
+        child_ref: &str,
+        events: &EventStream,
+        failure: &str,
+        (acted, accepted): (bool, bool),
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<bool, String> {
+        Inner::drain_attempt(self.client, events, &VecDeque::new());
+        if stopped() {
+            return Ok(false);
+        }
+        let Some(mut fallback) = self.state.take() else {
+            return Err(failure.to_string());
+        };
+        fallback.acted |= acted;
+        fallback.accepted |= accepted || acted;
+        let followed = self.follow(child_ref, &mut fallback, failure, stopped);
+        self.state = Some(fallback);
+        followed
     }
 }
 

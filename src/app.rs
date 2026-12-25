@@ -33,7 +33,7 @@ use serde_json::{Map, Value, json};
 
 use jcode_fallback::CooldownTable;
 
-use self::fallback::{Fallback, Recovery};
+use self::fallback::{ChildModels, Fallback, Recovery};
 use crate::browser::{BrowserServer, Page};
 use crate::config;
 use crate::config::{Config, DefaultMode};
@@ -1086,9 +1086,12 @@ impl Inner {
         let connect = Arc::clone(&self.connect);
         let wf_workspace = workspace.to_path_buf();
         let subagent_model = config.models.subagent.clone();
+        let inner = Arc::clone(self);
+        let config = config.clone();
         let sink = Arc::clone(&self.sink);
         let session_ref = self.session_ref(session_id);
         let gate = self.child_gate(workspace);
+        let screen = session_ref.clone();
         crate::workflow::WorkflowContext {
             limits: crate::workflow::WorkflowLimits::default(),
             state_dir,
@@ -1096,11 +1099,26 @@ impl Inner {
             run_agent: Arc::new(move |prompt, spec, stall, cancelled, observer| {
                 let spec = spec.or(subagent_model.as_ref());
                 let client = connect().map_err(|e| e.to_string())?;
+                let mut models = ChildModels {
+                    inner: &inner,
+                    client: &client,
+                    config: &config,
+                    primary: spec.cloned(),
+                    task: prompt,
+                    screen: &screen,
+                    who: "Workflow agent",
+                    gate: &gate,
+                    state: None,
+                    effort_sent: false,
+                };
+                let fallback = (!ChildModels::list(&config).is_empty())
+                    .then_some(&mut models as &mut dyn crate::subagent::ChildFallback);
                 let outcome = crate::subagent::run_child_session(
                     &client,
                     Some(wf_workspace.to_string_lossy().into_owned()),
                     spec.map(|spec| spec.model.as_str()),
                     spec.and_then(|spec| spec.effort),
+                    fallback,
                     prompt,
                     false,
                     &gate,
@@ -1168,12 +1186,24 @@ impl Inner {
                 }),
             );
         }
-        Ok(json!({
+        let mut result = json!({
             "ok": true,
             "outcome": report.outcome,
             "agents": report.agents_dispatched,
             "replayed": report.agents_replayed,
-        }))
+        });
+        // The script only sees `null`; the model must not take it for untouched.
+        let partial: Vec<String> = run
+            .view()
+            .agents
+            .into_iter()
+            .filter_map(|agent| agent.error)
+            .filter(|error| error.starts_with(crate::subagent::PARTIAL_PROGRESS))
+            .collect();
+        if !partial.is_empty() {
+            result["partial"] = json!(partial);
+        }
+        Ok(result)
     }
 
     fn run_workflow_tool(
@@ -1422,6 +1452,7 @@ impl Inner {
             Some(workspace.to_string_lossy().into_owned()),
             Some(&spec.model),
             spec.effort,
+            None,
             &prompt,
             true,
             &self.child_gate(workspace),
@@ -1482,14 +1513,30 @@ impl Inner {
                 "task": task,
             }),
         );
+        let gate = self.child_gate(&session.workspace.path);
+        let mut models = ChildModels {
+            inner: self,
+            client: &client,
+            config: &cfg,
+            primary: model.clone().map(|model| ModelSpec { model, effort }),
+            task,
+            screen: &session.native_ref,
+            who: "Subagent",
+            gate: &gate,
+            state: None,
+            effort_sent: false,
+        };
+        let fallback = (!ChildModels::list(&cfg).is_empty())
+            .then_some(&mut models as &mut dyn crate::subagent::ChildFallback);
         let outcome = crate::subagent::run_subagent(
             &client,
             Some(session.workspace.path.to_string_lossy().into_owned()),
             model.as_deref(),
             effort,
+            fallback,
             task,
             &self.subagent_slots,
-            &self.child_gate(&session.workspace.path),
+            &gate,
             &parent_cancelled,
         )?;
         if outcome.cancelled {
@@ -3515,14 +3562,30 @@ fn apply_effort(
     session: &Session,
     config: &Config,
 ) -> Result<()> {
-    if let Some(effort) = session
+    let effort = session
         .reasoning_effort
         .or(session.model_effort)
-        .or(config.models.reasoning_effort)
-    {
+        .or(config.models.reasoning_effort);
+    let sent = put_effort(client, native_ref, effort, session.effort_sent)?;
+    if effort.is_some() || sent != session.effort_sent {
+        inner.sessions.set_effort_sent(&session.id, sent)?;
+    }
+    Ok(())
+}
+
+/// Send `effort`, or with none clear an override sent earlier where that works.
+/// Returns whether an override is on the native session now.
+fn put_effort(
+    client: &JcodeClient,
+    native_ref: &str,
+    effort: Option<ReasoningEffort>,
+    effort_sent: bool,
+) -> Result<bool> {
+    if let Some(effort) = effort {
         client.set_reasoning_effort(native_ref, effort.as_str())?;
-        inner.sessions.set_effort_sent(&session.id, true)?;
-    } else if session.effort_sent
+        return Ok(true);
+    }
+    if effort_sent
         && client
             .get_runtime_info(native_ref)
             .ok()
@@ -3530,13 +3593,11 @@ fn apply_effort(
             .is_some_and(|provider| clears_with_blank(&provider))
     {
         match client.set_reasoning_effort(native_ref, CLEAR_EFFORT) {
-            Ok(()) => {
-                inner.sessions.set_effort_sent(&session.id, false)?;
-            }
+            Ok(()) => return Ok(false),
             Err(error) => tracing::warn!(%error, "could not clear the reasoning effort"),
         }
     }
-    Ok(())
+    Ok(effort_sent)
 }
 
 /// Attach/create, configure, and run one SDK turn. All blocking calls happen on
@@ -3638,6 +3699,7 @@ fn drive_turn(
         Fallback::new(
             session_id,
             primary,
+            configured,
             config,
             prompt,
             Arc::clone(&tools),
@@ -4039,6 +4101,8 @@ mod tests {
     mod session_mbt;
     #[cfg(unix)]
     mod steering;
+    #[cfg(unix)]
+    mod subagent_fallback;
     #[cfg(unix)]
     mod trust;
     mod workflow_mbt;

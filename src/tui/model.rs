@@ -860,10 +860,14 @@ impl Model {
             "tui.skills" => self.receive_skills(payload),
             "tui.mcp" => self.receive_mcp(payload),
             "tui.mcp.output" => self.receive_mcp_output(payload),
-            "skill.loaded" | "tool.monitor" => {
+            "skill.loaded" | "tool.monitor" | "tool.woken" => {
                 if let (Some(session_ref), Some(text)) =
                     (payload["sessionRef"].as_str(), payload["text"].as_str())
                 {
+                    // jcode woke the model already in use, so its report holds.
+                    if event == "tool.woken" && self.runtime.contains_key(session_ref) {
+                        self.turn_runtime.insert(session_ref.to_string());
+                    }
                     self.push(session_ref, EntryKind::Card, text);
                 }
             }

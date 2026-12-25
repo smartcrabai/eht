@@ -17,12 +17,14 @@ mod monitor;
 mod permission;
 mod skill_call;
 mod steering;
+mod woken;
 
 use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
+use std::fs::File;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Result, anyhow, bail};
 use jcode_sdk::api::{ApiEvent, ErrorCode};
@@ -39,6 +41,7 @@ use jcode_fallback::CooldownTable;
 
 use self::fallback::{ChildModels, Fallback, Recovery};
 pub use self::skill_call::SkillList;
+use self::woken::{Attached, Feed};
 use crate::browser::{BrowserServer, Page};
 use crate::config;
 use crate::config::{Config, DefaultMode};
@@ -272,6 +275,10 @@ struct RunControl {
     monitor: Option<String>,
     /// A turn that may not write: Plan Mode or `PlanGoal` planning.
     planning: AtomicBool,
+    /// Set for a turn that jcode started.
+    woken_at: OnceLock<SystemTime>,
+    /// The lock a turn that jcode started holds on from the idle connection.
+    waiting: OnceLock<Arc<File>>,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -448,6 +455,22 @@ impl RunControl {
         self.completed.notify_all();
     }
 
+    /// Take on a turn that the daemon started: it can be cancelled as one that
+    /// EHT sent a message for.
+    fn adopt(&self) {
+        let request = {
+            let mut state = lock(&self.state);
+            state.message = MessageState::Sent;
+            Self::take_cancel_request(&mut state)
+        };
+        Self::request_cancel(request);
+    }
+
+    /// The adopted turn is over; this turn's own message may follow.
+    fn release(&self) {
+        lock(&self.state).message = MessageState::NotSent;
+    }
+
     fn take_cancel_request(state: &mut RunControlState) -> Option<CancelRequest> {
         if state.message != MessageState::Sent {
             return None;
@@ -555,6 +578,14 @@ struct Inner {
     /// How long one tool call waits for an answer; tests shorten it.
     question_wait: Mutex<Duration>,
     runs: Mutex<HashMap<String, ActiveRun>>,
+    /// By Session id, the connection that stays attached between two turns.
+    /// Where jcode keeps the status files of its background tasks.
+    task_dir: Mutex<PathBuf>,
+    attached: Mutex<HashMap<String, Attached>>,
+    /// The Session on screen, the only one EHT stays attached to.
+    current: Mutex<Option<String>>,
+    /// Sessions in which a `/loop` turn ran; EHT does not stay attached to them.
+    looped: Mutex<HashSet<String>>,
     /// jcode's skills by Session id, as last listed. Only shown: a call reads
     /// the list again.
     skills: Mutex<HashMap<String, Vec<Skill>>>,
@@ -2400,6 +2431,9 @@ impl Inner {
     }
 
     /// Consumes one session's SDK event stream on the turn's worker thread.
+    /// With `of_daemon`, only the turn the daemon started is consumed: the run
+    /// stays for the message that follows. Else the run ends with the turn, and
+    /// `feed` is kept to listen on when it ended well.
     #[expect(
         clippy::too_many_arguments,
         reason = "the event pump consumes one turn's complete SDK context"
@@ -2408,10 +2442,6 @@ impl Inner {
         clippy::too_many_lines,
         reason = "all turn event transitions stay together in stream order"
     )]
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "owning the SDK stream unsubscribes when the pump exits"
-    )]
     fn pump(
         self: &Arc<Self>,
         session_id: &str,
@@ -2419,17 +2449,18 @@ impl Inner {
         control: &RunControl,
         client: &JcodeClient,
         native_ref: &str,
-        events: jcode_sdk::EventStream,
+        feed: &mut Option<Feed>,
+        mut early_events: VecDeque<ApiEvent>,
         tools: &[EhtTool],
         config: &Config,
         hook_cwd: &std::path::Path,
         mut fallback: Option<Fallback>,
+        of_daemon: bool,
     ) {
         let mut settled = false;
         let mut emitted_user_output = false;
         let mut accumulator = TurnAccumulator::default();
-        let mut early_events = VecDeque::new();
-        loop {
+        while let Some(events) = feed.as_ref() {
             if !self.is_current_turn(session_id, turn) {
                 break;
             }
@@ -2566,12 +2597,12 @@ impl Inner {
                             }),
                         );
                     }
-                    let ended = self.settle_inputs(session_id, control, client, &events, false);
+                    let ended = self.settle_inputs(session_id, control, client, events, false);
                     // The model did not wait for the answers. Another step may
                     // follow, which knows nothing of the questions.
                     self.cancel_questions_for_session(session_id, SessionStatus::Running);
                     let follows = control.follows(ended.running_again);
-                    let step = if follows {
+                    let step = if follows || of_daemon {
                         None
                     } else {
                         self.skill_step(session_id, control, client, native_ref, &text)
@@ -2588,7 +2619,20 @@ impl Inner {
                         self.open_steering(session_id, control);
                         continue;
                     }
-                    match self.finish_turn(session_id, turn, SessionStatus::Idle) {
+                    if of_daemon {
+                        settled = true;
+                        break;
+                    }
+                    // What was read while settling belongs to the next turn.
+                    let mut rest = ended.events;
+                    let retired = self.retire_run(session_id, turn, SessionStatus::Idle, || {
+                        self.end_skill_run(session_id);
+                        if let Some(mut feed) = feed.take() {
+                            feed.backlog.append(&mut rest);
+                            self.attach_idle(session_id, control, client, native_ref, config, feed);
+                        }
+                    });
+                    match Self::retired(retired) {
                         Ok(done) => settled = done,
                         Err(error) => {
                             tracing::error!(%error, "could not persist the terminal Session status");
@@ -2613,7 +2657,7 @@ impl Inner {
                     {
                         self.emit_stream_error(native_ref, message);
                     }
-                    let ended = self.settle_inputs(session_id, control, client, &events, true);
+                    let ended = self.settle_inputs(session_id, control, client, events, true);
                     // Nor may one stay open for the next step or in the way
                     // of the question `recover` asks.
                     self.cancel_questions_for_session(session_id, SessionStatus::Running);
@@ -2624,7 +2668,7 @@ impl Inner {
                             control,
                             client,
                             native_ref,
-                            &events,
+                            events,
                             &ended.events,
                             fallback,
                             message,
@@ -2657,6 +2701,10 @@ impl Inner {
                         self.open_steering(session_id, control);
                         continue;
                     }
+                    if of_daemon {
+                        settled = true;
+                        break;
+                    }
                     match self.finish_turn(session_id, turn, status) {
                         Ok(done) => settled = done,
                         Err(error) => {
@@ -2684,6 +2732,33 @@ impl Inner {
         {
             tracing::warn!(session_id, turn, "turn ended after it was retired");
         }
+    }
+
+    /// A plan approved during the turn seeds its SKILL.state run now that the
+    /// Session is free; an errored turn drops the approval instead.
+    fn after_pump(self: &Arc<Self>, session_id: &str, of_loop: bool) {
+        let goal = lock(&self.plan_approvals).get(session_id).map(|approval| {
+            format!(
+                "{}\n\nChosen direction: {}\n\n{}",
+                approval.title, approval.label, approval.html
+            )
+        });
+        let Some(goal) = goal else {
+            return;
+        };
+        let idle = self
+            .sessions
+            .get(session_id)
+            .is_some_and(|s| s.status == SessionStatus::Idle);
+        if idle && let Err(error) = self.start_skill_run(session_id, &goal, of_loop) {
+            tracing::error!(%error, "could not start the approved plan's skill run");
+            self.emit_stream_error(
+                &self.session_ref(session_id),
+                format!("could not start the approved plan: {error:#}"),
+            );
+        }
+        // Kept until now: it holds waiting inputs back for the run's turn.
+        lock(&self.plan_approvals).remove(session_id);
     }
 
     fn emit_tool(&self, session_ref: &str, tool: &ToolBlock) {
@@ -2763,19 +2838,26 @@ impl Inner {
         true
     }
 
+    /// A turn that ends while its skill run is still Active was interrupted or
+    /// failed mid-loop: the driver only ends a turn for done or blocked runs,
+    /// which already carry their terminal phase.
+    fn end_skill_run(&self, session_id: &str) {
+        if let Some(run) = lock(&self.skill_runs).get(session_id).cloned()
+            && *lock(&run.phase) == RunPhase::Active
+        {
+            *lock(&run.phase) = RunPhase::Blocked;
+            self.emit_skill_state(session_id, &run);
+        }
+    }
+
     fn finish_turn(&self, session_id: &str, turn: u64, status: SessionStatus) -> Result<bool> {
         let retired = self.retire_run(session_id, turn, status, || {
-            // A turn that ends while its skill run is still Active was
-            // interrupted or failed mid-loop — the driver only reaches this
-            // point for done or blocked runs, which already carry their
-            // terminal phase.
-            if let Some(run) = lock(&self.skill_runs).get(session_id).cloned()
-                && *lock(&run.phase) == RunPhase::Active
-            {
-                *lock(&run.phase) = RunPhase::Blocked;
-                self.emit_skill_state(session_id, &run);
-            }
+            self.end_skill_run(session_id);
         });
+        Self::retired(retired)
+    }
+
+    fn retired(retired: Option<(ActiveRun, Result<()>)>) -> Result<bool> {
         let Some((active, status)) = retired else {
             return Ok(false);
         };
@@ -3017,6 +3099,8 @@ impl EhtApp {
         if let Some(line) = crate::import::run(&self.inner.sessions, &workspace, &env) {
             *lock(&self.inner.import_line) = Some(line);
         }
+        *lock(&self.inner.current) = None;
+        self.inner.detach_except(None);
         self.inner.sessions.load(&workspace)?;
         self.inner.emit_sessions();
         tracing::info!(
@@ -3093,6 +3177,8 @@ impl EhtApp {
         if let Some(spec) = models.default {
             session = self.inner.sessions.set_model_spec(&session.id, spec)?;
         }
+        *lock(&self.inner.current) = Some(session.id.clone());
+        self.inner.detach_except(Some(&session.id));
         // Kept from here on: the first prompt can be minutes away.
         lock(&self.inner.unsent).insert(session.id.clone(), client);
         self.inner.emit_sessions();
@@ -3113,6 +3199,8 @@ impl EhtApp {
     pub fn resume_session(&self, session_id: &str) -> Result<()> {
         let session_id = require_arg("resumeSession", session_id)?;
         let session = self.require_session(session_id)?;
+        *lock(&self.inner.current) = Some(session.id.clone());
+        self.inner.detach_except(Some(&session.id));
         lock(&self.inner.restoring).insert(session.id.clone());
         let resumed = self.inner.restore_session(&session);
         lock(&self.inner.restoring).remove(&session.id);
@@ -3260,6 +3348,8 @@ impl EhtApp {
         let session_id = require_arg("setPlanMode sessionId", session_id)?;
         let session = self.require_session(session_id)?;
         lock(&self.inner.plan_modes).insert(session.id.clone(), active);
+        // The daemon still has the tools of the other setting.
+        self.inner.detach(&session.id);
         let result = plan_mode::apply_plan_mode(active);
         self.inner.sink.emit(
             "plan.mode",
@@ -3425,6 +3515,7 @@ impl EhtApp {
         let parsed: DefaultMode = serde_json::from_value(json!(mode))
             .map_err(|_| anyhow!("Unknown mode: {mode} (interactive|plangoal)"))?;
         lock(&self.inner.modes).insert(session_id.to_string(), parsed);
+        self.inner.detach(session_id);
         self.inner.emit_sessions();
         Ok(())
     }
@@ -3506,6 +3597,7 @@ impl EhtApp {
             self.inner.closing.store(true, Ordering::Relaxed);
             runs.drain().collect()
         };
+        self.inner.detach_except(None);
         for (_, run) in &runs {
             run.control.mark_cancelled();
         }
@@ -3774,6 +3866,10 @@ impl Inner {
             pending: Mutex::new(HashMap::new()),
             question_wait: Mutex::new(QUESTION_CONTINUATION_TIMEOUT),
             runs: Mutex::new(HashMap::new()),
+            task_dir: Mutex::new(woken::task_dir()),
+            attached: Mutex::default(),
+            current: Mutex::default(),
+            looped: Mutex::default(),
             skills: Mutex::new(HashMap::new()),
             claude_skills: None,
             jcode_home: None,
@@ -4019,10 +4115,28 @@ fn drive_turn(
     control: &Arc<RunControl>,
     config: &Config,
 ) -> Result<()> {
+    // First, so that nothing the daemon starts meanwhile goes unread. Dropped
+    // with every error, which closes the connection.
+    let attached = inner.take_attached(session_id);
+    if control.of_loop {
+        lock(&inner.looped).insert(session_id.to_string());
+    }
     inner.require_trust(&session.workspace.path)?;
+    let attached = attached.filter(|(slot, _)| slot.native_ref == session.native_ref);
+    let mut attached_planning = None;
+    let mut kept = None;
     // `session` carries the turn's own model, as a planning turn chose it; only
     // the native ref can differ after attaching.
-    let (client, session, stored_model) = if session.native_ref.is_empty() {
+    let (client, session, stored_model) = if let Some((slot, feed)) = attached {
+        attached_planning = Some(slot.planning);
+        kept = Some(feed);
+        let stored = inner.require_session(session_id)?;
+        let session = Session {
+            effort_sent: stored.effort_sent,
+            ..session.clone()
+        };
+        (slot.client, session, stored.model)
+    } else if session.native_ref.is_empty() {
         ((inner.connect)()?, session.clone(), session.model.clone())
     } else {
         let (client, stored) = inner.attach_native(session_id)?;
@@ -4035,7 +4149,7 @@ fn drive_turn(
     };
     require_session_tools(&client)?;
 
-    let (native_ref, events) = if session.native_ref.is_empty() {
+    let (native_ref, feed) = if session.native_ref.is_empty() {
         let native = client.create_session_with_options(CreateSessionOptions {
             working_dir: Some(session.workspace.path.to_string_lossy().into_owned()),
             ..CreateSessionOptions::default()
@@ -4044,14 +4158,55 @@ fn drive_turn(
         control.install(client.clone(), native_ref.clone());
         inner.sessions.set_native_ref(session_id, &native_ref)?;
         inner.emit_sessions();
-        let events = client.events(Some(&native_ref));
-        (native_ref, events)
+        let feed = Feed::open(&client, &native_ref)?;
+        (native_ref, feed)
     } else {
         let native_ref = session.native_ref.clone();
-        let events = client.events(Some(&native_ref));
+        let feed = match kept {
+            Some(feed) => feed,
+            None => Feed::open(&client, &native_ref)?,
+        };
         control.install(client.clone(), native_ref.clone());
-        (native_ref, events)
+        (native_ref, feed)
     };
+    let mut feed = Some(feed);
+    let tools: Arc<[EhtTool]> = build_tools(inner, session_id, config).into();
+    if let Some(planned) = attached_planning {
+        let of_daemon = DaemonTurn {
+            inner,
+            session_id,
+            turn,
+            control,
+            client: &client,
+            native_ref: &native_ref,
+            tools: &tools,
+            config,
+            workspace: &session.workspace.path,
+        };
+        // The daemon may be in a turn of its own: it goes first, shown here.
+        let early = feed
+            .as_mut()
+            .map(|feed| std::mem::take(&mut feed.backlog))
+            .unwrap_or_default();
+        let started = early.iter().any(woken::is_turn_activity);
+        if started && !of_daemon.run(&mut feed, early, plan_mode && !planned)? {
+            return Ok(());
+        }
+        // One whose first event is still on its way shows as a refusal. Asked
+        // now, before any request that would wait for that turn.
+        while !control.is_cancelled() {
+            match configure_session_tools(&client, &native_ref, &tools, plan_mode, control.of_loop)
+            {
+                Ok(()) => break,
+                Err(error) if woken::is_busy_refusal(&error) => {
+                    if !of_daemon.run(&mut feed, VecDeque::new(), plan_mode && !planned)? {
+                        return Ok(());
+                    }
+                }
+                Err(error) => return Err(error),
+            }
+        }
+    }
     if control.is_cancelled() {
         inner.finish_turn(session_id, turn, SessionStatus::Idle)?;
         return Ok(());
@@ -4087,7 +4242,6 @@ fn drive_turn(
         );
     }
 
-    let tools: Arc<[EhtTool]> = build_tools(inner, session_id, config).into();
     let primary = match session.model.clone() {
         Some(model) => Some(model),
         None if !configured.is_empty() => fallback::runtime_model(&client, &native_ref)?,
@@ -4119,7 +4273,10 @@ fn drive_turn(
         runtime = client.get_runtime_info(&native_ref)?;
     }
     inner.remember_provider(session_id, runtime.provider.as_deref());
-    configure_session_tools(&client, &native_ref, &tools, plan_mode, control.of_loop)?;
+    woken::after_the_old_owner(|| {
+        configure_session_tools(&client, &native_ref, &tools, plan_mode, control.of_loop)
+    })
+    .map_err(|error| inner.explain_refusal(&session.workspace.path, &native_ref, error))?;
     {
         let runs = lock(&inner.runs);
         if runs.get(session_id).is_none_or(|run| run.turn != turn) {
@@ -4182,36 +4339,59 @@ fn drive_turn(
         control,
         &client,
         &native_ref,
-        events,
+        &mut feed,
+        VecDeque::new(),
         &tools,
         config,
         &session.workspace.path,
         fallback,
+        false,
     );
-    // A plan approved during this turn seeds its SKILL.state run now that the
-    // Session is free; an errored turn drops the approval instead.
-    let goal = lock(&inner.plan_approvals).get(session_id).map(|approval| {
-        format!(
-            "{}\n\nChosen direction: {}\n\n{}",
-            approval.title, approval.label, approval.html
-        )
-    });
-    if let Some(goal) = goal {
-        let idle = inner
-            .sessions
-            .get(session_id)
-            .is_some_and(|s| s.status == SessionStatus::Idle);
-        if idle && let Err(error) = inner.start_skill_run(session_id, &goal, control.of_loop) {
-            tracing::error!(%error, "could not start the approved plan's skill run");
-            inner.emit_stream_error(
-                &inner.session_ref(session_id),
-                format!("could not start the approved plan: {error:#}"),
-            );
-        }
-        // Kept until now: it holds waiting inputs back for the run's turn.
-        lock(&inner.plan_approvals).remove(session_id);
-    }
+    inner.after_pump(session_id, control.of_loop);
     Ok(())
+}
+
+/// A turn that the daemon started, found by a turn of EHT before it sent its own
+/// message.
+struct DaemonTurn<'a> {
+    inner: &'a Arc<Inner>,
+    session_id: &'a str,
+    turn: u64,
+    control: &'a Arc<RunControl>,
+    client: &'a JcodeClient,
+    native_ref: &'a str,
+    tools: &'a [EhtTool],
+    config: &'a Config,
+    workspace: &'a std::path::Path,
+}
+
+impl DaemonTurn<'_> {
+    /// Show and serve it to its end; with `stop`, cancel it, as its tools are
+    /// looser than what the user asks for now. False when this turn is over too.
+    fn run(&self, feed: &mut Option<Feed>, early: VecDeque<ApiEvent>, stop: bool) -> Result<bool> {
+        self.inner.announce_woken(self.native_ref);
+        self.control.adopt();
+        if stop {
+            self.client.cancel(self.native_ref)?;
+        }
+        self.inner.open_steering(self.session_id, self.control);
+        self.inner.pump(
+            self.session_id,
+            self.turn,
+            self.control,
+            self.client,
+            self.native_ref,
+            feed,
+            early,
+            self.tools,
+            self.config,
+            self.workspace,
+            None,
+            true,
+        );
+        self.control.release();
+        Ok(self.inner.is_current_turn(self.session_id, self.turn))
+    }
 }
 
 /// Build EHT's session-scoped custom tool handlers.
@@ -4557,6 +4737,10 @@ mod tests {
     mod subagent_fallback;
     #[cfg(unix)]
     mod trust;
+    #[cfg(unix)]
+    mod woken;
+    #[cfg(unix)]
+    mod woken_mbt;
     mod workflow_mbt;
 
     use super::*;

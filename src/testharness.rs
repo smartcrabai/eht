@@ -125,6 +125,11 @@ pub struct FakeHarnessState {
     /// Test hook: fail `get_runtime_info`, and with it the model list.
     pub refuse_runtime_info: bool,
     turn: Option<turns::HeldTurn>,
+    /// The open turn is one the daemon started itself.
+    woken: bool,
+    /// The connections that attached to a session; a closed one is gone.
+    tool_owners: std::collections::HashMap<String, turns::WeakWriter>,
+    attached_writers: Vec<(String, turns::WeakWriter)>,
     /// What the model says when asked to go on after a failure.
     pub continuation_reply: Option<String>,
     /// Test hook: keep every turn open until told to end it, instead of
@@ -404,6 +409,7 @@ impl FakeHarness {
                                 let id = if state.forgets_unsent {
                                     let id = format!("fresh-{}", state.created);
                                     state.detach(&mut attached);
+                                    state.attach_writer(&id, &writer);
                                     state.live.insert(id.clone(), 1);
                                     attached = Some(id.clone());
                                     id
@@ -464,6 +470,7 @@ impl FakeHarness {
                                     }
                                 } else {
                                     state.detach(&mut attached);
+                                    state.attach_writer(&session_id, &writer);
                                     *state.live.entry(session_id.clone()).or_default() += 1;
                                     attached = Some(session_id.clone());
                                     ApiEvent::Attached {
@@ -616,9 +623,28 @@ impl FakeHarness {
                                     std::thread::sleep(stall);
                                 }
                             }
-                            ApiRequest::ConfigureTools { tools, .. } => {
-                                lock(&server_state).configuration = Some(tools);
-                                reply(&mut *lock(&writer), frame.id, ApiEvent::Ok);
+                            ApiRequest::ConfigureTools {
+                                session_id, tools, ..
+                            } => {
+                                let mut state = lock(&server_state);
+                                // jcode gives a session's tools to one client,
+                                // and refuses them while a turn runs.
+                                let answer = if !state.own_tools(&session_id, &writer) {
+                                    ApiEvent::Error {
+                                        code: api::ErrorCode::Internal,
+                                        message: "Session tools are owned by another client".into(),
+                                    }
+                                } else if state.woken && state.turn.is_some() {
+                                    ApiEvent::Error {
+                                        code: api::ErrorCode::Internal,
+                                        message: "Session is busy".into(),
+                                    }
+                                } else {
+                                    state.configuration = Some(tools);
+                                    ApiEvent::Ok
+                                };
+                                drop(state);
+                                reply(&mut *lock(&writer), frame.id, answer);
                             }
                             ApiRequest::SetModel { session_id, model } => {
                                 let mut state = lock(&server_state);
@@ -1057,7 +1083,11 @@ impl FakeHarness {
                                     error.clone(),
                                 ));
                                 reply(&mut *lock(&writer), frame.id, ApiEvent::Ok);
-                                if lock(&server_state).hold_every_turn {
+                                let held = {
+                                    let state = lock(&server_state);
+                                    state.hold_every_turn || (state.woken && state.turn.is_some())
+                                };
+                                if held {
                                     continue;
                                 }
                                 api::write_frame(

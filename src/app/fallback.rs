@@ -21,7 +21,7 @@ use jcode_sdk::{EventStream, JcodeClient};
 use serde_json::json;
 
 use super::{
-    EVENT_POLL_INTERVAL, Inner, RunControl, apply_effort, configure_session_tools, put_effort,
+    EVENT_POLL_INTERVAL, Feed, Inner, RunControl, apply_effort, configure_session_tools, put_effort,
 };
 use crate::config::Config;
 use crate::models::{self, ModelSpec};
@@ -353,7 +353,11 @@ impl Inner {
 
     /// Read the rest of a failed attempt, so that its end is not taken for the
     /// end of the next one. `read` are its events already taken.
-    fn drain_attempt(client: &JcodeClient, events: &EventStream, read: &VecDeque<ApiEvent>) {
+    fn drain_attempt(
+        client: &JcodeClient,
+        next: impl Fn(Duration) -> Option<ApiEvent>,
+        read: &VecDeque<ApiEvent>,
+    ) {
         if read
             .iter()
             .any(|event| matches!(event, ApiEvent::TurnDone { .. }))
@@ -362,10 +366,7 @@ impl Inner {
         }
         let deadline = Instant::now() + DRAIN_TIMEOUT;
         while Instant::now() < deadline && !client.is_closed() {
-            if matches!(
-                events.next_timeout(EVENT_POLL_INTERVAL),
-                Some(ApiEvent::TurnDone { .. })
-            ) {
+            if matches!(next(EVENT_POLL_INTERVAL), Some(ApiEvent::TurnDone { .. })) {
                 break;
             }
         }
@@ -382,12 +383,12 @@ impl Inner {
         control: &RunControl,
         client: &JcodeClient,
         native_ref: &str,
-        events: &EventStream,
+        events: &Feed,
         read: &VecDeque<ApiEvent>,
         fallback: &mut Fallback,
         message: &str,
     ) -> Result<Recovery> {
-        Self::drain_attempt(client, events, read);
+        Self::drain_attempt(client, |wait| events.next_timeout(wait), read);
         if control.is_cancelled() {
             return Ok(Recovery::Stopped(None));
         }
@@ -828,7 +829,11 @@ impl ChildFallback for ChildModels<'_> {
         (acted, accepted): (bool, bool),
         stopped: &dyn Fn() -> bool,
     ) -> Result<bool, String> {
-        Inner::drain_attempt(self.client, events, &VecDeque::new());
+        Inner::drain_attempt(
+            self.client,
+            |wait| events.next_timeout(wait),
+            &VecDeque::new(),
+        );
         if stopped() {
             return Ok(false);
         }

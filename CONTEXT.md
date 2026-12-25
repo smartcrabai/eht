@@ -68,6 +68,10 @@ _Avoid_: Provider-specific guarantee
 **Monitor** — a command `eht_monitor` runs after the user allowed it, whose
 output lines wake the model, under a deadline and notification caps (ADR-0034).
 
+**Woken turn** — a turn jcode starts while EHT is idle, when a background
+command ends; EHT listens for it only while such a task is pending and the
+tools it configured hold (ADR-0035).
+
 **Workflow** — model-written JavaScript orchestrating concurrent subagents
 through `eht_workflow` (ADR-0025); deterministic, approved before running,
 resumable, started by the `ultracode` magic word or a saved workflow name.

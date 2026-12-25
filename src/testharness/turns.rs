@@ -1,7 +1,7 @@
 //! A turn the fake daemon keeps open, and the soft interrupts it holds.
 
 use std::os::unix::net::UnixStream;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use jcode_sdk::api::{
     self, ApiEvent, ErrorCode, HistoryMessage, HistoryTool, PermissionDecision, ServerFrame,
@@ -10,6 +10,7 @@ use jcode_sdk::api::{
 use super::{FakeHarness, FakeHarnessState, lock};
 
 type Writer = Arc<Mutex<UnixStream>>;
+pub(super) type WeakWriter = Weak<Mutex<UnixStream>>;
 
 pub(super) struct HeldTurn {
     session_id: String,
@@ -44,7 +45,39 @@ pub(super) fn turn_done(session_id: &str) -> ApiEvent {
 }
 
 impl FakeHarnessState {
+    pub(super) fn attach_writer(&mut self, session_id: &str, writer: &Writer) {
+        self.attached_writers
+            .push((session_id.into(), Arc::downgrade(writer)));
+    }
+
+    /// Make `writer`'s connection the owner of the session's tools, unless
+    /// another open one is.
+    pub(super) fn own_tools(&mut self, session_id: &str, writer: &Writer) -> bool {
+        let taken = self
+            .tool_owners
+            .get(session_id)
+            .and_then(Weak::upgrade)
+            .is_some_and(|owner| !Arc::ptr_eq(&owner, writer));
+        if !taken {
+            self.tool_owners
+                .insert(session_id.into(), Arc::downgrade(writer));
+        }
+        !taken
+    }
+
+    /// The latest connection that is still attached to `session_id`.
+    fn attached_writer(&mut self, session_id: &str) -> Option<Writer> {
+        self.attached_writers
+            .retain(|(_, writer)| writer.strong_count() > 0);
+        self.attached_writers
+            .iter()
+            .rev()
+            .filter(|(id, _)| id == session_id)
+            .find_map(|(_, writer)| writer.upgrade())
+    }
+
     pub(super) fn hold(&mut self, session_id: &str, writer: &Writer) {
+        self.woken = false;
         self.turn = Some(HeldTurn {
             session_id: session_id.into(),
             writer: Arc::clone(writer),
@@ -184,6 +217,49 @@ impl FakeHarnessState {
 }
 
 impl FakeHarness {
+    /// Whether a connection is attached to `session_id`.
+    #[must_use]
+    pub fn is_attached(&self, session_id: &str) -> bool {
+        lock(&self.state).attached_writer(session_id).is_some()
+    }
+
+    /// Start a turn as jcode does for a finished background task: false, with
+    /// nothing done, when no client is attached.
+    #[must_use]
+    pub fn wake(&self, session_id: &str) -> bool {
+        let started = self.wake_unannounced(session_id);
+        if started {
+            self.announce_wake();
+        }
+        started
+    }
+
+    /// Like [`Self::wake`], with the first events still on their way.
+    #[must_use]
+    pub fn wake_unannounced(&self, session_id: &str) -> bool {
+        let mut state = lock(&self.state);
+        let Some(writer) = state.attached_writer(session_id) else {
+            return false;
+        };
+        state.hold(session_id, &writer);
+        state.woken = true;
+        true
+    }
+
+    /// Send what opens a turn that jcode started.
+    pub fn announce_wake(&self) {
+        self.in_turn(|session_id| injected(&session_id, Vec::new(), "context"));
+        self.in_turn(|session_id| ApiEvent::ConnectionPhase {
+            session_id,
+            phase: "sending request".into(),
+        });
+    }
+
+    /// Say something in the open turn.
+    pub fn say(&self, words: &str) {
+        self.in_turn(|session_id| text(&session_id, words));
+    }
+
     /// Give the model everything the daemon holds.
     pub fn inject(&self) {
         lock(&self.state).inject();

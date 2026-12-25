@@ -471,6 +471,38 @@ process group. Esc interrupts the turn, not the monitor. Nothing is saved:
 with `kill -9`, its commands keep running until they next write or you kill them.
 See [ADR-0034](docs/adr/0034-output-monitor.md).
 
+## Turns jcode starts
+
+The model can run a command in the background and ask to be woken when it ends
+(`bash` with `run_in_background` and `wake`). While such a task is pending, eht
+stays attached to the Session on screen after a turn, so that jcode can start
+that turn while you are away. It is shown like any other, marked
+`woken by jcode`, under the same folder trust, hooks, questions and mode. What
+you type meanwhile joins it, and Esc cancels it.
+
+Pending means a task that can wake the model: one with `wake` or
+`stall_wake_seconds`, and also a running background `bash` command, which jcode
+looks in on after 5 minutes. eht reads this from jcode's task status files and
+closes the connection within seconds once nothing is pending. A Session with
+nothing pending is not held at all.
+
+While eht is attached, another eht cannot send to the same Session. It says so:
+`another eht window is waiting for a background task in this session: close it,
+or send again when the task is done`.
+
+eht does not listen in these cases, and jcode then hands the notice to the model
+with your next prompt:
+
+- before the Session's first turn in this eht process, or after you leave it
+  with `/new`, `/open` or `/resume`;
+- in a Session that ran a [`/loop`](#loop) turn, so that nothing the loop left
+  behind escapes its token budget and tool restrictions;
+- after a turn that failed or was cancelled, after a change of mode or Plan
+  Mode, and after the connection to jcode closed (eht says so once);
+- for messages and reports of a `swarm`, which leave no task to wait for.
+
+See [ADR-0035](docs/adr/0035-turns-jcode-starts.md).
+
 ## Session settings
 
 - **Provider**: The SDK does not expose provider selection when creating a

@@ -465,6 +465,7 @@ fn the_timeout_covers_every_attempt_and_is_no_reason_to_switch() {
                     gave_up.store(true, Relaxed);
                 }
             },
+            &|_| {},
         );
         // A tool already ran: nobody may send the task again.
         assert_eq!(gave_up.load(Relaxed), tool);

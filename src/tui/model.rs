@@ -518,12 +518,7 @@ impl Model {
         self.runtime
             .get(session_ref)
             .and_then(|runtime| runtime.provider.as_deref())
-            .is_some_and(|provider| {
-                matches!(
-                    provider.to_ascii_lowercase().as_str(),
-                    "anthropic" | "anthropic api" | "anthropic-api" | "claude"
-                )
-            })
+            .is_some_and(crate::loop_run::separate_cache)
     }
 
     pub(crate) fn in_skill_run(&self, session_ref: &str) -> bool {

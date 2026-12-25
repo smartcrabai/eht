@@ -233,10 +233,20 @@ fn event_loop(
         }
         dirty |= model.files.arrived();
         dirty |= model.expire_quit(Instant::now());
-        if let Some(id) = model.loop_session() {
-            let idle = app.is_idle(id);
+        // Idle first: a child is in the ledger before its turn can end.
+        let idle = model.loop_session().map(|id| app.is_idle(id));
+        let revision = model.revision;
+        let (generation, turn) = model.loop_ledger_key();
+        let (spent, running) = app.loop_ledger().sync(generation, turn);
+        model.loop_children(spent, running);
+        dirty |= model.revision != revision;
+        if let Some(idle) = idle {
             let revision = model.revision;
-            if let Some(action) = model.loop_tick(Instant::now(), idle) {
+            let action = model.loop_tick(Instant::now(), idle);
+            // Before the repetition goes out, so that what it causes counts.
+            let (generation, turn) = model.loop_ledger_key();
+            app.loop_ledger().sync(generation, turn);
+            if let Some(action) = action {
                 route(app, tx, auth, action);
             }
             dirty |= model.revision != revision;

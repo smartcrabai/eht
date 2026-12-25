@@ -250,9 +250,12 @@ Each repetition is sent like a line you typed, so a leading `/skillname [args]`
 is a [skill call](#skills) every time. While the loop runs, the status line shows
 `loop n/20 · next HH:MM · tokens/budget`.
 
-A repetition starts only when the Session is idle. While a turn, a question, a
-permission request, a plan approval or a skill run is under way, any number of
-missed repetitions become one, which goes out when the Session is idle again.
+`/loop` is refused, with the reason, in [PlanGoal mode](#usage) or while a skill
+run is active. A repetition starts only when the Session is idle. While a turn,
+a question, a permission request, a plan approval or a skill run is under way,
+PlanGoal mode is on, or a child session or workflow that a repetition started
+still runs, any number of missed repetitions become one, which goes out
+afterwards.
 
 The loop ends, and says why, when:
 
@@ -266,10 +269,18 @@ The loop ends, and says why, when:
 when a turn ends, so the last turn can go past the token budget; the time limit
 applies at once, and the turn then under way still finishes.
 
-Tokens are the input and output of the loop's own turns, as jcode reports them
-for the Session, cached prompt tokens included. Turns you type yourself do not
-count, and neither do child sessions (`eht_subagent`, workflow agents and the
-advisor). Change the budgets in [`config.yaml`](#configuration):
+Tokens are input and output, cached prompt tokens included, of the loop's own
+turns and of what they cause: `eht_subagent`, workflows and their agents (also
+after the turn has ended, or when you resume one), the advisor, the models any of
+these fall back to, and [model routing](#configuration). Turns you type yourself,
+and their children, do not count. When children use up the budget the loop ends;
+those still running are not stopped.
+
+**Not counted:** agents that jcode's own `swarm` tool starts, and anything else
+jcode or a shell command runs outside these turns and child sessions. jcode does
+not report their usage to eht, so the token budget does not limit them.
+
+Change the budgets in [`config.yaml`](#configuration):
 
 ```yaml
 loop:

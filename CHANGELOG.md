@@ -14,6 +14,8 @@
 
 - `/loop <Nm|Nh> <instruction>` repeats an instruction in the current Session, starting at once. `/loop status` and `/loop stop` show and end it. A leading `/skillname` calls the skill every time ([loop](README.md#loop)).
 - A loop ends after 20 runs, 2 hours or 2M tokens (`loop.max_runs`, `loop.max_minutes`, `loop.max_tokens`), when one of its turns fails or is interrupted, and on `/new`, `/open` or quit. It is not saved. A folder that raises a budget needs approval.
+- The token budget includes what the loop's turns cause: `eht_subagent`, workflows, the advisor, their fallback models and model routing. It does not cover agents started by jcode's own `swarm` tool, whose usage jcode does not report to eht.
+- `/loop` is refused in PlanGoal mode and while a skill run is active.
 - **eht no longer gives any of its sessions jcode's `schedule` tool**, whose tasks run from the daemon without a budget.
 
 ### Agent Skills

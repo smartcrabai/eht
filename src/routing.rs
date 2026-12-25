@@ -108,6 +108,7 @@ pub fn decide_on(
     jev_model: &str,
     task: &str,
     candidates: &[String],
+    count: &dyn Fn(u64),
 ) -> Result<RoutingDecision, String> {
     let body = json!({
         "model": jev_model,
@@ -146,6 +147,12 @@ pub fn decide_on(
     }
     let reply: Value = serde_json::from_slice(&output.stdout)
         .map_err(|e| format!("routing: unreadable `OpenRouter` reply: {e}"))?;
+    // Paid for, whatever the decision turns out to be worth.
+    let used = ["/usage/prompt_tokens", "/usage/completion_tokens"]
+        .iter()
+        .filter_map(|field| reply.pointer(field).and_then(Value::as_u64))
+        .fold(0, u64::saturating_add);
+    count(used);
     let content = reply
         .pointer("/choices/0/message/content")
         .and_then(Value::as_str)
@@ -165,13 +172,14 @@ pub fn decide(
     jev_model: &str,
     task: &str,
     candidates: &[String],
+    count: &dyn Fn(u64),
 ) -> Result<RoutingDecision, String> {
     // `EHT_OPENROUTER_URL` redirects the endpoint, for tests and proxies.
     let url = std::env::var("EHT_OPENROUTER_URL")
         .ok()
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| OPENROUTER_URL.to_string());
-    decide_on(&url, api_key, jev_model, task, candidates)
+    decide_on(&url, api_key, jev_model, task, candidates, count)
 }
 
 #[cfg(test)]
@@ -232,7 +240,7 @@ mod tests {
                     .is_some_and(|text| text.contains("fix a typo")),
                 "{posted}"
             );
-            let body = r#"{"choices":[{"message":{"content":"{\"model\":\"cheap\",\"reason\":\"simple\"}"}}]}"#;
+            let body = r#"{"choices":[{"message":{"content":"{\"model\":\"cheap\",\"reason\":\"simple\"}"}}],"usage":{"prompt_tokens":90,"completion_tokens":10}}"#;
             write!(
                 stream,
                 "HTTP/1.1 200 OK\r\nContent-Length: {}\r\n\r\n{}",
@@ -242,14 +250,17 @@ mod tests {
             .unwrap();
         });
         let url = format!("http://{address}");
+        let used = std::cell::Cell::new(0);
         let decision = decide_on(
             &url,
             "key",
             "typesafe/jev-1.13",
             "fix a typo",
             &candidates(),
+            &|tokens| used.set(tokens),
         )
         .unwrap();
+        assert_eq!(used.get(), 100);
         assert_eq!(decision.model, "cheap");
         server.join().unwrap();
     }

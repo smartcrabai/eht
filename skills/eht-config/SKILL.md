@@ -54,7 +54,7 @@ models:
 | `modes.finish` | list of commands | none | Finish gate: each must exit 0 before a SKILL.state run can report done. |
 | `loop.max_runs` | integer, 1 or more | `20` | Repetitions one `/loop` may run. |
 | `loop.max_minutes` | integer, 1 or more | `120` | Minutes a `/loop` may run. |
-| `loop.max_tokens` | integer, 1 or more | `2000000` | Input plus output tokens the turns of a `/loop` may use. Cached prompt tokens count; child sessions do not. |
+| `loop.max_tokens` | integer, 1 or more | `2000000` | Input plus output tokens the turns of a `/loop` may use. Cached prompt tokens and the child sessions its turns cause count. |
 | `ui.visibility.tool_call` | `hidden`, `rolling`, `full` | `rolling` | Display of tool calls. |
 | `ui.visibility.user_output` | `hidden`, `rolling`, `full` | `rolling` | Display of replies. |
 | `ui.visibility.thought` | `hidden`, `rolling`, `full` | `hidden` | Display of reasoning. |

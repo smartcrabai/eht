@@ -76,12 +76,20 @@ impl LoopScreen {
                 .model
                 .loop_session()
                 .is_none_or(|session| app.is_idle(session));
+        self.sync_children();
         let action = self.model.loop_tick(now, idle);
+        self.sync_children();
         let sent = action.is_some();
         if let Some(action) = action {
             self.act(action);
         }
         sent
+    }
+
+    fn sync_children(&mut self) {
+        let (generation, turn) = self.screen.model.loop_ledger_key();
+        let (spent, running) = self.screen.app.loop_ledger().sync(generation, turn);
+        self.screen.model.loop_children(spent, running);
     }
 
     /// The interval of one minute is up once more.
@@ -352,28 +360,212 @@ fn the_token_budget_counts_each_model_call_once() {
 }
 
 /// Child sessions do not count: their events stay with the tool that runs them.
+/// A child run on a thread of its own, its turn held by the daemon.
+struct Child<T>(std::thread::JoinHandle<T>);
+
+impl LoopScreen {
+    /// Go round the event loop until `done`.
+    fn tick_until(&mut self, done: impl Fn(&Self) -> bool) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !done(self) {
+            assert!(Instant::now() < deadline, "{}", self.rows());
+            std::thread::sleep(Duration::from_millis(10));
+            assert!(!self.tick(true));
+        }
+    }
+
+    fn session(&self) -> String {
+        self.model.current().unwrap().id.clone()
+    }
+
+    /// Run `work` against the app and wait until its child session has a turn.
+    fn child<T: Send + 'static>(
+        &mut self,
+        work: impl FnOnce(&Arc<EhtApp>, &str) -> T + Send + 'static,
+    ) -> Child<T> {
+        lock(&self.fake.state).hold_children = true;
+        let (app, session) = (Arc::clone(&self.screen.app), self.session());
+        let thread = std::thread::spawn(move || work(&app, &session));
+        self.until(|screen| screen.fake.held_children() == 1);
+        Child(thread)
+    }
+
+    fn subagent(&mut self) -> Child<Result<serde_json::Value, String>> {
+        self.child(|app, session| app.inner.run_subagent_task(session, "explore"))
+    }
+
+    fn workflow(&mut self) -> Child<Result<serde_json::Value, String>> {
+        lock(&self.app.inner.workflow_approved).insert("t".to_string());
+        self.child(|app, session| {
+            let script = "export const meta = {\"name\":\"t\"}\nreturn await agent('explore');";
+            app.inner.run_workflow_tool(session, script, &json!({}))
+        })
+    }
+
+    /// The child's model call, which jcode reports twice as it grows.
+    fn child_call(&self, input: u64, output: u64) {
+        self.fake.report_child_usage(input, output / 2);
+        self.fake.report_child_usage(input, output);
+    }
+
+    fn finish_child<T>(&mut self, child: Child<T>) -> T {
+        self.fake.finish_children();
+        let result = child.0.join().unwrap();
+        // What the event loop does with the ledger on its next round.
+        self.tick(false);
+        result
+    }
+}
+
 #[test]
-fn the_tokens_of_a_child_session_do_not_count() {
+fn the_tokens_of_a_subagent_of_a_repetition_count_once_and_one_of_a_user_turn_does_not() {
     let mut screen = LoopScreen::new("");
     screen.start("/loop 1m check");
-    // Every message was held so far; the child gets its scripted reply, which
-    // reports usage.
-    lock(&screen.fake.state).hold_every_turn = false;
-    let session = screen.model.current().unwrap().id.clone();
-    let before = screen.sink_events("stream");
-    screen
-        .app
-        .inner
-        .run_subagent_task(&session, "render-usage")
-        .unwrap();
-    screen.sync();
-    assert_eq!(screen.messages(), ["check", "render-usage"]);
-    assert!(
-        screen.sink_events("stream")[before.len()..]
-            .iter()
-            .all(|payload| payload.get("usage").is_none())
+    let child = screen.subagent();
+    screen.child_call(1_000, 200);
+    screen.finish_child(child).unwrap();
+    assert_eq!(screen.spent(), 1_200);
+
+    screen.end_repetition();
+    screen.user_turn();
+    screen.tick(false);
+    let child = screen.subagent();
+    screen.child_call(5_000, 10);
+    screen.finish_child(child).unwrap();
+    assert_eq!(screen.spent(), 1_200);
+}
+
+#[test]
+fn a_child_that_uses_up_the_budget_stops_the_loop_when_the_repetition_ends() {
+    let mut screen = LoopScreen::new("loop:\n  max_tokens: 1000\n");
+    screen.start("/loop 1m check");
+    let child = screen.subagent();
+    screen.child_call(900, 100);
+    screen.finish_child(child).unwrap();
+    screen.end_repetition();
+    assert_eq!(
+        screen.stopped(),
+        "Loop stopped: used up the budget of 1k tokens · 1/20 runs · 1k/1k tokens"
     );
-    assert_eq!(screen.spent(), 0);
+}
+
+#[test]
+fn the_tokens_of_the_advisor_count() {
+    let mut screen = LoopScreen::new("models:\n  advisor: a1\n");
+    screen.start("/loop 1m check");
+    let workspace = screen.workspace.path().to_path_buf();
+    let child = screen.child(move |app, session| {
+        app.inner
+            .advisor_opinion(session, &workspace, "sdk-session", "a plan", "the plan")
+    });
+    screen.child_call(300, 40);
+    screen.finish_child(child);
+    assert_eq!(screen.spent(), 340);
+}
+
+#[test]
+fn the_tokens_of_every_model_of_a_child_that_falls_back_count() {
+    let mut screen = LoopScreen::new("models:\n  subagent: c1\n  subagent_fallback: [c2]\n");
+    screen.start("/loop 1m check");
+    let child = screen.subagent();
+    screen.child_call(1_000, 200);
+    screen
+        .fake
+        .fail_children("status: 404 Not Found: model_not_found");
+    screen.until(|screen| screen.fake.held_children() == 1);
+    // The same counts as before: another call all the same.
+    screen.child_call(1_000, 200);
+    screen.finish_child(child).unwrap();
+    assert_eq!(screen.spent(), 2_400);
+}
+
+#[test]
+fn the_tokens_of_a_workflow_agent_count() {
+    let mut screen = LoopScreen::new("");
+    screen.start("/loop 1m check");
+    let child = screen.workflow();
+    screen.child_call(700, 30);
+    screen.finish_child(child).unwrap();
+    assert_eq!(screen.spent(), 730);
+}
+
+#[test]
+fn a_workflow_that_outlives_its_repetition_is_counted_and_holds_the_next_one() {
+    let mut screen = LoopScreen::new("");
+    screen.start("/loop 1m check");
+    let child = screen.workflow();
+    // The turn settles while the run goes on.
+    screen.end_repetition();
+    screen.pass_interval();
+    assert!(!screen.tick(true));
+    screen.line("/loop status");
+    assert!(screen.entries().contains("waits for child sessions"));
+    screen.child_call(700, 30);
+    screen.tick_until(|screen| screen.spent() == 730);
+    assert_eq!(screen.runs(), 1);
+    screen.finish_child(child).unwrap();
+    assert!(screen.tick(true));
+    assert_eq!(screen.runs(), 2);
+}
+
+#[test]
+fn a_child_that_goes_on_past_the_budget_stops_the_loop_and_is_not_killed() {
+    let mut screen = LoopScreen::new("loop:\n  max_tokens: 1000\n");
+    screen.start("/loop 1m check");
+    let child = screen.workflow();
+    screen.end_repetition();
+    screen.child_call(900, 100);
+    screen.tick_until(|screen| !screen.running());
+    assert!(screen.stopped().contains("used up the budget of 1k tokens"));
+    assert!(
+        screen
+            .stopped()
+            .ends_with("Child sessions that still run are not stopped.")
+    );
+    assert_eq!(screen.fake.held_children(), 1);
+    assert_eq!(lock(&screen.fake.state).cancel_count, 0);
+    // What it still uses is reported.
+    screen.child_call(2_000, 0);
+    screen.finish_child(child).unwrap();
+    screen.line("/loop status");
+    assert!(screen.entries().contains("3k/1k tokens"));
+}
+
+#[test]
+fn loop_is_refused_in_plangoal_mode_and_during_a_skill_run() {
+    let mut screen = LoopScreen::new("");
+    screen.line("/mode plangoal");
+    screen.until(|screen| screen.model.current().unwrap().mode.as_deref() == Some("plangoal"));
+    screen.line("/loop 1m check");
+    assert!(!screen.tick(true));
+    assert!(!screen.running());
+    assert!(screen.entries().contains("does not run in PlanGoal mode"));
+
+    let mut screen = LoopScreen::new("");
+    let skill = json!({"sessionRef": "sdk-session", "phase": "active", "step": 1});
+    screen.model.apply_event("skill.state", &skill);
+    screen.line("/loop 1m check");
+    assert!(!screen.tick(true));
+    assert!(!screen.running());
+    assert!(
+        screen
+            .entries()
+            .contains("does not start during a skill run")
+    );
+}
+
+#[test]
+fn a_repetition_is_held_while_the_session_is_in_plangoal_mode() {
+    let mut screen = LoopScreen::new("");
+    screen.start("/loop 1m check");
+    screen.end_repetition();
+    screen.line("/mode plangoal");
+    screen.until(|screen| screen.model.current().unwrap().mode.as_deref() == Some("plangoal"));
+    screen.pass_interval();
+    assert!(!screen.tick(true));
+    screen.line("/mode interactive");
+    screen.until(|screen| screen.model.current().unwrap().mode.as_deref() == Some("interactive"));
+    assert!(screen.tick(true));
 }
 
 #[test]

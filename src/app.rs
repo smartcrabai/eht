@@ -519,6 +519,8 @@ struct Inner {
     workflow_approved: Mutex<HashSet<String>>,
     workflows: crate::workflow::WorkflowRegistry,
     subagent_slots: crate::subagent::SubagentSlots,
+    /// What `/loop` counts outside its Session's own turns.
+    loop_ledger: Arc<crate::loop_run::Ledger>,
     /// Active SKILL.state runs by Session id.
     skill_runs: Mutex<HashMap<String, Arc<RunState>>>,
     /// Session mode (`Interactive` / `PlanGoal`); absent means the config default.
@@ -635,7 +637,12 @@ impl Inner {
         // session default — routing never blocks the run. The config itself
         // must load before any run file is written.
         let config = self.load_config(&session.workspace.path)?;
-        if let Some((spec, reason)) = Self::route_models(&config, goal) {
+        let routing = self
+            .loop_ledger
+            .begin(session_id, &uuid::Uuid::new_v4().to_string());
+        let routed = Self::route_models(&config, goal, &|tokens| routing.add(tokens));
+        drop(routing);
+        if let Some((spec, reason)) = routed {
             match (self.connect)() {
                 Ok(client) => {
                     if let Err(error) = client.set_model(&session.native_ref, &spec.model) {
@@ -1122,6 +1129,8 @@ impl Inner {
         session_id: &str,
         config: &Config,
     ) -> crate::workflow::WorkflowContext {
+        // Held by every agent too: the run counts as under way while one is.
+        let work = Arc::new(self.loop_ledger.begin(session_id, &run.id));
         let state_dir = self.state_dir(workspace).join("state").join(session_id);
         let connect = Arc::clone(&self.connect);
         let wf_workspace = workspace.to_path_buf();
@@ -1165,6 +1174,7 @@ impl Inner {
                     stall,
                     cancelled,
                     observer,
+                    &|tokens| work.add(tokens),
                 )?;
                 if outcome.cancelled {
                     return Err("agent cancelled".to_string());
@@ -1433,7 +1443,7 @@ impl Inner {
     /// One Jev classification for a run about to start; `None` keeps the
     /// session default. Reads `OPENROUTER_API_KEY`; absent key or any failure
     /// disables routing silently — the run must never depend on it.
-    fn route_models(cfg: &Config, goal: &str) -> Option<(ModelSpec, String)> {
+    fn route_models(cfg: &Config, goal: &str, count: &dyn Fn(u64)) -> Option<(ModelSpec, String)> {
         let candidates = cfg.routing.candidates.as_ref()?;
         if candidates.is_empty() {
             return None;
@@ -1448,7 +1458,7 @@ impl Inner {
             .unwrap_or(crate::routing::DEFAULT_JEV_MODEL);
         // Jev sees `id:effort`, so one id may be offered at several efforts.
         let labels: Vec<String> = candidates.iter().map(ModelSpec::to_string).collect();
-        match crate::routing::decide(&key, jev, goal, &labels) {
+        match crate::routing::decide(&key, jev, goal, &labels, count) {
             Ok(decision) => {
                 let picked = labels.iter().position(|label| *label == decision.model)?;
                 Some((candidates[picked].clone(), decision.reason))
@@ -1487,6 +1497,9 @@ impl Inner {
             "You are a read-only advisor reviewing {subject}. Give a short, concrete assessment: \
              risks, gaps, and whether it is sound. Do not write code.\n\n{content}"
         );
+        let work = self
+            .loop_ledger
+            .begin(session_id, &uuid::Uuid::new_v4().to_string());
         let outcome = crate::subagent::run_child_session(
             &client,
             Some(workspace.to_string_lossy().into_owned()),
@@ -1499,6 +1512,7 @@ impl Inner {
             std::time::Duration::from_mins(5),
             &|| false,
             &|_| {},
+            &|tokens| work.add(tokens),
         )
         // It does not block, but a refused model or effort is said.
         .map_err(|error| self.notice(session_ref, format!("advisor: {error}")))
@@ -1568,6 +1582,9 @@ impl Inner {
         };
         let fallback = (!ChildModels::list(&cfg).is_empty())
             .then_some(&mut models as &mut dyn crate::subagent::ChildFallback);
+        let work = self
+            .loop_ledger
+            .begin(session_id, &uuid::Uuid::new_v4().to_string());
         let outcome = crate::subagent::run_subagent(
             &client,
             Some(session.workspace.path.to_string_lossy().into_owned()),
@@ -1578,6 +1595,7 @@ impl Inner {
             &self.subagent_slots,
             &gate,
             &parent_cancelled,
+            &|tokens| work.add(tokens),
         )?;
         if outcome.cancelled {
             return Err(format!(
@@ -3392,6 +3410,12 @@ impl EhtApp {
         Ok((&config.loops).into())
     }
 
+    /// Where the tokens of a loop's child sessions are counted.
+    #[must_use]
+    pub fn loop_ledger(&self) -> Arc<crate::loop_run::Ledger> {
+        Arc::clone(&self.inner.loop_ledger)
+    }
+
     /// Whether nothing is under way in the Session: no turn (also one that
     /// waits for an answer), approved plan, skill run, restore or waiting
     /// input. `/loop` sends only then.
@@ -3449,6 +3473,7 @@ impl Inner {
             workflow_approved: Mutex::new(HashSet::new()),
             workflows: std::sync::Arc::new(Mutex::new(std::collections::HashMap::new())),
             subagent_slots: crate::subagent::SubagentSlots::new(2),
+            loop_ledger: Arc::default(),
             pending: Mutex::new(HashMap::new()),
             question_wait: Mutex::new(QUESTION_CONTINUATION_TIMEOUT),
             runs: Mutex::new(HashMap::new()),

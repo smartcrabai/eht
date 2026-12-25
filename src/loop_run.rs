@@ -6,6 +6,8 @@
 //! exactly like typed input, so a leading `/skillname` is a skill call
 //! (ADR-0030). Nothing here is written to disk, and no model tool reaches it.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Local};
@@ -111,6 +113,8 @@ pub(crate) struct Loop {
     due: Option<DateTime<Local>>,
     pub(crate) runs: u32,
     pub(crate) spent: u64,
+    /// The part of `spent` that the [`Ledger`] counted.
+    from_children: u64,
 }
 
 impl Loop {
@@ -168,7 +172,7 @@ impl Loop {
 
 /// `jcode` sends the usage of one model call several times as it grows.
 #[derive(Debug, Default)]
-struct Meter {
+pub(crate) struct Meter {
     /// The call being counted: its prompt counts and its output so far.
     call: Option<([u64; 3], u64)>,
 }
@@ -176,7 +180,7 @@ struct Meter {
 impl Meter {
     /// The tokens that `usage` adds. `separate_cache`: the Provider reports
     /// cached prompt tokens beside `input`, not inside it.
-    fn add(&mut self, usage: &TokenUsage, separate_cache: bool) -> u64 {
+    pub(crate) fn add(&mut self, usage: &TokenUsage, separate_cache: bool) -> u64 {
         let cached =
             [usage.cache_read_input, usage.cache_creation_input].map(Option::unwrap_or_default);
         let prompt = [usage.input, cached[0], cached[1]];
@@ -196,8 +200,111 @@ impl Meter {
     }
 
     /// The call is over: the next report belongs to another one.
-    fn next_call(&mut self) {
+    pub(crate) fn next_call(&mut self) {
         self.call = None;
+    }
+}
+
+/// Whether `provider` reports cached prompt tokens beside `input`, not inside
+/// it.
+pub(crate) fn separate_cache(provider: &str) -> bool {
+    matches!(
+        provider.to_ascii_lowercase().as_str(),
+        "anthropic" | "anthropic api" | "anthropic-api" | "claude"
+    )
+}
+
+/// What the loop's turns cause outside their own Session: `eht_subagent`,
+/// workflow runs and their agents, the advisor and model routing. The app
+/// writes it, the UI reads it.
+#[derive(Debug, Default)]
+pub struct Ledger(Mutex<Books>);
+
+#[derive(Debug, Default)]
+struct Books {
+    /// Which loop is counted; another one starts from nothing.
+    generation: u64,
+    /// The Session in which a repetition is under way.
+    turn: Option<String>,
+    works: HashMap<String, Counted>,
+    spent: u64,
+}
+
+#[derive(Debug)]
+struct Counted {
+    /// Fixed when the work first begins, so that a resumed workflow keeps it.
+    of_loop: bool,
+    running: u32,
+}
+
+impl Ledger {
+    fn books(&self) -> MutexGuard<'_, Books> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Say which loop runs and where its repetition is under way. Returns the
+    /// tokens counted for that loop and whether any of its work still runs.
+    pub(crate) fn sync(&self, generation: u64, turn: Option<&str>) -> (u64, bool) {
+        let mut books = self.books();
+        if books.generation != generation {
+            *books = Books {
+                generation,
+                ..Books::default()
+            };
+        }
+        books.turn = turn.map(str::to_string);
+        let running = books.works.values().any(|w| w.of_loop && w.running > 0);
+        (books.spent, running)
+    }
+
+    /// Note that `work` of `session_id` runs until the returned value drops.
+    pub(crate) fn begin(self: &Arc<Self>, session_id: &str, work: &str) -> Work {
+        let mut books = self.books();
+        let of_loop = books.turn.as_deref() == Some(session_id);
+        books
+            .works
+            .entry(work.to_string())
+            .or_insert(Counted {
+                of_loop,
+                running: 0,
+            })
+            .running += 1;
+        Work {
+            generation: books.generation,
+            id: work.to_string(),
+            ledger: Arc::clone(self),
+        }
+    }
+}
+
+/// One piece of work under way.
+#[derive(Debug)]
+pub(crate) struct Work {
+    ledger: Arc<Ledger>,
+    generation: u64,
+    id: String,
+}
+
+impl Work {
+    /// Count tokens the work used.
+    pub(crate) fn add(&self, tokens: u64) {
+        let mut books = self.ledger.books();
+        if books.generation == self.generation
+            && books.works.get(&self.id).is_some_and(|w| w.of_loop)
+        {
+            books.spent = books.spent.saturating_add(tokens);
+        }
+    }
+}
+
+impl Drop for Work {
+    fn drop(&mut self) {
+        let mut books = self.ledger.books();
+        if books.generation == self.generation
+            && let Some(work) = books.works.get_mut(&self.id)
+        {
+            work.running = work.running.saturating_sub(1);
+        }
     }
 }
 
@@ -218,6 +325,7 @@ pub(crate) struct Ended {
     reason: String,
     pub(crate) runs: u32,
     pub(crate) spent: u64,
+    from_children: u64,
     max_tokens: u64,
 }
 
@@ -234,6 +342,10 @@ pub struct LoopState {
     requests: u64,
     /// The input of the latest repetition, which never goes to the composer.
     input_id: Option<String>,
+    /// Counts the loops that started.
+    generation: u64,
+    /// Whether work that the loop's turns caused still runs.
+    children_running: bool,
 }
 
 impl LoopState {
@@ -253,6 +365,41 @@ impl Model {
             .as_ref()
             .map(|active| &active.session_id);
         turn.or(active).map(String::as_str)
+    }
+
+    /// What [`Ledger::sync`] wants to know.
+    pub(crate) fn loop_ledger_key(&self) -> (u64, Option<&str>) {
+        let turn = self.looping.turn.as_ref().map(|turn| &turn.session_id);
+        (self.looping.generation, turn.map(String::as_str))
+    }
+
+    /// The reply of [`Ledger::sync`].
+    pub(crate) fn loop_children(&mut self, spent: u64, running: bool) {
+        self.looping.children_running = running;
+        let counted = match (&mut self.looping.active, &mut self.looping.ended) {
+            (Some(active), _) => Some((&mut active.spent, &mut active.from_children)),
+            (None, Some(ended)) => Some((&mut ended.spent, &mut ended.from_children)),
+            (None, None) => None,
+        };
+        if let Some((total, seen)) = counted
+            && spent > *seen
+        {
+            *total = total.saturating_add(spent - *seen);
+            *seen = spent;
+            self.revision += 1;
+        }
+    }
+
+    /// Why `/loop` cannot start in `session_id` now.
+    fn loop_refusal(&self, session_id: &str) -> Option<&'static str> {
+        let session = self.sessions.iter().find(|s| s.id == session_id)?;
+        if session.mode.as_deref() == Some("plangoal") {
+            Some("/loop does not run in PlanGoal mode: /mode interactive first")
+        } else if self.in_skill_run(&session.native_ref) {
+            Some("/loop does not start during a skill run: wait for done/blocked or interrupt it")
+        } else {
+            None
+        }
     }
 
     /// The status line of the loop, while one runs.
@@ -308,6 +455,10 @@ impl Model {
             self.notice = Some("No Session selected".to_string());
             return None;
         };
+        if let Some(refusal) = self.loop_refusal(&session_id) {
+            self.notice = Some(refusal.to_string());
+            return None;
+        }
         self.looping.requests += 1;
         let request = self.looping.requests;
         self.looping.starting = Some((request, session_id.clone(), interval, instruction));
@@ -340,8 +491,14 @@ impl Model {
             );
             return;
         }
+        if let Some(refusal) = self.loop_refusal(&session_id) {
+            self.command_diagnostic(refusal.to_string());
+            return;
+        }
         let now = Instant::now();
         let wall = Local::now();
+        self.looping.generation += 1;
+        self.looping.children_running = false;
         self.looping.ended = None;
         self.looping.active = Some(Loop {
             session_id,
@@ -354,6 +511,7 @@ impl Model {
             due: Some(wall),
             runs: 0,
             spent: 0,
+            from_children: 0,
         });
         self.revision += 1;
     }
@@ -373,7 +531,9 @@ impl Model {
         }
         let session_id = active.session_id.clone();
         let due = active.is_due();
-        if let Some(reason) = active.timed_out(now) {
+        // Children that go on between repetitions can use up the budget too.
+        let used_up = self.looping.turn.is_none().then(|| active.used_up());
+        if let Some(reason) = used_up.flatten().or_else(|| active.timed_out(now)) {
             self.stop_loop(&reason);
             return None;
         }
@@ -384,7 +544,12 @@ impl Model {
             self.stop_loop("the session changed");
             return None;
         }
-        if !due || !idle || self.looping.turn.is_some() || !self.is_free(&session_id) {
+        if !due
+            || !idle
+            || self.looping.turn.is_some()
+            || self.looping.children_running
+            || !self.is_free(&session_id)
+        {
             return None;
         }
         let active = self.looping.active.as_mut()?;
@@ -407,14 +572,15 @@ impl Model {
         action
     }
 
-    /// No turn, question, waiting input or skill run, as far as the UI knows.
+    /// No turn, question, waiting input, `PlanGoal` mode or skill run, as far as
+    /// the UI knows.
     fn is_free(&self, session_id: &str) -> bool {
         let Some(session) = self.sessions.iter().find(|s| s.id == session_id) else {
             return false;
         };
         !session.is_busy()
             && self.pending().next().is_none()
-            && !self.in_skill_run(&session.native_ref)
+            && self.loop_refusal(session_id).is_none()
     }
 
     /// End the repetition under way once its Session is idle again, and the
@@ -446,13 +612,16 @@ impl Model {
         let Some(active) = self.looping.active.take() else {
             return starting;
         };
-        let text = format!(
+        let mut text = format!(
             "Loop stopped: {reason} · {}/{} runs · {}/{} tokens",
             active.runs,
             active.budgets.max_runs,
             tokens(active.spent),
             tokens(active.budgets.max_tokens),
         );
+        if self.looping.children_running {
+            text.push_str("\nChild sessions that still run are not stopped.");
+        }
         let native_ref = self
             .sessions
             .iter()
@@ -466,6 +635,7 @@ impl Model {
             reason: reason.to_string(),
             runs: active.runs,
             spent: active.spent,
+            from_children: active.from_children,
             max_tokens: active.budgets.max_tokens,
         });
         self.revision += 1;
@@ -510,9 +680,8 @@ impl Model {
     }
 
     /// What a stream event says about the repetition under way: a failure, or
-    /// tokens. Only the Session's own events arrive here; child sessions
-    /// (`eht_subagent`, workflows, advisor) are not reported, so they do not
-    /// count.
+    /// tokens. Only the Session's own events arrive here; child sessions are
+    /// counted through the [`Ledger`].
     pub(crate) fn loop_stream(&mut self, session_ref: &str, payload: &Value) {
         let separate = self.separate_cache(session_ref);
         let Some(turn) = self.looping.turn.as_mut() else {
@@ -561,7 +730,9 @@ impl Model {
             };
         };
         let elapsed = active.started.elapsed().as_secs() / 60;
-        let waiting = if active.is_due() && !self.looping.turn_running() {
+        let waiting = if self.looping.children_running && !self.looping.turn_running() {
+            " · the next repetition waits for child sessions"
+        } else if active.is_due() && !self.looping.turn_running() {
             " · a repetition waits for the session to be idle"
         } else {
             ""

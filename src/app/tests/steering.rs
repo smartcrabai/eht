@@ -53,11 +53,6 @@ impl Screen {
         screen
     }
 
-    /// The payloads of the app's `name` events so far.
-    pub(super) fn sink_events(&self, name: &str) -> Vec<serde_json::Value> {
-        self.sink.payloads(name)
-    }
-
     pub(super) fn sync(&mut self) {
         let events = lock(&self.sink.events)[self.seen..].to_vec();
         self.seen += events.len();

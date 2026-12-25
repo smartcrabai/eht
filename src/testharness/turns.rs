@@ -51,6 +51,13 @@ impl FakeHarnessState {
         });
     }
 
+    pub(super) fn hold_child(&mut self, session_id: &str, writer: &Writer) {
+        self.children.push(HeldTurn {
+            session_id: session_id.into(),
+            writer: Arc::clone(writer),
+        });
+    }
+
     /// Queue on the open turn, or start a turn when the session is idle.
     pub(super) fn soft_interrupt(
         &mut self,
@@ -229,6 +236,48 @@ impl FakeHarness {
     fn in_turn(&self, event: impl FnOnce(String) -> ApiEvent) {
         if let Some(turn) = &lock(&self.state).turn {
             send(&turn.writer, event(turn.session_id.clone()));
+        }
+    }
+
+    /// How many child sessions have a turn open.
+    #[must_use]
+    pub fn held_children(&self) -> usize {
+        lock(&self.state).children.len()
+    }
+
+    /// Report the usage of a model call of every open child turn.
+    pub fn report_child_usage(&self, input: u64, output: u64) {
+        for turn in &lock(&self.state).children {
+            let event = ApiEvent::TokenUsage {
+                session_id: turn.session_id.clone(),
+                input,
+                output,
+                cache_read_input: None,
+                cache_creation_input: None,
+                effective_budget: None,
+            };
+            send(&turn.writer, event);
+        }
+    }
+
+    /// End every open child turn.
+    pub fn finish_children(&self) {
+        for turn in lock(&self.state).children.drain(..) {
+            send(&turn.writer, turn_done(&turn.session_id));
+        }
+    }
+
+    /// End every open child turn with the failure `message`.
+    pub fn fail_children(&self, message: &str) {
+        for turn in lock(&self.state).children.drain(..) {
+            let event = ApiEvent::TurnStopped {
+                session_id: turn.session_id.clone(),
+                reason: api::TurnStopReason::Failure,
+                message: message.into(),
+                provider_stop_reason: None,
+            };
+            send(&turn.writer, event);
+            send(&turn.writer, turn_done(&turn.session_id));
         }
     }
 

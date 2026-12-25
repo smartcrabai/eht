@@ -14,19 +14,29 @@ bounded loop.
   process.
 - The loop is state of the terminal UI (`src/loop_run.rs`). A repetition is an
   input like a typed one, so `/skillname` is a skill call each time (ADR-0030).
-- It goes out only when the Session is idle: no turn (waiting for an answer
-  included), waiting input, approved plan about to start, skill run or restore.
-  Missed times collapse into one repetition.
+- `/loop` is refused, with the reason, when the Session is in `PlanGoal` mode
+  (ADR-0018) or a skill run is active.
+- A repetition goes out only when the Session is idle: no turn (waiting for an
+  answer included), waiting input, approved plan about to start, skill run or
+  restore, not in `PlanGoal` mode, and no child work of the loop running. Missed
+  times collapse into one repetition.
 - A repetition lasts until the Session is idle again, so a skill run that a
   PlanGoal repetition starts is part of it.
 - Budgets: 20 runs, 120 minutes and 2,000,000 tokens, each configurable under
   `loop` in `config.yaml`. Raising one from a workspace file needs folder trust
   (ADR-0029).
-- Tokens are input plus output from the `TokenUsage` events of the loop's own
-  turns in its Session, with cached prompt tokens. jcode sends several
-  snapshots of one model call; each call is counted once. Child sessions
-  (`eht_subagent`, workflow agents, the advisor) report to the tool that runs
-  them, not to the Session, and are **not** counted.
+- Tokens are input plus output from `TokenUsage` events, with cached prompt
+  tokens. jcode sends several snapshots of one model call; each call is counted
+  once. The loop's own turns are read from its Session's stream.
+- What those turns cause is counted too: `eht_subagent`, workflow runs and their
+  agents, the advisor, the models a child falls back to, and Jev routing (from
+  the `usage` of its `OpenRouter` reply). Each child is read from an event stream
+  of its own, so that draining a failed attempt loses nothing. A ledger in the
+  app holds the count; work that begins while a repetition is under way belongs
+  to the loop, and a workflow keeps that when it goes on or is resumed later.
+- Such work that outlives its turn holds the next repetition back and is still
+  counted. When the budget is used up the loop ends; running children are not
+  stopped, and the card says so.
 - A failed or interrupted repetition, `/loop stop`, `/new`, `/open` and quitting
   end the loop.
 - `schedule` is disabled in the tool configuration of every Session and child
@@ -51,10 +61,16 @@ budgets.
 
 ## Consequences
 
-- The budgets are checked when a repetition ends, except the time, so one turn
-  can overshoot the token budget. A child session's cost is bounded only by the
-  run and time limits.
+- The run and token budgets are checked when a repetition ends, and between
+  repetitions while its children run, so one turn can overshoot the token budget.
+- A cancelled child that does not report its end within 2 seconds may use tokens
+  that are not counted.
+- jcode's `swarm` tool stays available in eht Sessions (ADR-0021 says eht does
+  not use it). The agents it spawns are Sessions of the daemon whose usage the
+  SDK does not report, so **the token budget does not cover them**. The same is
+  true of model calls jcode makes for itself and of processes a shell command
+  starts.
 - A scheduled task that jcode already holds, made by another client or an
   earlier EHT, is not EHT's to remove.
-- EHT does not configure Sessions that jcode's own tools spawn, such as a
-  swarm. Whether they keep the block is up to jcode.
+- EHT does not configure Sessions that jcode's own tools spawn. Whether they keep
+  the `schedule` block is up to jcode.

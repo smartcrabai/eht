@@ -41,8 +41,8 @@ Running(実行中)/WaitingForInput(質問・承認待ち)/Idle(入力待ち)/Err
 _Avoid_: セッション状態(表記揺れ)
 
 **EhtTool**:
-An EHT-specific tool definition (HTML generation, questions, or Plan
-presentation), registered through the SDK for an EHT session. These tools are
+An EHT-specific tool definition (HTML generation, questions, Plan
+presentation, or a monitor), registered through the SDK for an EHT session. These tools are
 available only inside the EHT sessions to which they are configured, not in a
 plain jcode TUI session. _Avoid_: app-wide MCP tool
 
@@ -64,6 +64,9 @@ integration, including session model switching and per-tool configuration.
 They do not imply provider selection or native Plan Mode support; those remain
 distinct limitations.
 _Avoid_: Provider-specific guarantee
+
+**Monitor** — a command `eht_monitor` runs after the user allowed it, whose
+output lines wake the model, under a deadline and notification caps (ADR-0033).
 
 **Workflow** — model-written JavaScript orchestrating concurrent subagents
 through `eht_workflow` (ADR-0025); deterministic, approved before running,

@@ -138,6 +138,20 @@ impl FakeHarnessState {
         ApiEvent::Ok
     }
 
+    /// Call the custom tool `name` in the open turn.
+    pub(super) fn call_tool(&mut self, name: &str, input: serde_json::Value) {
+        if let Some(turn) = &self.turn {
+            self.calls += 1;
+            let event = ApiEvent::ToolCall {
+                session_id: turn.session_id.clone(),
+                call_id: format!("call-{}", self.calls),
+                name: name.into(),
+                input,
+            };
+            send(&turn.writer, event);
+        }
+    }
+
     /// Call `eht_question` in the open turn.
     pub(super) fn ask_question(&mut self, question: &str) {
         if let Some(turn) = &self.turn {
@@ -207,6 +221,11 @@ impl FakeHarness {
     /// Have the model ask a question in the open turn.
     pub fn ask_question(&self, question: &str) {
         lock(&self.state).ask_question(question);
+    }
+
+    /// Have the model call an EHT tool in the open turn.
+    pub fn call_tool(&self, name: &str, input: serde_json::Value) {
+        lock(&self.state).call_tool(name, input);
     }
 
     /// Report the usage of a model call of the open turn.

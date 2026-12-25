@@ -260,6 +260,13 @@ fn event_loop(
             }
             dirty |= model.revision != revision;
         }
+        {
+            let revision = model.revision;
+            if let Some(action) = monitor_tick(app, model) {
+                route(app, tx, auth, action);
+            }
+            dirty |= model.revision != revision;
+        }
         // Workflow snapshots refresh on a slow tick while the panel is open
         // or a run is active; the clone is small next to a redraw.
         let wf_watching = model.watching_workflows();
@@ -310,6 +317,19 @@ fn event_loop(
         }
     }
     Ok(())
+}
+
+/// Show what the monitors are at, and send a notification when the Session can
+/// take one.
+pub(crate) fn monitor_tick(app: &EhtApp, model: &mut Model) -> Option<Action> {
+    model.set_monitors(app.monitor_views());
+    let session_id = model.monitor_due()?;
+    let notification = app.take_notification(&session_id)?;
+    let action = model.send_notification(&notification)?;
+    if let Action::Send { input_id, .. } = &action {
+        app.expect_notification(input_id, &notification.monitor_id);
+    }
+    Some(action)
 }
 
 /// Fold one terminal event; returns the backend call it asks for and whether
@@ -411,13 +431,20 @@ fn dispatch(app: &Arc<EhtApp>, tx: &Sender<Frame>, action: Action) {
 
 /// The part of an action that must happen in the order of the key presses.
 pub(crate) fn accept(app: &EhtApp, action: &Action) {
-    if let Action::Send {
-        session_id,
-        input_id,
-        text,
-    } = action
-    {
-        app.accept_input(session_id, input_id.clone(), text.clone());
+    match action {
+        Action::Send {
+            session_id,
+            input_id,
+            text,
+        } => app.accept_input(session_id, input_id.clone(), text.clone()),
+        // Monitors belong to the Session that is left.
+        Action::CreateSession { .. } => app.stop_monitors("/new"),
+        Action::OpenWorkspace(_) => app.stop_monitors("/open"),
+        Action::MonitorStop(None) => app.stop_monitors("/monitor stop all"),
+        Action::MonitorStop(Some(id)) => {
+            app.stop_monitor(id);
+        }
+        _ => {}
     }
 }
 
@@ -528,8 +555,9 @@ pub(crate) fn execute(app: &EhtApp, action: Action) -> Result<Option<Frame>> {
             Some(("tui.loop".to_string(), reply))
         }
         Action::Mcp(action) => execute_mcp(app, &mcp::Environment::current(), action),
-        // `route` hands these to the login workers instead.
-        Action::Auth(_) => None,
+        // `route` hands these to the login workers instead, and `accept`
+        // stops monitors.
+        Action::Auth(_) | Action::MonitorStop(_) => None,
         Action::SetMode { session_id, mode } => {
             app.set_mode(&session_id, &mode)?;
             Some(("tui.notice".to_string(), json!(format!("Mode set: {mode}"))))

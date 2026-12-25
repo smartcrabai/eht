@@ -654,8 +654,12 @@ fn draw_status(frame: &mut Frame<'_>, model: &Model, area: Rect) {
         fields.extend([" · ".into(), "plan".yellow()]);
     }
     let width = usize::from(area.width);
-    // A running loop's budgets matter more than the settings of the turn.
-    let loop_status = model.loop_status();
+    // The budgets of a running loop and of monitors matter more than the
+    // settings of the turn.
+    let loop_status = [model.loop_status(), model.monitor_status(narrow)]
+        .into_iter()
+        .flatten()
+        .reduce(|loops, monitors| format!("{loops} · {monitors}"));
     if let Some(status) = &loop_status
         && fields.iter().map(Span::width).sum::<usize>() + unicode_width(status) + 16 > width
     {

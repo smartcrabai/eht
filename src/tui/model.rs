@@ -22,6 +22,7 @@ use super::files::FileIndex;
 pub(crate) mod login;
 pub(crate) mod mcp;
 pub(crate) mod mcp_add;
+mod monitor;
 pub(crate) mod skills;
 use crate::app::SessionView;
 use crate::event::{TokenUsage, ToolBlock, ToolState};
@@ -43,6 +44,8 @@ const QUIT_WINDOW: Duration = Duration::from_secs(2);
 /// Something the run loop must ask `EhtApp` to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
+    /// `/monitor stop`: one monitor, or all of them.
+    MonitorStop(Option<String>),
     OpenWorkspace(String),
     CreateSession {
         provider: String,
@@ -364,6 +367,10 @@ pub struct Model {
     pub(crate) mcp_add: Option<mcp_add::Wizard>,
     /// The `/loop` of this process.
     pub(crate) looping: crate::loop_run::LoopState,
+    /// The monitors, as the run loop last read them.
+    pub(crate) monitors: Vec<crate::monitor::View>,
+    /// Inputs that are notifications of monitors, not the user's.
+    monitor_inputs: HashSet<String>,
     /// Set by Ctrl+C: another one before this instant quits.
     pub(crate) quit_armed: Option<Instant>,
     pub quit: bool,
@@ -383,7 +390,7 @@ pub(crate) struct Suggestion<'a> {
 }
 
 /// Commands offered after `/`: name, arguments, description.
-const COMMANDS: [(&str, &str, &str); 19] = [
+const COMMANDS: [(&str, &str, &str); 20] = [
     ("auth", "", "show the login status"),
     ("browse", "", "open the latest card in terminal-browser"),
     ("copy", "", "copy the latest response"),
@@ -403,6 +410,7 @@ const COMMANDS: [(&str, &str, &str); 19] = [
     ),
     ("mode", "[interactive|plangoal]", "set the session mode"),
     ("model", "[id]", "set the model"),
+    ("monitor", "[stop <id>|stop all]", "list and stop monitors"),
     ("new", "[provider]", "start a new session"),
     ("open", "<dir>", "change the workspace"),
     ("plan", "[on|off]", "turn Plan mode on or off"),
@@ -417,7 +425,7 @@ const COMMANDS: [(&str, &str, &str); 19] = [
     ("workflows", "", "show workflow runs"),
 ];
 
-const HELP: &str = "/new [provider]  /open <dir>  /workflows  /browse  /copy  /skills  /mcp [list|test|login|logout|add|remove|enable|disable <name>]  /<skill> [args]  /loop <Nm|Nh> <instruction>  /loop status|stop  /model [id]  /effort [level]  /mode [interactive|plangoal]  /plan [on|off]  /login [provider]  /logout [provider]  /auth  /show [tool|output|thought hidden|rolling|full]  /quit · a command without its argument opens a list · Enter: send · Ctrl-J: newline · Up/Down: history · Tab: complete / or @, move focus while a panel, list or question is open, else switch mode · Shift-Tab: move focus back, else reasoning effort (default, low, medium, high) · Esc: interrupt · Ctrl-C: interrupt or clear, twice to quit · Ctrl-E: expand · wheel/PgUp/PgDn: scroll · End: latest · Ctrl-D: quit · ? in an empty message: this help";
+const HELP: &str = "/new [provider]  /open <dir>  /workflows  /browse  /copy  /skills  /mcp [list|test|login|logout|add|remove|enable|disable <name>]  /<skill> [args]  /loop <Nm|Nh> <instruction>  /loop status|stop  /monitor [stop <id>|stop all]  /model [id]  /effort [level]  /mode [interactive|plangoal]  /plan [on|off]  /login [provider]  /logout [provider]  /auth  /show [tool|output|thought hidden|rolling|full]  /quit · a command without its argument opens a list · Enter: send · Ctrl-J: newline · Up/Down: history · Tab: complete / or @, move focus while a panel, list or question is open, else switch mode · Shift-Tab: move focus back, else reasoning effort (default, low, medium, high) · Esc: interrupt · Ctrl-C: interrupt or clear, twice to quit · Ctrl-E: expand · wheel/PgUp/PgDn: scroll · End: latest · Ctrl-D: quit · ? in an empty message: this help";
 
 impl Model {
     #[must_use]
@@ -702,15 +710,22 @@ impl Model {
             "history" => self.restore_transcript(payload),
             "input.delivered" => {
                 for input in self.settle_pending(payload) {
+                    let kind = if self.monitor_inputs.remove(&input.id) {
+                        EntryKind::Card
+                    } else {
+                        EntryKind::Prompt
+                    };
                     let session = self.sessions.iter().find(|s| s.id == input.session_id);
                     if let Some(native_ref) = session.map(|s| s.native_ref.clone()) {
-                        self.push(&native_ref, EntryKind::Prompt, &input.text);
+                        self.push(&native_ref, kind, &input.text);
                     }
                 }
             }
             "input.returned" => {
                 let mut returned = self.settle_pending(payload);
                 returned.retain(|input| !self.loop_input_returned(&input.id));
+                // Nor is the output of a command the user's draft.
+                returned.retain(|input| !self.monitor_inputs.remove(&input.id));
                 let texts: Vec<_> = returned.iter().map(|input| input.text.as_str()).collect();
                 self.input.put_back(&texts.join("\n"));
             }
@@ -843,7 +858,7 @@ impl Model {
             "tui.skills" => self.receive_skills(payload),
             "tui.mcp" => self.receive_mcp(payload),
             "tui.mcp.output" => self.receive_mcp_output(payload),
-            "skill.loaded" => {
+            "skill.loaded" | "tool.monitor" => {
                 if let (Some(session_ref), Some(text)) =
                     (payload["sessionRef"].as_str(), payload["text"].as_str())
                 {
@@ -1968,6 +1983,7 @@ impl Model {
                 None
             }
             ("mcp", rest) => self.mcp_command(rest),
+            ("monitor", rest) => self.monitor_command(rest),
             ("skills", []) => {
                 let session_id = need_session(&mut self.notice)?;
                 Some(self.list_skills(session_id, true))
@@ -2275,11 +2291,11 @@ mod tests {
             let list = model.suggestions();
             list.iter().map(|s| s.word.to_string()).collect()
         };
-        assert_eq!(words(&model), ["mode", "model"]);
+        assert_eq!(words(&model), ["mode", "model", "monitor"]);
         for code in [KeyCode::Down, KeyCode::Down, KeyCode::Tab] {
             model.on_key(key(code));
         }
-        assert_eq!(model.input, "/model ");
+        assert_eq!(model.input, "/monitor ");
         model.input.clear();
         type_draft(&mut model, "/mo");
         model.on_key(key(KeyCode::Esc));
@@ -3271,7 +3287,7 @@ mod tests {
         assert!(model.workflows.open);
         assert_eq!(model.input, "");
         // `/quit` follows `/plan on|off` in the list.
-        assert!(run("/", 14).1.quit);
+        assert!(run("/", 15).1.quit);
         // An optional argument does not keep a command from running.
         assert!(matches!(
             run("/ne", 0).0,

@@ -13,6 +13,7 @@
 mod advisor;
 mod fallback;
 mod history;
+mod monitor;
 mod permission;
 mod skill_call;
 mod steering;
@@ -42,7 +43,7 @@ use crate::browser::{BrowserServer, Page};
 use crate::config;
 use crate::config::{Config, DefaultMode};
 use crate::event::{StreamChunk, ToolBlock, TurnAccumulator};
-use crate::input_queue::InputQueue;
+use crate::input_queue::{InputQueue, Origin};
 use crate::jcode;
 use crate::mcp;
 use crate::models::{self, Choice, ModelSpec};
@@ -221,6 +222,8 @@ struct Approval {
     call: String,
     /// What the tool found out before it asked.
     log: String,
+    /// Asked like a permission: in the dock only, and no typed answer.
+    consent: bool,
 }
 
 #[derive(Default)]
@@ -265,6 +268,10 @@ struct RunControl {
     reminder: Mutex<Option<String>>,
     /// A repetition of `/loop`, or a step of the skill run one led to.
     of_loop: bool,
+    /// The monitor whose notification the prompt is.
+    monitor: Option<String>,
+    /// A turn that may not write: Plan Mode or `PlanGoal` planning.
+    planning: AtomicBool,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -529,8 +536,9 @@ struct Inner {
     subagent_slots: crate::subagent::SubagentSlots,
     /// What `/loop` counts outside its Session's own turns.
     loop_ledger: Arc<crate::loop_run::Ledger>,
-    /// The input id of the repetition `/loop` is about to send.
-    repetition: Mutex<Option<String>>,
+    /// The id of the input that `/loop` or a monitor is about to send.
+    expected: Mutex<Option<(String, Origin)>>,
+    monitors: Arc<crate::monitor::Monitors>,
     /// Active SKILL.state runs by Session id.
     skill_runs: Mutex<HashMap<String, Arc<RunState>>>,
     /// Session mode (`Interactive` / `PlanGoal`); absent means the config default.
@@ -988,8 +996,11 @@ impl Inner {
                 .get(&session.id)
                 .is_some_and(|run| run.of_loop),
         };
+        let monitor = self.with_inputs(session_id, |queue| queue.monitor_of(turn));
+        let of_monitor = monitor.is_some();
         let control = Arc::new(RunControl {
             of_loop,
+            monitor,
             ..RunControl::default()
         });
         let started_at = Instant::now();
@@ -1019,13 +1030,18 @@ impl Inner {
             && !lock(&self.skill_runs).contains_key(&session.id)
         {
             plan_mode = true;
-            apply_plangoal_transform(&config, &mut session, &mut text);
+            // A command's output is never a goal of the user's.
+            if !of_monitor {
+                apply_plangoal_transform(&config, &mut session, &mut text);
+            }
         }
+        control.planning.store(plan_mode, Ordering::Relaxed);
         // The name of a skill is not a Magic Word of the user's.
         let prompt = match &call {
             Some((_, args)) if crate::domain::magic_words::find_magic_words(args).is_empty() => {
                 text
             }
+            _ if of_monitor => text,
             _ => expand_ultracode(&text),
         };
         let skill = call.map(|(name, _)| name);
@@ -1130,6 +1146,7 @@ impl Inner {
                     Approval {
                         call: call.clone(),
                         log: String::new(),
+                        consent: false,
                     },
                 )?;
                 let Some(answer) = answer else {
@@ -1731,6 +1748,7 @@ impl Inner {
         let approval = Approval {
             call,
             log: log.clone(),
+            consent: false,
         };
         let Some(answer) = self.ask_approval(session_id, question, png, approval)? else {
             return Ok(json!(no_answer_yet(EHT_SPEC_TOOL)));
@@ -1803,6 +1821,7 @@ impl Inner {
         let approval = Approval {
             call,
             log: String::new(),
+            consent: false,
         };
         let Some(answer) = self.ask_approval(session_id, question, None, approval)? else {
             return Ok(json!(no_answer_yet(plan_mode::EHT_PLAN_TOOL)));
@@ -2140,7 +2159,14 @@ impl Inner {
                 .values()
                 .find(|pending| pending.session_id == session_id && pending.permission.is_none())
             {
-                if existing.question != question || existing.options != options {
+                let consent = |approval: &Option<Approval>| {
+                    approval.as_ref().is_some_and(|approval| approval.consent)
+                };
+                // No other call may take up what was asked for consent.
+                if existing.question != question
+                    || existing.options != options
+                    || consent(&existing.approval) != consent(&approval)
+                {
                     return Err(
                         "eht_question: repeat the pending question with identical arguments"
                             .to_string(),
@@ -2176,7 +2202,9 @@ impl Inner {
                 &pending.question,
                 pending.options.as_ref(),
             );
-            if let Some(server) = self.browser_server() {
+            if pending.approval.as_ref().is_some_and(|a| a.consent) {
+                payload["permission"] = json!(true);
+            } else if let Some(server) = self.browser_server() {
                 server.publish(
                     &pending.request_id,
                     Page::Question {
@@ -3116,20 +3144,16 @@ impl EhtApp {
     /// and fixes the input's place in the order. Follow with
     /// [`Self::deliver_inputs`] on a worker thread.
     pub fn accept_input(&self, session_id: &str, id: String, text: String) {
-        let repetition = lock(&self.inner.repetition).take_if(|expected| *expected == id);
-        self.inner.with_inputs(session_id, |queue| {
-            if repetition.is_some() {
-                queue.accept_repetition(id, text);
-            } else {
-                queue.accept(id, text);
-            }
-        });
+        let expected = lock(&self.inner.expected).take_if(|(expected, _)| *expected == id);
+        let origin = expected.map_or(Origin::Typed, |(_, origin)| origin);
+        self.inner
+            .with_inputs(session_id, |queue| queue.accept_from(id, text, origin));
     }
 
     /// Say that the input `id`, not accepted yet, is a repetition of `/loop`:
     /// its turn gets a turn of its own and fewer tools.
     pub fn expect_repetition(&self, id: &str) {
-        *lock(&self.inner.repetition) = Some(id.to_string());
+        *lock(&self.inner.expected) = Some((id.to_string(), Origin::Loop));
     }
 
     /// Bring accepted inputs to the model: into the running turn, or as a new
@@ -3424,6 +3448,7 @@ impl EhtApp {
     /// Stops every live SDK turn and rejects pending questions. Returns once
     /// the daemon has been asked to stop, or after [`QUIT_CANCEL_TIMEOUT`].
     pub fn shutdown(&self) {
+        self.stop_monitors("eht quit");
         let deadline = Instant::now() + QUIT_CANCEL_TIMEOUT;
         let pending: Vec<PendingQuestion> = lock(&self.inner.pending)
             .drain()
@@ -3682,8 +3707,16 @@ impl Inner {
         config_dir: Option<PathBuf>,
         state_root: PathBuf,
     ) -> Self {
+        let screen = Arc::clone(&sink);
+        let monitors = Arc::new(crate::monitor::Monitors::new(move |ended| {
+            screen.emit(
+                "tool.monitor",
+                json!({"sessionRef": ended.session_ref, "text": ended.text}),
+            );
+        }));
         Self {
             sink,
+            monitors,
             connect,
             unsent: Mutex::new(HashMap::new()),
             config_dir,
@@ -3695,7 +3728,7 @@ impl Inner {
             workflows: std::sync::Arc::new(Mutex::new(std::collections::HashMap::new())),
             subagent_slots: crate::subagent::SubagentSlots::new(2),
             loop_ledger: Arc::default(),
-            repetition: Mutex::default(),
+            expected: Mutex::default(),
             pending: Mutex::new(HashMap::new()),
             question_wait: Mutex::new(QUESTION_CONTINUATION_TIMEOUT),
             runs: Mutex::new(HashMap::new()),
@@ -4076,6 +4109,13 @@ fn drive_turn(
             }
         }
     }
+    if let Some(monitor) = &control.monitor
+        && !inner.monitors.may_deliver(monitor)
+    {
+        inner.return_inputs(session_id, |queue| queue.refuse(turn));
+        inner.finish_turn(session_id, turn, SessionStatus::Idle)?;
+        return Ok(());
+    }
     if !control.send_message(prompt)? {
         inner.finish_turn(session_id, turn, SessionStatus::Idle)?;
         return Ok(());
@@ -4156,6 +4196,13 @@ fn build_tools(inner: &Arc<Inner>, session_id: &str, config: &Config) -> Vec<Eht
             );
         }),
         tools::question_tool(move |q: Question| question.ask_question(&question_session, q)),
+        {
+            let monitor = Arc::clone(inner);
+            let monitor_session = session_id.to_string();
+            crate::monitor::tool(move |request| {
+                monitor.run_monitor_tool(&monitor_session, &request)
+            })
+        },
         plan_mode::plan_tool(move |proposal: PlanProposal| {
             plan.present_plan(&plan_session, proposal)
         }),
@@ -4446,6 +4493,10 @@ mod tests {
     mod loop_mbt;
     #[cfg(unix)]
     mod loop_run;
+    #[cfg(unix)]
+    mod monitor;
+    #[cfg(unix)]
+    mod monitor_mbt;
     #[cfg(unix)]
     mod permission;
     #[cfg(unix)]

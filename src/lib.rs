@@ -16,6 +16,7 @@ pub mod jcode;
 pub mod loop_run;
 pub mod mcp;
 pub mod models;
+pub mod monitor;
 pub mod plan_mode;
 pub mod routing;
 pub mod session;

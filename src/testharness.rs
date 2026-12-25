@@ -16,6 +16,7 @@ use jcode_sdk::{JcodeClient, ToolConfiguration};
 use serde_json::json;
 
 #[cfg(unix)]
+const MONITOR_CALL: &str = "monitor-1";
 const ALLOY_APPROVAL_CALL: &str = "alloy-approval-call";
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -791,6 +792,21 @@ impl FakeHarness {
                                         )
                                         .unwrap();
                                     }
+                                    "watch the log" => {
+                                        api::write_frame(
+                                            &mut *lock(&writer),
+                                            &ServerFrame::event(ApiEvent::ToolCall {
+                                                session_id,
+                                                call_id: MONITOR_CALL.to_string(),
+                                                name: crate::monitor::EHT_MONITOR_TOOL.to_string(),
+                                                input: json!({
+                                                    "command": "tail -n +1 -F app.log | grep --line-buffered ERROR",
+                                                    "description": "errors in app.log"
+                                                }),
+                                            }),
+                                        )
+                                        .unwrap();
+                                    }
                                     "permission" => {
                                         lock(&server_state).ask_permission("permission-1");
                                     }
@@ -982,6 +998,8 @@ impl FakeHarness {
                                             reply
                                         } else if content == "second turn" {
                                             "second"
+                                        } else if content.starts_with("[eht monitor") {
+                                            "The connection pool is exhausted; I will look at its size."
                                         } else {
                                             "planned"
                                         };
@@ -1027,6 +1045,9 @@ impl FakeHarness {
                                         )
                                     };
                                     ("eht_spec", response)
+                                } else if call_id == MONITOR_CALL {
+                                    let response = "I will look when app.log reports an error.";
+                                    ("eht_monitor", response.to_string())
                                 } else {
                                     ("eht_question", "answered".to_string())
                                 };

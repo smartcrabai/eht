@@ -2,7 +2,7 @@
 
 ## 0.5.0 - 2026-12-25
 
-**Upgrading from 0.4.0:** upgrade, quit every eht and jcode, and run `jcode server stop --force` once (it ends live sessions). Your config files and sessions are kept. A folder that carries commands is now shown to you once before it opens.
+**Upgrading from 0.4.0:** upgrade, quit every eht and jcode, and run `jcode server stop --force` once (it ends live sessions). Your config files are kept. **Sessions listed by 0.4.0 are not shown until you move their index**, see [State files move out of the workspace](#state-files-move-out-of-the-workspace). A folder that carries commands is now shown to you once before it opens.
 
 ### Security
 
@@ -12,6 +12,13 @@
 - eht now lists these commands and asks before it opens such a folder, and asks again when any of those files changes ([folder trust](README.md#folder-trust)). Run without a terminal, it refuses an unapproved folder.
 - eht now starts `jcode serve` and `jcode api-bridge` in a directory of its own, so the daemon no longer loads the MCP servers of the directory you happened to be in. **After upgrading, quit eht and jcode and run `jcode server stop --force`** (it ends live sessions): a daemon that eht 0.4.0 or earlier started in an untrusted directory keeps that directory's MCP servers. `jcode server reload` is not enough, as it leaves the daemon running when the jcode binary has not changed.
 - A folder whose `.jcode/mcp.json`, `.mcp.json` and `.claude/mcp.json` together name more than 50 MCP servers is now refused before it opens, even if it was approved before.
+
+### State files move out of the workspace
+
+eht no longer creates or writes anything in `<workspace>/.eht`, so opening a repository never pollutes it. The session index, skill-run state and workflow journals now live under `$XDG_STATE_HOME/eht/workspaces/<slug>-<hash8>/` (default `~/.local/state/eht/...`), and saving a workflow from the `/workflows` view writes `~/.config/eht/workflows/`.
+
+- **Breaking: nothing is migrated.** Sessions and runs that eht 0.4.0 stored in `<workspace>/.eht` are not picked up: the workspace starts with a fresh session. The old files stay where they are, and you can delete them yourself. To get the session list back, run `eht <workspace>` once with 0.5.0, quit, and copy `<workspace>/.eht/sessions.json` over the `sessions.json` of that workspace's directory under `$XDG_STATE_HOME/eht/workspaces/` (default `~/.local/state/eht/workspaces/`). This replaces what 0.5.0 listed until then. Do it only for a `.eht` that you wrote yourself.
+- `.eht/config.yaml`, `.eht/workflows/` and `.eht/plugins/` are still read when present — they remain the way to share project settings, workflows and plugins — but eht only reads them and never writes them.
 
 ### `/model`
 
@@ -84,13 +91,6 @@
 - `/mcp add` refuses literal secrets in secret-named `--env` and `--header` only. A secret inside command arguments or a URL is written as typed and only masked on the confirmation.
 
 ## 0.4.0 - 2026-12-24
-
-### State files move out of the workspace
-
-eht no longer creates or writes anything in `<workspace>/.eht`, so opening a repository never pollutes it. The session index, skill-run state and workflow journals now live under `$XDG_STATE_HOME/eht/workspaces/<slug>-<hash8>/` (default `~/.local/state/eht/...`), and saving a workflow from the `/workflows` view writes `~/.config/eht/workflows/`.
-
-- **Breaking: nothing is migrated.** Sessions and runs stored in an existing `.eht` directory are not picked up; the workspace starts with one fresh session. You can delete old `.eht` directories yourself.
-- `.eht/config.yaml`, `.eht/workflows/` and `.eht/plugins/` are still read when present — they remain the way to share project settings, workflows and plugins — but eht only reads them and never writes them.
 
 ### Model fallback
 

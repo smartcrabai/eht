@@ -135,3 +135,43 @@ fn a_skill_run_does_not_go_on_after_a_change() {
     let run = lock(&h.app.inner.skill_runs)[&session.id].clone();
     assert_eq!(*lock(&run.phase), RunPhase::Blocked);
 }
+
+#[test]
+fn a_user_config_change_stops_a_folder_that_turns_a_hook_off() {
+    let mut h = fixture();
+    let user = tempfile::tempdir().unwrap();
+    let write_user = |body: &str| std::fs::write(user.path().join("config.yaml"), body).unwrap();
+    Arc::get_mut(&mut Arc::get_mut(&mut h.app).unwrap().inner)
+        .unwrap()
+        .config_dir = Some(user.path().to_path_buf());
+    write_user("hooks:\n  pre_tool: guard.sh\n");
+    std::fs::create_dir_all(h.workspace.path().join(".eht")).unwrap();
+    std::fs::write(
+        h.workspace.path().join(".eht/config.yaml"),
+        "hooks:\n  pre_tool: []\n",
+    )
+    .unwrap();
+    let path = h.workspace.path().to_string_lossy().into_owned();
+    assert_refused(h.app.create_native_session(AUTO_PROVIDER, &path));
+    crate::trust::trust_with_user_for_tests(Some(user.path()), h.workspace.path());
+    let session = h
+        .app
+        .seed_session(h.workspace.path(), "sdk-session", SessionStatus::Idle);
+    h.app.resume_session(&session.id).unwrap();
+
+    write_user("hooks:\n  pre_tool: stricter.sh\n");
+    assert_refused(h.app.send_prompt(&session.id, "hello"));
+    assert_refused(h.app.create_native_session(AUTO_PROVIDER, &path));
+    assert_refused(h.app.resume_session(&session.id));
+    assert_refused(h.app.start_skill_run(&session.id, "goal"));
+    assert_refused(h.app.open_workspace(&path));
+    assert!(h.app.inner.child_gate(h.workspace.path())().is_err());
+    assert_eq!(lock(&h.fake.state).sent_sessions.len(), 0);
+
+    // An invalid user config still resumes the transcript, and starts nothing.
+    write_user("oops: 1\n");
+    h.app.resume_session(&session.id).unwrap();
+    let error = h.app.send_prompt(&session.id, "hello").unwrap_err();
+    assert!(format!("{error:#}").contains("invalid config"), "{error:#}");
+    assert_eq!(lock(&h.fake.state).sent_sessions.len(), 0);
+}

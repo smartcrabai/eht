@@ -49,12 +49,23 @@ finish commands in `.eht/config.yaml`. Before EHT opens a folder that has any,
 it lists each command or URL, the file it comes from, the names of its env
 variables and headers, and the `${VAR}`s it reads, then asks `[y/N]`.
 
+It also asks when the folder's `.eht/config.yaml` turns off a check of your own
+config, even if the folder has no command, and names each one:
+
+- a `pre_tool` or `post_tool` hook or a `modes.finish` command of yours that the
+  folder removes or replaces;
+- a shorter `pre_tool_timeout_ms` than yours while you have a `pre_tool` hook;
+- `modes.grilling`, `modes.quint` or `modes.alloy` set to `false` where you set
+  `true`;
+- `modes.default: interactive` where you set `plangoal`.
+
 - Only `y` or `yes` opens the folder. Anything else, or a run without a
   terminal, exits without starting anything.
 - The approval is kept in `$XDG_STATE_HOME/eht/trust.json` for this path and
-  this content. Any change to one of the four files asks again. While EHT is
-  running, a changed folder gets no new session or turn: quit and run
-  `eht <dir>` to review it. `/open` refuses an unapproved folder the same way.
+  this content. Any change to one of the four files asks again, and so does a
+  change of your own values for the checks the folder turns off. While EHT is
+  running, such a change gets no new session or turn: quit and run `eht <dir>`
+  to review it. `/open` refuses an unapproved folder the same way.
 - You approve the command lines, not the programs and scripts they run. Read
   those too.
 - Plain `jcode` does not ask. See [ADR-0029](docs/adr/0029-folder-trust.md)

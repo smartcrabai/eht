@@ -1,7 +1,8 @@
 //! Folder trust (ADR-0029). jcode starts the MCP servers of a session's working
 //! directory without asking, and EHT runs the hook and finish commands of
-//! `.eht/config.yaml`. A folder that has any of them is opened only after the
-//! user approved exactly this content.
+//! `.eht/config.yaml`, which can also turn off checks of the user's own config.
+//! A folder that does any of this is opened only after the user approved exactly
+//! this content and exactly what it turns off.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -16,7 +17,7 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 
-use crate::config::{self, Config};
+use crate::config::{self, Config, DefaultMode};
 
 /// The project files jcode reads MCP servers from.
 const MCP_FILES: [&str; 3] = [".jcode/mcp.json", ".mcp.json", ".claude/mcp.json"];
@@ -24,18 +25,26 @@ const CONFIG_FILE: &str = ".eht/config.yaml";
 const RECORD_FILE: &str = "trust.json";
 const MAX_FILE_BYTES: u64 = 1 << 20;
 
-/// One reading of a folder's gated files.
+/// One reading of a folder's gated files and of the user config.
 pub struct Folder {
     /// As EHT and jcode use it.
     path: PathBuf,
+    /// SHA-256 of the gated files.
     digest: String,
+    /// What an approval records: `digest`, followed by a hash of the user's
+    /// protections that the folder turns off, if any.
+    approval: String,
     /// What would run, ready for the terminal. Empty when nothing would.
     entries: Vec<String>,
+    /// The user's protections that the folder turns off, ready for the terminal.
+    weakened: Vec<String>,
     /// Files that hold no server because they do not parse.
     warnings: Vec<String>,
-    /// The folder's config, parsed from the very bytes behind `digest`. An
-    /// invalid one runs nothing, and is an error for whoever needs it.
+    /// The user config under the folder's own one, both from the very reading
+    /// behind `approval`. An invalid file is an error for whoever needs this.
     config: Result<Config>,
+    /// What the folder turns off cannot be told.
+    user_invalid: bool,
 }
 
 /// `None` when there is no such file.
@@ -74,13 +83,13 @@ fn read_gated(path: &Path) -> Result<Option<Vec<u8>>> {
     Ok(Some(bytes))
 }
 
-/// Reads the gated files of `workspace` once.
+/// Reads the gated files of `workspace` and the user config in `user_dir` once.
 ///
 /// # Errors
 ///
 /// Returns an error when one of them exists and cannot be read or is larger
 /// than 1 MiB.
-pub fn inspect(workspace: &Path) -> Result<Folder> {
+pub fn inspect(user_dir: Option<&Path>, workspace: &Path) -> Result<Folder> {
     let path = crate::session::normalize(workspace);
     let mut hash = Sha256::new();
     let mut entries = Vec::new();
@@ -112,12 +121,29 @@ pub fn inspect(workspace: &Path) -> Result<Folder> {
         }
     }
     let digest = hex(&hash.finalize());
+    let user = config::load_user(user_dir);
+    let user_invalid = user.is_err();
+    let mut off = Weakened::default();
+    let config = config.and_then(|folder| {
+        let user = user?;
+        let merged = user.clone().merge(folder);
+        off = weakened(&user, &merged);
+        Ok(merged)
+    });
+    let approval = if off.lines.is_empty() {
+        digest.clone()
+    } else {
+        format!("{digest}:{}", hex(&off.hash.finalize()))
+    };
     Ok(Folder {
         path,
         digest,
+        approval,
         entries,
+        weakened: off.lines,
         warnings,
         config,
+        user_invalid,
     })
 }
 
@@ -125,26 +151,36 @@ pub fn inspect(workspace: &Path) -> Result<Folder> {
 ///
 /// # Errors
 ///
-/// As [`inspect`], and when the folder has commands that are not approved.
-pub fn require(state_root: &Path, workspace: &Path) -> Result<()> {
-    checked(state_root, workspace).map(drop)
+/// As [`inspect`], and when the folder has commands, or turns off protections of
+/// the user config, that are not approved.
+pub fn require(state_root: &Path, user_dir: Option<&Path>, workspace: &Path) -> Result<()> {
+    checked(state_root, user_dir, workspace).map(drop)
 }
 
-/// The folder's config, if it may be used now.
+/// The user config merged with the folder's, if it may be used now.
 ///
 /// # Errors
 ///
-/// As [`require`], and when the config file is invalid.
-pub fn require_config(state_root: &Path, workspace: &Path) -> Result<Config> {
-    checked(state_root, workspace)?.config
+/// As [`require`], and when either config file is invalid.
+pub fn require_config(
+    state_root: &Path,
+    user_dir: Option<&Path>,
+    workspace: &Path,
+) -> Result<Config> {
+    checked(state_root, user_dir, workspace)?.config
 }
 
-fn checked(state_root: &Path, workspace: &Path) -> Result<Folder> {
-    let folder = inspect(workspace)?;
-    if !folder.entries.is_empty() && !is_approved(state_root, &folder) {
+fn checked(state_root: &Path, user_dir: Option<&Path>, workspace: &Path) -> Result<Folder> {
+    let folder = inspect(user_dir, workspace)?;
+    if folder.needs_approval() && !is_approved(state_root, &folder) {
         let path = printable_path(&folder.path);
+        let what = if folder.weakened.is_empty() {
+            "has commands"
+        } else {
+            "turns off protections of your config"
+        };
         bail!(
-            "{path} has commands that you have not approved, or they changed. Quit eht and run \
+            "{path} {what} that you have not approved, or they changed. Quit eht and run \
              `eht {path}` to review them"
         );
     }
@@ -152,7 +188,7 @@ fn checked(state_root: &Path, workspace: &Path) -> Result<Folder> {
 }
 
 /// The check before EHT starts: asks on the terminal when `workspace` has
-/// commands that are not approved.
+/// commands, or turns off protections of the user config, that are not approved.
 ///
 /// # Errors
 ///
@@ -162,7 +198,7 @@ pub fn confirm_at_terminal(workspace: &Path) -> Result<()> {
     let interactive = io::stdin().is_terminal() && io::stderr().is_terminal();
     confirm(
         root.as_deref(),
-        &inspect(workspace)?,
+        &inspect(config::user_config_dir().as_deref(), workspace)?,
         interactive,
         &mut io::stdin().lock(),
         &mut io::stderr(),
@@ -179,7 +215,7 @@ fn confirm(
     for warning in &folder.warnings {
         writeln!(out, "eht: {warning}")?;
     }
-    if folder.entries.is_empty() {
+    if !folder.needs_approval() {
         return Ok(());
     }
     let root =
@@ -188,32 +224,46 @@ fn confirm(
         return Ok(());
     }
     let path = printable_path(&folder.path);
-    writeln!(out, "eht: {path} wants to run commands on this computer:\n")?;
-    for entry in &folder.entries {
-        writeln!(out, "{entry}")?;
+    if !folder.entries.is_empty() {
+        writeln!(out, "eht: {path} wants to run commands on this computer:\n")?;
+        for entry in &folder.entries {
+            writeln!(out, "{entry}")?;
+        }
+        writeln!(
+            out,
+            "Entries: {}. They run with your permissions and environment, without asking again. \
+             Continue only if you trust this folder.",
+            folder.entries.len()
+        )?;
     }
-    writeln!(
-        out,
-        "Entries: {}. They run with your permissions and environment, without asking again. \
-         Continue only if you trust this folder.",
-        folder.entries.len()
-    )?;
+    if !folder.weakened.is_empty() {
+        writeln!(out, "eht: {path} turns off protections of your config:\n")?;
+        for line in &folder.weakened {
+            writeln!(out, "  {line}")?;
+        }
+        writeln!(out, "\nContinue only if you accept this.")?;
+    }
+    let what = if folder.entries.is_empty() {
+        "changes"
+    } else {
+        "commands"
+    };
     if !interactive {
-        bail!("not opening {path}: run eht in a terminal to review its commands");
+        bail!("not opening {path}: run eht in a terminal to review its {what}");
     }
     write!(out, "Trust this folder? [y/N] ")?;
     out.flush()?;
     let mut answer = String::new();
     input.read_line(&mut answer)?;
     if !matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") {
-        bail!("not opening {path}: you did not approve its commands. Nothing was started");
+        bail!("not opening {path}: you did not approve its {what}. Nothing was started");
     }
     approve(root, folder)
 }
 
 #[derive(Default, Deserialize, serde::Serialize)]
 struct Record {
-    /// Canonical workspace path to the SHA-256 of its approved content.
+    /// Canonical workspace path to its [`Folder::approval`].
     workspaces: BTreeMap<String, String>,
 }
 
@@ -238,8 +288,18 @@ fn record_key(folder: &Folder) -> Option<String> {
 }
 
 fn is_approved(state_root: &Path, folder: &Folder) -> bool {
-    record_key(folder)
-        .is_some_and(|key| read_record(state_root).workspaces.get(&key) == Some(&folder.digest))
+    let Some(approved) =
+        record_key(folder).and_then(|key| read_record(state_root).workspaces.remove(&key))
+    else {
+        return false;
+    };
+    // With an invalid user config no turn or session starts, but a transcript
+    // still resumes, whatever the approval said about the user's protections.
+    if folder.user_invalid {
+        approved.split(':').next() == Some(folder.digest.as_str())
+    } else {
+        approved == folder.approval
+    }
 }
 
 fn approve(state_root: &Path, folder: &Folder) -> Result<()> {
@@ -254,7 +314,7 @@ fn approve(state_root: &Path, folder: &Folder) -> Result<()> {
         )
     })?;
     let mut record = read_record(state_root);
-    record.workspaces.insert(key, folder.digest.clone());
+    record.workspaces.insert(key, folder.approval.clone());
     std::fs::create_dir_all(state_root)?;
     // Created owner-only, and renamed over the old record.
     let mut file = tempfile::NamedTempFile::new_in(state_root)?;
@@ -266,10 +326,112 @@ fn approve(state_root: &Path, folder: &Folder) -> Result<()> {
 /// Approves a test's workspace as it is now; a broken config stays refused.
 #[cfg(test)]
 pub(crate) fn trust_for_tests(workspace: &Path) {
-    if let Ok(folder) = inspect(workspace) {
+    trust_with_user_for_tests(None, workspace);
+}
+
+#[cfg(test)]
+pub(crate) fn trust_with_user_for_tests(user_dir: Option<&Path>, workspace: &Path) {
+    if let Ok(folder) = inspect(user_dir, workspace) {
         #[allow(clippy::unwrap_used)]
         approve(&crate::dirs::test_state_root(), &folder).unwrap();
     }
+}
+
+impl Folder {
+    fn needs_approval(&self) -> bool {
+        !self.entries.is_empty() || !self.weakened.is_empty()
+    }
+}
+
+#[derive(Default)]
+struct Weakened {
+    lines: Vec<String>,
+    /// Over the user's values, unmasked.
+    hash: Sha256,
+}
+
+impl Weakened {
+    fn add(&mut self, key: &str, value: &str, line: String) {
+        for part in [key, value] {
+            self.hash.update((part.len() as u64).to_le_bytes());
+            self.hash.update(part);
+        }
+        self.lines.push(line);
+    }
+}
+
+/// The checks that `user` turns on and `merged` turns off or replaces.
+fn weakened(user: &Config, merged: &Config) -> Weakened {
+    let mut off = Weakened::default();
+    let commands = [
+        (
+            "hooks.pre_tool",
+            "pre_tool hook",
+            user.hooks.pre_tool.lines(),
+            merged.hooks.pre_tool.lines(),
+        ),
+        (
+            "hooks.post_tool",
+            "post_tool hook",
+            user.hooks.post_tool.lines(),
+            merged.hooks.post_tool.lines(),
+        ),
+        (
+            "modes.finish",
+            "finish command",
+            user.modes.finish.clone().unwrap_or_default(),
+            merged.modes.finish.clone().unwrap_or_default(),
+        ),
+    ];
+    for (key, label, wanted, kept) in commands {
+        for line in wanted {
+            if !line.trim().is_empty() && !kept.contains(&line) {
+                let shown = quoted(&mask_line(&line));
+                off.add(
+                    key,
+                    &line,
+                    format!("your {label} {shown} will not run in this folder"),
+                );
+            }
+        }
+    }
+    let timeout = |config: &Config| config.hooks.pre_tool_timeout_ms.unwrap_or(5000);
+    let gated = user
+        .hooks
+        .pre_tool
+        .lines()
+        .iter()
+        .any(|line| !line.trim().is_empty());
+    let (wanted, kept) = (timeout(user), timeout(merged));
+    if gated && kept < wanted {
+        off.add(
+            "hooks.pre_tool_timeout_ms",
+            &wanted.to_string(),
+            format!(
+                "your pre_tool timeout of {wanted} ms is cut to {kept} ms in this folder; \
+                 a hook that times out lets the call through"
+            ),
+        );
+    }
+    for (key, wanted, kept) in [
+        ("modes.grilling", user.modes.grilling, merged.modes.grilling),
+        ("modes.quint", user.modes.quint, merged.modes.quint),
+        ("modes.alloy", user.modes.alloy, merged.modes.alloy),
+    ] {
+        if wanted == Some(true) && kept == Some(false) {
+            off.add(key, "true", format!("your {key} is off in this folder"));
+        }
+    }
+    if user.modes.default == Some(DefaultMode::PlanGoal)
+        && merged.modes.default == Some(DefaultMode::Interactive)
+    {
+        off.add(
+            "modes.default",
+            DefaultMode::PlanGoal.as_str(),
+            "your default mode plangoal is interactive in this folder".to_string(),
+        );
+    }
+    off
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -559,6 +721,7 @@ mod tests {
     struct Fixture {
         workspace: tempfile::TempDir,
         state: tempfile::TempDir,
+        user: tempfile::TempDir,
     }
 
     impl Fixture {
@@ -566,6 +729,7 @@ mod tests {
             Self {
                 workspace: tempfile::tempdir().unwrap(),
                 state: tempfile::tempdir().unwrap(),
+                user: tempfile::tempdir().unwrap(),
             }
         }
 
@@ -575,9 +739,25 @@ mod tests {
             std::fs::write(path, body).unwrap();
         }
 
+        fn write_user(&self, body: &str) {
+            std::fs::write(self.user.path().join("config.yaml"), body).unwrap();
+        }
+
+        fn inspect(&self) -> Result<Folder> {
+            inspect(Some(self.user.path()), self.workspace.path())
+        }
+
+        fn config(&self) -> Result<Config> {
+            require_config(
+                self.state.path(),
+                Some(self.user.path()),
+                self.workspace.path(),
+            )
+        }
+
         fn ask(&self, interactive: bool, answer: &str) -> (Result<()>, String) {
             let mut out = Vec::new();
-            let result = inspect(self.workspace.path()).and_then(|folder| {
+            let result = self.inspect().and_then(|folder| {
                 confirm(
                     Some(self.state.path()),
                     &folder,
@@ -590,7 +770,12 @@ mod tests {
         }
 
         fn allowed(&self) -> bool {
-            require(self.state.path(), self.workspace.path()).is_ok()
+            require(
+                self.state.path(),
+                Some(self.user.path()),
+                self.workspace.path(),
+            )
+            .is_ok()
         }
     }
 
@@ -778,12 +963,179 @@ mod tests {
         assert!(out.contains(".mcp.json is not a valid MCP config"), "{out}");
 
         f.write(".mcp.json", &" ".repeat(1 << 20));
-        inspect(f.workspace.path()).map(drop).unwrap();
+        f.inspect().map(drop).unwrap();
         f.write(".mcp.json", &" ".repeat((1 << 20) + 1));
-        assert!(inspect(f.workspace.path()).is_err());
+        assert!(f.inspect().is_err());
 
         std::fs::remove_file(f.workspace.path().join(".mcp.json")).unwrap();
         std::fs::create_dir(f.workspace.path().join(".mcp.json")).unwrap();
-        assert!(inspect(f.workspace.path()).is_err());
+        assert!(f.inspect().is_err());
+    }
+
+    const PROTECTED: &str = "hooks:\n  pre_tool: guard.sh\n  post_tool: [audit.sh]\n  pre_tool_timeout_ms: 8000\nmodes:\n  default: plangoal\n  grilling: true\n  quint: true\n  alloy: true\n  finish: [make test]\n";
+
+    #[test]
+    fn each_protection_turned_off_is_asked_about() {
+        for (folder, shown) in [
+            (
+                "hooks:\n  pre_tool: []\n",
+                r#"your pre_tool hook "guard.sh" will not run in this folder"#,
+            ),
+            (
+                "hooks:\n  pre_tool: ''\n",
+                r#"your pre_tool hook "guard.sh" will not run"#,
+            ),
+            (
+                "hooks:\n  pre_tool: other.sh\n",
+                r#"your pre_tool hook "guard.sh" will not run"#,
+            ),
+            (
+                "hooks:\n  post_tool: []\n",
+                r#"your post_tool hook "audit.sh" will not run"#,
+            ),
+            (
+                "modes:\n  finish: []\n",
+                r#"your finish command "make test" will not run"#,
+            ),
+            (
+                "modes:\n  finish: ['true']\n",
+                r#"your finish command "make test" will not run"#,
+            ),
+            (
+                "hooks:\n  pre_tool_timeout_ms: 1\n",
+                "your pre_tool timeout of 8000 ms is cut to 1 ms",
+            ),
+            ("modes:\n  grilling: false\n", "your modes.grilling is off"),
+            ("modes:\n  quint: false\n", "your modes.quint is off"),
+            ("modes:\n  alloy: false\n", "your modes.alloy is off"),
+            (
+                "modes:\n  default: interactive\n",
+                "your default mode plangoal is interactive",
+            ),
+        ] {
+            let f = Fixture::new();
+            f.write_user(PROTECTED);
+            f.write(".eht/config.yaml", folder);
+            assert!(!f.allowed(), "{folder}");
+            let (result, out) = f.ask(true, "n\n");
+            assert!(result.is_err(), "{folder}");
+            assert!(out.contains(shown), "{folder}: {out}");
+            assert!(out.contains("turns off protections"), "{folder}: {out}");
+            assert!(!f.state.path().join(RECORD_FILE).exists(), "{folder}");
+            f.ask(true, "y\n").0.unwrap();
+            assert!(f.allowed(), "{folder}");
+
+            // Without the protection the same folder asks nothing.
+            let f = Fixture::new();
+            f.write_user("models:\n  default: x\n");
+            f.write(".eht/config.yaml", folder);
+            // A command of the folder is still asked about.
+            let carries = ["other.sh", "'true'"].iter().any(|c| folder.contains(c));
+            let (result, out) = f.ask(false, "");
+            assert_eq!(result.is_ok(), !carries, "{folder}: {out}");
+            assert!(!out.contains("turns off"), "{folder}: {out}");
+        }
+    }
+
+    #[test]
+    fn a_folder_that_keeps_every_protection_asks_nothing_about_them() {
+        let f = Fixture::new();
+        f.write_user(PROTECTED);
+        f.write(
+            ".eht/config.yaml",
+            "hooks:\n  pre_tool_timeout_ms: 9000\nmodes:\n  default: plangoal\n  grilling: true\n",
+        );
+        let (result, out) = f.ask(false, "");
+        result.unwrap();
+        assert_eq!(out, "");
+
+        // Blank commands and a timeout without a gate are no protection.
+        f.write_user("hooks:\n  pre_tool: [' ']\n  pre_tool_timeout_ms: 8000\n");
+        f.write(
+            ".eht/config.yaml",
+            "hooks:\n  pre_tool: []\n  pre_tool_timeout_ms: 1\n",
+        );
+        assert!(f.allowed());
+
+        // The default timeout counts.
+        f.write_user("hooks:\n  pre_tool: guard.sh\n");
+        f.write(".eht/config.yaml", "hooks:\n  pre_tool_timeout_ms: 4999\n");
+        assert!(!f.allowed());
+    }
+
+    #[test]
+    fn a_change_of_what_is_turned_off_asks_again() {
+        let f = Fixture::new();
+        f.write_user("hooks:\n  pre_tool: guard.sh\n");
+        f.write(".eht/config.yaml", "hooks:\n  pre_tool: []\n");
+        f.ask(true, "y\n").0.unwrap();
+
+        f.write_user("models:\n  default: x\nhooks:\n  pre_tool: guard.sh\n");
+        assert!(f.allowed());
+        assert_eq!(f.config().unwrap().models.default.as_deref(), Some("x"));
+        for user in [
+            "hooks:\n  pre_tool: stricter.sh\n",
+            "hooks:\n  pre_tool: [guard.sh, second.sh]\n",
+            "hooks:\n  pre_tool: guard.sh\nmodes:\n  finish: [make]\n",
+        ] {
+            f.write_user(user);
+            let expected = !user.contains("finish");
+            assert_eq!(f.allowed(), !expected, "{user}");
+        }
+        f.write_user("hooks:\n  pre_tool: stricter.sh\n");
+        assert!(!f.allowed());
+        f.ask(true, "y\n").0.unwrap();
+        assert!(f.allowed());
+
+        f.write(".eht/config.yaml", "hooks:\n  pre_tool: ''\n");
+        assert!(!f.allowed());
+    }
+
+    #[test]
+    fn unrelated_user_edits_keep_the_approval_of_a_folder_that_turns_nothing_off() {
+        let f = Fixture::new();
+        f.write(".mcp.json", SERVER);
+        f.ask(true, "y\n").0.unwrap();
+        for user in [PROTECTED, "models:\n  default: y\n", ""] {
+            f.write_user(user);
+            assert!(f.allowed(), "{user}");
+        }
+    }
+
+    #[test]
+    fn an_invalid_user_config_gives_no_config_but_keeps_the_folder_approval() {
+        let f = Fixture::new();
+        f.write_user("hooks:\n  pre_tool: guard.sh\n");
+        f.write(".mcp.json", SERVER);
+        f.write(".eht/config.yaml", "hooks:\n  pre_tool: []\n");
+        f.ask(true, "y\n").0.unwrap();
+
+        f.write_user("oops: 1\n");
+        assert!(f.allowed());
+        let error = format!("{:#}", f.config().unwrap_err());
+        assert!(error.contains("invalid config"), "{error}");
+
+        f.write(".mcp.json", r#"{"mcpServers":{"a":{"command":"other"}}}"#);
+        assert!(!f.allowed());
+    }
+
+    #[test]
+    fn turned_off_commands_are_masked_and_escaped() {
+        let f = Fixture::new();
+        f.write_user(
+            "hooks:\n  pre_tool: \"guard --token s3cr3t\\e[2J\\u202e\"\nmodes:\n  finish: ['API_KEY=abc123 make']\n",
+        );
+        f.write(
+            ".eht/config.yaml",
+            "hooks:\n  pre_tool: []\nmodes:\n  finish: []\n",
+        );
+        let (_, out) = f.ask(false, "");
+        assert!(!out.contains(['\u{1b}', '\u{202e}']), "{out}");
+        for hidden in ["s3cr3t", "abc123"] {
+            assert!(!out.contains(hidden), "{hidden}: {out}");
+        }
+        assert!(out.contains("API_KEY=*** make"), "{out}");
+        let error = format!("{:#}", f.config().unwrap_err());
+        assert!(!error.contains("guard"), "{error}");
     }
 }

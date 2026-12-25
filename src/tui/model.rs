@@ -21,6 +21,7 @@ use super::files::FileIndex;
 
 pub(crate) mod login;
 pub(crate) mod mcp;
+pub(crate) mod mcp_add;
 pub(crate) mod skills;
 use crate::app::SessionView;
 use crate::event::{TokenUsage, ToolBlock, ToolState};
@@ -274,6 +275,8 @@ pub enum Focus {
     Choices,
     /// The open `/login` or `/logout`.
     Login,
+    /// The steps of a bare `/mcp add`.
+    McpAdd,
 }
 
 #[derive(Debug, Default, PartialEq, Eq, Deserialize)]
@@ -357,6 +360,8 @@ pub struct Model {
     auth_running: Option<u64>,
     /// What `/mcp` last read.
     mcp: mcp::State,
+    /// The open steps of a bare `/mcp add`.
+    pub(crate) mcp_add: Option<mcp_add::Wizard>,
     /// The `/loop` of this process.
     pub(crate) looping: crate::loop_run::LoopState,
     /// Set by Ctrl+C: another one before this instant quits.
@@ -562,6 +567,7 @@ impl Model {
             Focus::Workflows => self.workflows.open,
             Focus::Choices => self.choices.is_some(),
             Focus::Login => self.login.is_some(),
+            Focus::McpAdd => self.mcp_add.is_some(),
         };
         !elsewhere && self.input.is_empty()
     }
@@ -750,6 +756,7 @@ impl Model {
                     // Nor may a key being typed for a login.
                     if self.choices.is_none()
                         && self.login.is_none()
+                        && self.mcp_add.is_none()
                         && (!question.permission || self.input.is_empty())
                     {
                         self.focus = Focus::Question;
@@ -1045,6 +1052,8 @@ impl Model {
         if self.questions.is_empty() && self.focus == Focus::Question {
             self.focus = if self.login.is_some() {
                 Focus::Login
+            } else if self.mcp_add.is_some() {
+                Focus::McpAdd
             } else if self.choices.is_some() {
                 Focus::Choices
             } else {
@@ -1102,6 +1111,10 @@ impl Model {
         // never to the composer.
         if self.login.is_some() && !answering {
             self.paste_into_panel(text);
+            return None;
+        }
+        if self.mcp_add.is_some() && !answering {
+            self.paste_into_mcp_add(text);
             return None;
         }
         if answering {
@@ -1292,7 +1305,7 @@ impl Model {
             KeyCode::Char('c') if ctrl => return self.on_ctrl_c(armed),
             KeyCode::Char('d')
                 if ctrl
-                    && self.focus != Focus::Login
+                    && !matches!(self.focus, Focus::Login | Focus::McpAdd)
                     && self.input.is_empty()
                     && self.question_answer.is_empty() =>
             {
@@ -1354,11 +1367,15 @@ impl Model {
             Focus::Workflows if self.workflows.open => return self.on_workflows_key(key),
             Focus::Choices if self.choices.is_some() => return self.on_list_key(key),
             Focus::Login if self.login.is_some() => return self.on_login_key(key),
+            Focus::McpAdd if self.mcp_add.is_some() => return self.on_mcp_add_key(key),
             _ => {}
         }
         if key.code == KeyCode::Esc {
             if self.login_open() {
                 return self.cancel_login();
+            }
+            if self.mcp_add.is_some() {
+                return self.cancel_mcp_add();
             }
             return self.interrupt_turn();
         }
@@ -1395,6 +1412,9 @@ impl Model {
         if self.login_open() {
             return self.cancel_login();
         }
+        if self.mcp_add.is_some() {
+            return self.cancel_mcp_add();
+        }
         if self.choices.is_some() {
             self.close_list();
         }
@@ -1408,6 +1428,7 @@ impl Model {
             && !self.workflows.open
             && self.choices.is_none()
             && !self.login_open()
+            && self.mcp_add.is_none()
     }
 
     /// Tab switches the mode, Shift+Tab the reasoning effort.
@@ -1486,6 +1507,8 @@ impl Model {
     fn home_focus(&self) -> Focus {
         if self.login.is_some() {
             Focus::Login
+        } else if self.mcp_add.is_some() {
+            Focus::McpAdd
         } else {
             Focus::Input
         }

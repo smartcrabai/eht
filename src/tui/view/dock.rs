@@ -15,6 +15,7 @@ use crate::auth::{self, Wait};
 use crate::models::Choice;
 use crate::tui::choices::{ChoiceList, ListKind};
 use crate::tui::model::login::Stage;
+use crate::tui::model::mcp_add::Step;
 
 pub(super) struct Dock<'a> {
     title: Option<Line<'a>>,
@@ -311,7 +312,8 @@ pub(super) fn question(model: &Model, width: u16) -> Option<Dock<'_>> {
         Some(heading)
     };
     let keys_on_list =
-        (model.choices.is_some() || model.login.is_some()) && model.focus != Focus::Question;
+        (model.choices.is_some() || model.login.is_some() || model.mcp_add.is_some())
+            && model.focus != Focus::Question;
     let option_start = lines.len();
     lines.extend(
         question
@@ -478,6 +480,94 @@ pub(super) fn login(model: &Model, width: u16) -> Option<Dock<'_>> {
     Some(Dock {
         hints: below,
         ..Dock::new(title, lines, selected, Some(panel.scroll))
+    })
+}
+
+/// The steps of a bare `/mcp add`.
+pub(super) fn mcp_add(model: &Model, width: u16) -> Option<Dock<'_>> {
+    let wizard = model.mcp_add.as_ref()?;
+    let title = format!("Add an MCP server · {}", wizard.heading());
+    let mut lines: Vec<Line<'_>> = Vec::new();
+    let mut hints: Vec<&str> = Vec::new();
+    let mut field = None;
+    let mut scroll = None;
+    let mut selected = None;
+    match wizard.step {
+        Step::Name => {
+            lines.push("Name of the server:".into());
+            field = Some(&wizard.input);
+            hints.push("Enter next");
+        }
+        Step::Transport | Step::Scope => {
+            let options = wizard.options();
+            selected = Some(wizard.cursor + 1);
+            lines.push(if wizard.step == Step::Transport {
+                "How jcode reaches it:".into()
+            } else {
+                "Where to write it:".into()
+            });
+            lines.extend(options.iter().enumerate().map(|(index, option)| {
+                let at = index == wizard.cursor;
+                let marker = if at { '›' } else { ' ' };
+                let line = Line::from(format!("{marker} {}. {option}", index + 1));
+                if at { line.reversed() } else { line }
+            }));
+            hints.extend(["↑↓ choose", "Enter next"]);
+        }
+        Step::Target => {
+            lines.push(if wizard.http() {
+                "URL (http:// or https://):".into()
+            } else {
+                "Command line ('…' and \"…\" keep spaces):".into()
+            });
+            field = Some(&wizard.input);
+            hints.push("Enter next");
+        }
+        Step::Pairs => {
+            lines.push(if wizard.http() {
+                "Headers, one `Name: value` each; empty Enter when done. Secrets as ${VAR}.".into()
+            } else {
+                "Environment, one NAME=VALUE each; empty Enter when done. Secrets as ${VAR}.".into()
+            });
+            lines.extend(
+                wizard
+                    .pair_names()
+                    .map(|name| Line::from(format!("  added: {name}")).dark_gray()),
+            );
+            field = Some(&wizard.input);
+            hints.push("Enter add, or next when empty");
+        }
+        Step::Confirm => {
+            lines.extend(wizard.summary().into_iter().map(Line::from));
+            scroll = Some(wizard.scroll);
+            hints.extend(["y write", "Enter/n cancel", "↑↓ scroll"]);
+        }
+    }
+    if let Some(error) = &wizard.error {
+        lines.push(error.as_str().red().into());
+    }
+    hints.push("Esc cancel");
+    if model.focus != Focus::McpAdd {
+        hints = vec!["Tab to return to the steps"];
+    }
+    let mut cursor = None;
+    if let Some(input) = field {
+        const LABEL: &str = "› ";
+        let (text, (row, column)) = input.layout(width.saturating_sub(2), false);
+        let row = lines.len() + usize::from(row);
+        cursor = (model.focus == Focus::McpAdd).then_some((row, 2 + column));
+        selected = Some(row);
+        lines.extend(text.into_iter().enumerate().map(|(index, mut line)| {
+            let label = if index == 0 { LABEL } else { "  " };
+            line.spans.insert(0, label.into());
+            line
+        }));
+    }
+    let selected = selected.unwrap_or_else(|| lines.len().saturating_sub(1));
+    Some(Dock {
+        hints: hint_lines(&hints, width),
+        cursor,
+        ..Dock::new(title, lines, selected, scroll)
     })
 }
 

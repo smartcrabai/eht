@@ -923,7 +923,7 @@ fn mask_assignment(word: &str) -> Option<String> {
 }
 
 /// Hides `--token x`, `--api-key=x`, `KEY=x` and credentials in URLs.
-fn mask_words<S: AsRef<str>>(words: &[S]) -> Vec<String> {
+pub(crate) fn mask_words<S: AsRef<str>>(words: &[S]) -> Vec<String> {
     let mut after_flag = false;
     words
         .iter()

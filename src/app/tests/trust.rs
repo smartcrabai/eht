@@ -297,3 +297,35 @@ fn every_project_write_says_to_run_eht_again_and_refuses_from_then_on() {
     );
     assert!(h.app.create_native_session(AUTO_PROVIDER, &path).is_ok());
 }
+
+#[cfg(unix)]
+#[test]
+fn a_project_server_added_step_by_step_asks_for_the_folder_again() {
+    use crate::tui::model::{Action, McpAction, Model};
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+    let h = fixture();
+    let jcode = crate::mcp::tests::Fixture::new("echo '[]'");
+    crate::trust::trust_for_tests(h.workspace.path());
+    let path = h.workspace.path().to_string_lossy().into_owned();
+    let mut model = Model::new(path, crate::types::VisibilitySettings::default());
+    let mut action = None;
+    // The command, then name, stdio, command line, no env, project, yes.
+    for key in "/mcp add\nnew\n\ncmd\n\n2\ny".chars() {
+        let code = match key {
+            '\n' => KeyCode::Enter,
+            c => KeyCode::Char(c),
+        };
+        action = model.on_key(KeyEvent::new(code, KeyModifiers::NONE));
+    }
+    let Some(Action::Mcp(McpAction::Add { server, .. })) = action else {
+        panic!("no add");
+    };
+    let message = h
+        .app
+        .mcp_add(&jcode.env, h.workspace.path(), &server)
+        .unwrap();
+    assert!(message.contains("run `eht "), "{message}");
+    let written = std::fs::read_to_string(h.workspace.path().join(".mcp.json")).unwrap();
+    assert!(written.contains(r#""command": "cmd""#), "{written}");
+}

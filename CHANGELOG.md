@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.6.0 - 2026-12-25
+
+**Upgrading from 0.5.0:** upgrade and quit every running eht. Nothing is migrated; monitors are not saved, so none survive a restart either way. While a background task may wake the model, eht stays attached to its Session — a second eht window on that Session cannot send until the first one closes or the task is done.
 
 ### Turns jcode starts
 
@@ -12,6 +14,12 @@
 - The model can run a long-running command with `eht_monitor` and be woken by its output lines. Every start and extension asks you first ([monitors](README.md#monitors)).
 - Deadline 60 minutes (at most 24 hours, wall-clock time), at most 3 monitors, 20 notifications an hour and 200 in all each; a flood stops one. `/monitor` lists and stops them, and `/new`, `/open` and quit kill their process groups.
 - Refused while planning and in a `/loop` turn.
+
+### Known limitations
+
+- If eht is killed with `kill -9`, a monitor's command keeps running until it next writes or you kill it.
+- Whether a background task may wake the model is read from jcode's task status files; a jcode update that changes their format can make eht stop listening, never listen wrongly.
+- A routed model of a skill run (`models.routing`) does not reach child sessions; they use jcode's default.
 
 ## 0.5.0 - 2026-12-25
 

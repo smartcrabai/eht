@@ -146,6 +146,9 @@ pub struct Session {
     /// The effort chosen with `/effort` or Shift+Tab; `None` is the default.
     #[serde(default)]
     pub reasoning_effort: Option<ReasoningEffort>,
+    /// The effort of the model spec in use, if it names one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_effort: Option<ReasoningEffort>,
     /// Whether the native session holds an effort override EHT has sent.
     #[serde(default)]
     pub effort_sent: bool,

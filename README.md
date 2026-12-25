@@ -187,14 +187,19 @@ are session-scoped to EHT and are not exposed to plain jcode TUI sessions.
   setting has no SDK equivalent. EHT cannot guarantee OpenAI priority-tier
   behavior or preserve the old Fast toggle semantics.
 - **Model**: The SDK can change a session's model; changes take effect on a
-  subsequent turn.
-- **Reasoning**: EHT applies the selected reasoning effort through the SDK's
-  session API. Supported values depend on the provider and model; changes
-  affect future work, not an already-running turn. `/effort` or Shift-Tab
-  chooses for one Session; without a choice, `models.reasoning_effort` applies.
-  Going back to the default without a configured one clears an override jcode
-  holds only on the Claude and OpenAI providers. On another or unknown
-  provider EHT keeps the current effort and says so; choose `none` instead.
+  subsequent turn. `/model` takes a model spec, `<id>` or `<id>:<effort>`.
+- **Reasoning**: EHT applies the reasoning effort through the SDK's session
+  API. Supported values depend on the provider and model; changes affect future
+  work, not an already-running turn. A turn uses the first of: your choice in
+  this Session (`/effort` or Shift-Tab), the `:<effort>` of the model spec in
+  use, `models.reasoning_effort`, the provider's default. A choice holds across
+  model switches and fallback; `/model <id>:<effort>` replaces it. Subagents,
+  workflow agents and the advisor take only the `:<effort>` of their own model
+  spec (a subagent without `models.subagent`: of the parent's), never your
+  choice or `models.reasoning_effort`. Going back to the default with nothing
+  configured clears an override jcode holds only on the Claude and OpenAI
+  providers. On another or unknown provider EHT keeps the current effort and
+  says so; choose `none` instead.
 
 ## Configuration
 
@@ -213,9 +218,9 @@ Every field is documented for AI agents in the
 
 ```yaml
 models:
-  default: claude-opus-4-5     # model for new Sessions
+  default: claude-opus-4-5:low # model for new Sessions, optionally :<effort>
   fallback: [gpt-5.5]          # models a failing turn continues on
-  reasoning_effort: high       # none|minimal|low|medium|high|xhigh|max
+  reasoning_effort: high       # for specs without :<effort>
 ui:
   visibility:                  # hidden|rolling|full
     tool_call: rolling
@@ -226,6 +231,16 @@ ui:
 
 List models of another provider in `models.fallback`: jcode holds a
 rate-limited provider for some minutes and fails all of its models.
+
+Every model in `models.*` and `routing.candidates` may end in `:<effort>`
+(`none|minimal|low|medium|high|xhigh|max`), as in `claude-opus-5-6:low`. Colons
+that belong to an id stay (`claude-api:sonnet`, `openai/gpt-5:free`,
+`llama3:8b`); anything else after the last `:` is an error. `my-proxy:model`
+needs a `[providers.my-proxy]` table in jcode's `config.toml`.
+For an id that would be read wrongly, use
+`{model: "...", reasoning_effort: low}`, where `model` is verbatim.
+`routing.jev` is an OpenRouter id and is always verbatim. Jev sees each
+candidate as written (`id:effort`), so one model can be offered at two efforts.
 
 ## Telemetry
 
@@ -291,9 +306,9 @@ EHT is working, a line above the composer area shows elapsed time, the
 interrupt key and the current SKILL.state step when available. Input entered
 meanwhile waits below that line as `↳ queued for next step: …`. The footer shows
 the model, reasoning effort, mode and workspace. An effort without a note was
-chosen with `/effort` or Shift-Tab; `(config default)` marks the one from
-`config.yaml`, and `default effort` is the provider's own. A narrow footer says
-`(config)` and `inter`. For recognized Anthropic and OpenAI
+chosen with `/effort` or Shift-Tab; `(model spec)` marks the `:<effort>` of the
+model in use, `(config default)` the one from `models.reasoning_effort`, and `default effort` is the provider's own. A narrow footer says
+`(spec)`, `(config)` and `inter`. For recognized Anthropic and OpenAI
 providers, it also estimates remaining context when token usage and a nonzero
 effective context budget are available. On the right it shows the status and the
 keys `Ctrl-E expand` during a turn and `? help` while the message box is empty.

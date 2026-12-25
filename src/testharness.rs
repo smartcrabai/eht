@@ -70,6 +70,12 @@ pub struct FakeHarnessState {
     pub failures: std::collections::HashMap<String, std::collections::VecDeque<FakeFailure>>,
     /// Models that `set_model` refuses.
     pub refused_models: Vec<String>,
+    /// Efforts that `set_reasoning_effort` refuses.
+    pub refused_efforts: Vec<String>,
+    /// The effort each session holds.
+    session_efforts: std::collections::HashMap<String, String>,
+    /// The effort of the receiving session at every message, in order.
+    pub message_efforts: Vec<String>,
     /// Every message: (model, content, tools disabled when it arrived).
     pub messages: Vec<(String, String, Vec<String>)>,
     /// User text the model received, by message or soft interrupt, in order.
@@ -381,7 +387,7 @@ impl FakeHarness {
                             ApiRequest::ArchiveSession { .. } | ApiRequest::Clear { .. } => {
                                 reply(&mut *lock(&writer), frame.id, ApiEvent::Ok);
                             }
-                            ApiRequest::SetReasoningEffort { effort, .. } => {
+                            ApiRequest::SetReasoningEffort { session_id, effort } => {
                                 let mut state = lock(&server_state);
                                 // jcode's bridge takes no empty effort.
                                 let event = if effort.is_empty() {
@@ -395,7 +401,15 @@ impl FakeHarness {
                                         code: api::ErrorCode::Internal,
                                         message: "cannot clear".into(),
                                     }
+                                } else if state.refused_efforts.contains(&effort) {
+                                    ApiEvent::Error {
+                                        code: api::ErrorCode::Internal,
+                                        message: format!("unsupported effort {effort}"),
+                                    }
                                 } else {
+                                    state
+                                        .session_efforts
+                                        .insert(session_id, effort.trim().to_string());
                                     state.efforts_set.push(effort);
                                     ApiEvent::Ok
                                 };
@@ -570,6 +584,12 @@ impl FakeHarness {
                                     state
                                         .messages
                                         .push((model.clone(), content.clone(), disabled));
+                                    let effort = state
+                                        .session_efforts
+                                        .get(&session_id)
+                                        .cloned()
+                                        .unwrap_or_default();
+                                    state.message_efforts.push(effort);
                                     if state.hold_every_turn
                                         || matches!(content.as_str(), "hold" | "permission")
                                     {

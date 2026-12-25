@@ -17,7 +17,7 @@ use crate::app::SessionView;
 use crate::domain::visibility::{VisibilityProjection, apply_visibility};
 use crate::event::digest::{DiffLine, DiffParser, DiffRow, DiffRowKind};
 use crate::event::{ToolBlock, ToolState};
-use crate::types::{SessionStatus, VisibilityCategory, VisibilityMode};
+use crate::types::{ReasoningEffort, SessionStatus, VisibilityCategory, VisibilityMode};
 
 use super::model::{EntryKind, Focus, Model, Suggestion};
 
@@ -562,14 +562,26 @@ fn status_model_name(model: &Model) -> &str {
         .unwrap_or("default model")
 }
 
-/// The chosen effort, else the default in effect.
+/// The chosen effort, else the one in effect and where it comes from.
 fn status_effort(model: &Model) -> Cow<'static, str> {
     let Some(session) = model.current() else {
         return "default effort".into();
     };
-    match (session.reasoning_effort, session.config_effort) {
-        (Some(effort), _) => effort.as_str().into(),
-        (None, Some(effort)) => format!("{} (config default)", effort.as_str()).into(),
+    if let Some(effort) = session.reasoning_effort {
+        return effort.as_str().into();
+    }
+    let spec = session.model_effort;
+    let expected = spec.or(session.config_effort).map(ReasoningEffort::as_str);
+    // A fallback or planning turn runs on another spec's effort.
+    let running = model
+        .current_turn_runtime()
+        .filter(|runtime| runtime.note.is_some() || runtime.plan_mode == Some(true))
+        .and_then(|runtime| runtime.effort.as_deref())
+        .filter(|effort| !effort.is_empty() && Some(*effort) != expected);
+    match (running, expected) {
+        (Some(effort), _) => effort.to_string().into(),
+        (None, Some(effort)) if spec.is_some() => format!("{effort} (model spec)").into(),
+        (None, Some(effort)) => format!("{effort} (config default)").into(),
         (None, None) => "default effort".into(),
     }
 }
@@ -580,7 +592,10 @@ fn status_details(model: &Model, narrow: bool) -> String {
     let mut effort = status_effort(model);
     let mut mode = model.current().and_then(|session| session.mode.as_deref());
     if narrow {
-        effort = effort.replace("(config default)", "(config)").into();
+        effort = effort
+            .replace("(config default)", "(config)")
+            .replace("(model spec)", "(spec)")
+            .into();
         mode = mode.map(|mode| if mode == "interactive" { "inter" } else { mode });
     }
     let mut details = match model
@@ -1868,6 +1883,30 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn the_footer_names_the_effort_of_the_spec_or_of_the_turn() {
+        let mut model = model_with_session();
+        let mut session = model.current().unwrap().clone();
+        session.reasoning_effort = None;
+        session.model_effort = Some(ReasoningEffort::Low);
+        session.config_effort = Some(ReasoningEffort::High);
+        model.apply_event("sessions", &json!({"sessions": [session]}));
+        for (width, expected) in [(100, "m-1 · low (model spec)"), (60, "m-1 · low (spec)")] {
+            let footer = rows(&snapshot(&model, width, 24)).pop().unwrap();
+            assert!(footer.contains(expected), "{footer}");
+        }
+        // A fallback model runs on its own effort.
+        session.status = SessionStatus::Running;
+        model.apply_event("sessions", &json!({"sessions": [session]}));
+        model.apply_event(
+            "runtime.info",
+            &json!({"sessionRef": session.native_ref, "model": "b", "effort": "max",
+                    "note": "fallback"}),
+        );
+        let footer = rows(&snapshot(&model, 100, 24)).pop().unwrap();
+        assert!(footer.contains(" · fallback · max"), "{footer}");
     }
 
     #[test]

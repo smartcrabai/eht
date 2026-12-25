@@ -266,6 +266,7 @@ pub(crate) struct RuntimeView {
     pub model: Option<String>,
     #[serde(rename = "planMode")]
     pub plan_mode: Option<bool>,
+    pub effort: Option<String>,
     /// Said beside the model in the footer.
     pub note: Option<String>,
 }

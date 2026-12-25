@@ -20,3 +20,6 @@ uses too.
   its other models without sending (not in 0.88.0). EHT does not lift that
   hold: it reports the skipped models in one line and lets them rest only when
   they were really sent to. It goes by the returned failure, not by version.
+- A list entry may carry `:<effort>`. Each attempt uses its own model's effort,
+  unless the user chose one with `/effort`; a model that refuses the effort is
+  skipped like one jcode refuses. Entries are compared by id alone.

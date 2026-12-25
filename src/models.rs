@@ -4,11 +4,17 @@
 //! routes of the runtime info. A route's `available` only says that some
 //! credential exists, so `jcode auth status` also has to accept its login.
 
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+
+use serde::de::IgnoredAny;
+use serde::de::value::{Error as ValueError, MapAccessDeserializer, StrDeserializer};
 use serde::{Deserialize, Serialize};
 
 use jcode_sdk::api::ModelRouteInfo;
 
 use crate::jcode::ProviderStatus;
+use crate::types::ReasoningEffort;
 
 /// One row of a choice list.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -29,6 +35,7 @@ pub struct Choice {
 const CONNECTIONS: &[&str] = &[
     "302ai",
     "alibaba-coding-plan",
+    "anthropic",
     "anthropic-api",
     "antigravity",
     "azure",
@@ -102,6 +109,150 @@ pub fn model_name(spec: &str) -> &str {
     } else {
         spec
     }
+}
+
+#[cfg(not(test))]
+fn jcode_config() -> Option<PathBuf> {
+    Some(crate::auth::jcode_home()?.join("config.toml"))
+}
+
+/// Tests never read the user's home.
+#[cfg(test)]
+#[expect(clippy::unnecessary_wraps, reason = "the shape of the real one")]
+fn jcode_config() -> Option<PathBuf> {
+    Some(crate::dirs::test_state_root().join("jcode-home/config.toml"))
+}
+
+/// Whether the jcode config at `path` has a `[providers.<name>]` table. A file
+/// that is missing, unreadable or invalid has none. Only the names are read,
+/// and no error is kept: the file can hold API keys.
+fn has_profile(path: &Path, name: &str) -> bool {
+    #[derive(Deserialize)]
+    #[expect(clippy::zero_sized_map_values, reason = "no value is ever kept")]
+    struct JcodeConfig {
+        #[serde(default)]
+        providers: BTreeMap<String, IgnoredAny>,
+    }
+    // Reading a pipe would wait for a writer.
+    path.is_file()
+        && std::fs::read_to_string(path)
+            .ok()
+            .and_then(|raw| toml::from_str::<JcodeConfig>(&raw).ok())
+            .is_some_and(|config| config.providers.contains_key(name))
+}
+
+/// No quotes or backticks: `config::parse_problem` cuts a message at them.
+const NOT_AN_EFFORT: &str = "model suffix is not a reasoning effort, expected one of \
+    none, minimal, low, medium, high, xhigh, max. If the colon is part of the model id, \
+    write {model: your-model-id, reasoning_effort: low}";
+
+/// A model as a user names it: its id and, optionally, a reasoning effort.
+/// Written `id`, `id:effort` or `{model: id, reasoning_effort: effort}`, the
+/// last taking `id` verbatim. jcode only ever gets `model`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ModelSpec {
+    pub model: String,
+    pub effort: Option<ReasoningEffort>,
+}
+
+impl ModelSpec {
+    /// Reads `id` or `id:effort`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the text after the last `:` is neither an effort
+    /// nor plausibly a part of the id.
+    pub fn parse(spec: &str) -> Result<Self, &'static str> {
+        Self::parse_with(spec, |name| {
+            jcode_config().is_some_and(|path| has_profile(&path, name))
+        })
+    }
+
+    /// [`ModelSpec::parse`], told which names are jcode provider profiles.
+    fn parse_with(spec: &str, is_profile: impl Fn(&str) -> bool) -> Result<Self, &'static str> {
+        let verbatim = || Self {
+            model: spec.to_string(),
+            effort: None,
+        };
+        // A connection or profile prefix is part of the id, not a suffix.
+        let mut rest = model_name(spec);
+        if rest == spec
+            && let Some((prefix, model)) = spec.split_once(':')
+            && is_profile(prefix.trim())
+        {
+            rest = model;
+        }
+        let Some((head, tail)) = rest.rsplit_once(':') else {
+            return Ok(verbatim());
+        };
+        if let Ok(effort) = ReasoningEffort::deserialize(StrDeserializer::<ValueError>::new(tail)) {
+            if head.is_empty() {
+                return Err(NOT_AN_EFFORT);
+            }
+            return Ok(Self {
+                model: spec[..spec.len() - tail.len() - 1].to_string(),
+                effort: Some(effort),
+            });
+        }
+        if spec.contains('/') || tail.contains(|c: char| c.is_ascii_digit()) || tail == "latest" {
+            Ok(verbatim())
+        } else {
+            Err(NOT_AN_EFFORT)
+        }
+    }
+}
+
+/// `id` or `id:effort`, to show and to compare.
+impl std::fmt::Display for ModelSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.effort {
+            Some(effort) => write!(f, "{}:{}", self.model, effort.as_str()),
+            None => f.write_str(&self.model),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ModelSpec {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Split {
+            model: String,
+            reasoning_effort: Option<ReasoningEffort>,
+        }
+
+        struct Visitor;
+
+        impl<'de> serde::de::Visitor<'de> for Visitor {
+            type Value = ModelSpec;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a model id or {model, reasoning_effort}")
+            }
+
+            fn visit_str<E: serde::de::Error>(self, spec: &str) -> Result<ModelSpec, E> {
+                ModelSpec::parse(spec).map_err(E::custom)
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                map: A,
+            ) -> Result<ModelSpec, A::Error> {
+                let split = Split::deserialize(MapAccessDeserializer::new(map))?;
+                Ok(ModelSpec {
+                    model: split.model,
+                    effort: split.reasoning_effort,
+                })
+            }
+        }
+
+        deserializer.deserialize_any(Visitor)
+    }
+}
+
+/// Whether `/model` itself writes `value` for one of these routes.
+pub(crate) fn offers(routes: &[ModelRouteInfo], value: &str) -> bool {
+    routes.iter().any(|route| spec(route) == value)
 }
 
 /// The id `jcode auth status` uses for a route's login, if it has one.
@@ -269,6 +420,7 @@ pub fn choices(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 
@@ -341,6 +493,166 @@ mod tests {
             ("gemini-a", "Gemini", "code-assist-oauth", "gemini-a"),
         ] {
             assert_eq!(spec(&route(model, provider, method)), expected);
+        }
+    }
+
+    #[test]
+    fn a_spec_is_an_id_and_optionally_an_effort() {
+        use ReasoningEffort::{High, Low, Max, Minimal, Xhigh};
+        // (spec, id, effort); an id of None is an error.
+        for (spec, id, effort) in [
+            ("claude-opus-5-6", Some("claude-opus-5-6"), None),
+            ("claude-opus-5-6:low", Some("claude-opus-5-6"), Some(Low)),
+            ("claude-opus-5-6:max", Some("claude-opus-5-6"), Some(Max)),
+            ("claude-opus-5-6:hgih", None, None),
+            ("claude-opus-5-6:HIGH", None, None),
+            ("claude-opus-5-6:", None, None),
+            ("openai/gpt-5:free", Some("openai/gpt-5:free"), None),
+            (
+                "openai/gpt-5:free:xhigh",
+                Some("openai/gpt-5:free"),
+                Some(Xhigh),
+            ),
+            (
+                "vendor/model:free@Azure",
+                Some("vendor/model:free@Azure"),
+                None,
+            ),
+            ("llama3:8b", Some("llama3:8b"), None),
+            ("llama3:latest", Some("llama3:latest"), None),
+            ("llama3:hgih", None, None),
+            ("claude-api:sonnet", Some("claude-api:sonnet"), None),
+            (
+                "claude-api:sonnet:low",
+                Some("claude-api:sonnet"),
+                Some(Low),
+            ),
+            ("claude-api:sonnet:hgih", None, None),
+            ("ollama:llama3:8b", Some("ollama:llama3:8b"), None),
+            (
+                "ollama:llama3:8b:high",
+                Some("ollama:llama3:8b"),
+                Some(High),
+            ),
+            ("ollama:mistral", Some("ollama:mistral"), None),
+            (
+                "claude-oauth@work:claude-opus-5-6",
+                Some("claude-oauth@work:claude-opus-5-6"),
+                None,
+            ),
+            (
+                "claude-oauth@work:claude-opus-5-6:minimal",
+                Some("claude-oauth@work:claude-opus-5-6"),
+                Some(Minimal),
+            ),
+            ("openai-oauth@me:gpt-a", Some("openai-oauth@me:gpt-a"), None),
+            ("openai-api:gpt-a", Some("openai-api:gpt-a"), None),
+            ("copilot:gpt-a", Some("copilot:gpt-a"), None),
+            ("cursor:gpt-a", Some("cursor:gpt-a"), None),
+            ("grok-build:grok-a", Some("grok-build:grok-a"), None),
+            ("antigravity:gemini-a", Some("antigravity:gemini-a"), None),
+            ("anthropic/claude-a", Some("anthropic/claude-a"), None),
+            ("openai/o3@Azure", Some("openai/o3@Azure"), None),
+            ("anthropic:claude-a", Some("anthropic:claude-a"), None),
+            ("profile:model", None, None),
+            ("opus:hgih", None, None),
+            ("sonnet:HIGH", None, None),
+            ("my-proxy:model:low", Some("my-proxy:model"), Some(Low)),
+            (
+                "bedrock:us.anthropic.claude-a-v1:0",
+                Some("bedrock:us.anthropic.claude-a-v1:0"),
+                None,
+            ),
+            (
+                "us.anthropic.claude-a-v1:0",
+                Some("us.anthropic.claude-a-v1:0"),
+                None,
+            ),
+            (
+                "us.anthropic.claude-a-v1:0:high",
+                Some("us.anthropic.claude-a-v1:0"),
+                Some(High),
+            ),
+            (":low", None, None),
+        ] {
+            let read = ModelSpec::parse(spec).ok();
+            assert_eq!(
+                read.as_ref().map(|read| (read.model.as_str(), read.effort)),
+                id.map(|id| (id, effort)),
+                "{spec}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_configured_profile_prefix_is_part_of_the_id() {
+        use ReasoningEffort::Low;
+        // (spec, id and effort with the profile, id and effort without it).
+        type Read = Option<(&'static str, Option<ReasoningEffort>)>;
+        let cases: [(&str, Read, Read); 6] = [
+            ("my-proxy:qwen", Some(("my-proxy:qwen", None)), None),
+            (
+                "my-proxy:qwen:low",
+                Some(("my-proxy:qwen", Some(Low))),
+                Some(("my-proxy:qwen", Some(Low))),
+            ),
+            ("my-proxy:qwen:hgih", None, None),
+            (
+                "my-proxy:low",
+                Some(("my-proxy:low", None)),
+                Some(("my-proxy", Some(Low))),
+            ),
+            ("other:qwen", None, None),
+            ("opus:hgih", None, None),
+        ];
+        for (spec, with, without) in cases {
+            for (profile, expected) in [("my-proxy", with), ("", without)] {
+                let read = ModelSpec::parse_with(spec, |name| name == profile).ok();
+                assert_eq!(
+                    read.as_ref().map(|read| (read.model.as_str(), read.effort)),
+                    expected,
+                    "{spec} {profile:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn profile_names_come_from_the_jcode_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        assert!(!has_profile(&path, "my-proxy"));
+        std::fs::write(
+            &path,
+            "[provider]\ndefault_model = \"m\"\n\n[providers.my-proxy]\napi_key = \"k\"\n\
+             [providers.\"two.words\"]\n",
+        )
+        .unwrap();
+        for (name, known) in [("my-proxy", true), ("two.words", true), ("provider", false)] {
+            assert_eq!(has_profile(&path, name), known, "{name}");
+        }
+        std::fs::write(&path, "[providers.my-proxy]\nbroken =").unwrap();
+        assert!(!has_profile(&path, "my-proxy"));
+        assert!(!has_profile(dir.path(), "my-proxy"));
+    }
+
+    #[test]
+    fn every_route_value_reads_back_as_itself() {
+        for (model, provider, method) in [
+            ("claude-a", "Anthropic", "claude-api"),
+            ("claude-a", "Anthropic", "claude-oauth@work"),
+            ("gpt-a", "OpenAI", "openai-api-key"),
+            ("gpt-a", "Copilot", "copilot"),
+            ("qwen", "Mine", "openai-compatible:my-proxy"),
+            ("claude-a", "auto", "openrouter"),
+            ("o3", "Azure", "openrouter"),
+            ("us.anthropic.claude-a-v1:0", "Bedrock", "bedrock"),
+            ("gemini-a", "Gemini", "code-assist-oauth"),
+        ] {
+            let value = spec(&route(model, provider, method));
+            let read = ModelSpec::parse_with(&value, |name| name == "my-proxy")
+                .map(|read| read.to_string());
+            assert_eq!(read, Ok(value));
         }
     }
 

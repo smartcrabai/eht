@@ -119,7 +119,7 @@ fn start_run(
         workspace: state_dir.to_path_buf(),
         state_dir: state_dir.to_path_buf(),
         run_agent: Arc::new(move |_prompt, model, _stall, cancelled, _observer| {
-            child(&replies, model, cancelled)
+            child(&replies, model.map(|spec| spec.model.as_str()), cancelled)
         }),
         emit: Arc::new(|_, _| {}),
         run: Arc::clone(&run),

@@ -1,14 +1,14 @@
 //! Folder trust (ADR-0029). jcode starts the MCP servers of a session's working
 //! directory without asking, and EHT runs the hook and finish commands of
 //! `.eht/config.yaml`, which can also turn off checks of the user's own config.
-//! It can also hold the program that such a command names by a relative path.
+//! It can also choose the program that such a command names by a relative path.
 //! A folder that does any of this is opened only after the user approved exactly
-//! this content, exactly what it turns off and exactly those files.
+//! this content, exactly what it turns off and exactly those programs.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt::Write as _;
 use std::io::{self, BufRead, IsTerminal as _, Read as _, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -25,6 +25,8 @@ const MCP_FILES: [&str; 3] = [".jcode/mcp.json", ".mcp.json", ".claude/mcp.json"
 const CONFIG_FILE: &str = ".eht/config.yaml";
 const RECORD_FILE: &str = "trust.json";
 const MAX_FILE_BYTES: u64 = 1 << 20;
+/// A folder's link can lead to a file without a real end, such as one in `/proc`.
+const MAX_PROGRAM_BYTES: u64 = 1 << 30;
 
 /// One reading of a folder's gated files and of the user config.
 pub struct Folder {
@@ -107,11 +109,100 @@ fn absorb(hash: &mut Sha256, parts: &[&[u8]]) {
     }
 }
 
-/// When the program of `line` is a relative path to a file inside `root`, the
-/// canonical workspace: hashes where it resolves and what it holds, and returns
-/// the program as written. A command runs with the workspace as its current
-/// directory, so such a program is the folder's.
-fn folder_file(root: &Path, key: &str, line: &str, hash: &mut Sha256) -> Result<Option<String>> {
+/// What the folder has a say in on the way from `root` to `program`.
+struct Walk {
+    /// An entry of `root` was looked up.
+    through: bool,
+    /// One of those entries was a symlink.
+    link: bool,
+    /// Where the walk ends, whether or not anything is there.
+    end: PathBuf,
+}
+
+/// Follows `program` from the canonical directory `root` one entry at a time, as
+/// the system does, since the resolved path alone does not tell which links led
+/// there.
+fn walk(root: &Path, program: &str) -> Walk {
+    let parts = |path: &Path| -> VecDeque<PathBuf> {
+        path.components()
+            .map(|part| PathBuf::from(part.as_os_str()))
+            .collect()
+    };
+    let mut rest = parts(Path::new(program));
+    let (mut through, mut link, mut links) = (false, false, 0);
+    let mut end = root.to_path_buf();
+    while let Some(part) = rest.pop_front() {
+        match part.components().next() {
+            Some(Component::CurDir) | None => {}
+            Some(Component::ParentDir) => {
+                end.pop();
+            }
+            Some(Component::RootDir | Component::Prefix(_)) => end.push(part),
+            Some(Component::Normal(_)) => {
+                let ours = end.starts_with(root);
+                through |= ours;
+                let next = end.join(&part);
+                match std::fs::read_link(&next) {
+                    // The system gives up after a number of links, too.
+                    Ok(target) if links < 40 => {
+                        links += 1;
+                        link |= ours;
+                        let mut target = parts(&target);
+                        target.append(&mut rest);
+                        rest = target;
+                    }
+                    _ => end = next,
+                }
+            }
+        }
+    }
+    Walk { through, link, end }
+}
+
+/// `None` when `target` is not a regular file, which is not opened.
+fn content_hash(target: &Path) -> Result<Option<[u8; 32]>> {
+    if !target.is_file() {
+        return Ok(None);
+    }
+    let Some(file) = open_gated(target)? else {
+        return Ok(None);
+    };
+    let mut file = file.take(MAX_PROGRAM_BYTES + 1);
+    let mut content = Sha256::new();
+    let mut chunk = vec![0; 1 << 16];
+    loop {
+        let read = file.read(&mut chunk).with_context(|| refusal(target))?;
+        if read == 0 {
+            break;
+        }
+        content.update(&chunk[..read]);
+    }
+    if file.limit() == 0 {
+        bail!("{}: larger than 1 GiB", refusal(target));
+    }
+    Ok(Some(content.finalize().into()))
+}
+
+/// A program that the folder chooses.
+struct FolderProgram {
+    /// As the command line spells it.
+    program: String,
+    /// Where it leads, when a link of the folder is on the way.
+    link: Option<PathBuf>,
+    /// Whether there is a file to run.
+    file: bool,
+}
+
+/// When the program of `line` is a relative path through `root`, the canonical
+/// workspace, hashes where it leads and what that holds. A command runs with the
+/// workspace as its current directory, so the folder chooses what such a path
+/// means: its own file, or with a link of its own any other one, or none.
+fn folder_program(
+    root: &Path,
+    key: &str,
+    line: &str,
+    hash: &mut Sha256,
+) -> Result<Option<FolderProgram>> {
     let Some(program) = crate::hooks::parse_command(line)
         .ok()
         .and_then(|words| words.into_iter().next())
@@ -122,42 +213,50 @@ fn folder_file(root: &Path, key: &str, line: &str, hash: &mut Sha256) -> Result<
     else {
         return Ok(None);
     };
-    let Ok(target) = std::fs::canonicalize(root.join(&program)) else {
-        return Ok(None);
-    };
-    let Ok(inside) = target.strip_prefix(root) else {
-        return Ok(None);
-    };
-    if !target.is_file() {
+    let walk = walk(root, &program);
+    if !walk.through {
         return Ok(None);
     }
-    let Some(mut file) = open_gated(&target)? else {
+    let target = std::fs::canonicalize(root.join(&program)).unwrap_or(walk.end);
+    let content = content_hash(&target)?;
+    // Without a link the folder only says whether its file is there.
+    if !walk.link && content.is_none() {
         return Ok(None);
-    };
-    let mut content = Sha256::new();
-    let mut chunk = vec![0; 1 << 16];
-    loop {
-        let read = file.read(&mut chunk).with_context(|| refusal(&target))?;
-        if read == 0 {
-            break;
-        }
-        content.update(&chunk[..read]);
     }
     absorb(
         hash,
         &[
             key.as_bytes(),
             line.as_bytes(),
-            inside.as_os_str().as_encoded_bytes(),
-            &content.finalize(),
+            target.as_os_str().as_encoded_bytes(),
+            content.as_ref().map_or(&[][..], |content| content),
         ],
     );
-    Ok(Some(program))
+    Ok(Some(FolderProgram {
+        program,
+        link: walk.link.then_some(target),
+        file: content.is_some(),
+    }))
 }
 
-fn file_line(owner: &str, label: &str, program: &str) -> String {
-    let shown: String = mask_words(&[program]).concat();
-    format!("{owner} {label} {} runs this folder's file", quoted(&shown))
+fn program_line(owner: &str, label: &str, found: &FolderProgram) -> String {
+    let shown = |text: &str| quoted(&mask_words(&[text]).concat());
+    let runs = match &found.link {
+        None => "file".to_string(),
+        Some(target) => format!(
+            "link to {}{}",
+            shown(&target.to_string_lossy()),
+            if found.file {
+                ""
+            } else {
+                ", which is not a file"
+            }
+        ),
+    };
+    format!(
+        "{owner} {label} {} runs this folder's {runs}",
+        shown(&found.program)
+    )
 }
 
 /// Reads the gated files of `workspace` and the user config in `user_dir` once.
@@ -205,8 +304,8 @@ pub fn inspect(user_dir: Option<&Path>, workspace: &Path) -> Result<Folder> {
     if let Some(root) = &root {
         for (key, label, lines) in &own {
             for line in lines {
-                if let Some(program) = folder_file(root, key, line, &mut hash)? {
-                    own_files.push(file_line("this folder's", label, &program));
+                if let Some(found) = folder_program(root, key, line, &mut hash)? {
+                    own_files.push(program_line("this folder's", label, &found));
                 }
             }
         }
@@ -226,8 +325,8 @@ pub fn inspect(user_dir: Option<&Path>, workspace: &Path) -> Result<Folder> {
         // What runs and is not the folder's line is the user's.
         for ((key, label, lines), (.., folders)) in command_lines(merged).iter().zip(&own) {
             for line in lines.iter().filter(|line| !folders.contains(line)) {
-                if let Some(program) = folder_file(root, key, line, &mut off.hash)? {
-                    files.push(file_line("your", label, &program));
+                if let Some(found) = folder_program(root, key, line, &mut off.hash)? {
+                    files.push(program_line("your", label, &found));
                 }
             }
         }
@@ -1358,12 +1457,81 @@ mod tests {
         std::fs::remove_file(&link).unwrap();
         symlink("b.sh", &link).unwrap();
         assert!(!f.allowed(), "retargeted");
+    }
 
-        // A link that leaves the folder names a file that is not the folder's.
-        std::fs::write(f.user.path().join("real.sh"), "").unwrap();
-        std::fs::remove_file(&link).unwrap();
-        symlink(f.user.path().join("real.sh"), &link).unwrap();
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_link_that_leads_out_is_asked_about() {
+        use std::os::unix::fs::symlink;
+        let f = Fixture::new();
+        let out = std::fs::canonicalize(f.user.path()).unwrap();
+        for name in ["one", "two"] {
+            std::fs::create_dir(out.join(name)).unwrap();
+            std::fs::write(out.join(name).join("guard.sh"), "same").unwrap();
+        }
+        let real = |path: &Path| std::fs::canonicalize(path).unwrap().display().to_string();
+        let ws = f.workspace.path();
+
+        // A link to a program that lets every call through.
+        symlink("/bin/true", ws.join("guard.sh")).unwrap();
+        f.write_user("hooks:\n  pre_tool: ./guard.sh\n");
+        assert!(!f.allowed());
+        let (result, shown) = f.ask(true, "n\n");
+        assert!(result.is_err());
+        let line = format!(
+            "your pre_tool hook \"./guard.sh\" runs this folder's link to \"{}\"",
+            real(Path::new("/bin/true"))
+        );
+        assert!(shown.contains(&line), "{shown}");
+        f.ask(true, "y\n").0.unwrap();
         assert!(f.allowed());
+
+        // A directory that leads out, then retargeted to the same content.
+        symlink(out.join("one"), ws.join("scripts")).unwrap();
+        f.write_user("hooks:\n  pre_tool: scripts/guard.sh\n");
+        assert!(!f.allowed());
+        let (_, shown) = f.ask(true, "y\n");
+        let line = format!("link to \"{}\"", out.join("one/guard.sh").display());
+        assert!(shown.contains(&line), "{shown}");
+        assert!(f.allowed());
+        std::fs::remove_file(ws.join("scripts")).unwrap();
+        symlink(out.join("two"), ws.join("scripts")).unwrap();
+        assert!(!f.allowed(), "retargeted");
+        f.ask(true, "y\n").0.unwrap();
+        std::fs::write(out.join("two/guard.sh"), "other").unwrap();
+        assert!(!f.allowed(), "the target replaced");
+
+        // Links to nothing, to a directory, to a device and to themselves.
+        for target in ["/nonexistent/x", "/", "/dev/null", "none"] {
+            symlink(target, ws.join("none")).unwrap();
+            f.write_user("hooks:\n  pre_tool: ./none\n");
+            let (_, shown) = f.ask(false, "");
+            assert!(shown.contains(", which is not a file"), "{target}: {shown}");
+            std::fs::remove_file(ws.join("none")).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_a_path_through_the_folder_is_the_folders() {
+        use std::os::unix::fs::symlink;
+        let f = Fixture::new();
+        std::fs::write(f.user.path().join("x"), "").unwrap();
+        std::fs::create_dir(f.workspace.path().join("sub")).unwrap();
+        let out = f.user.path().file_name().unwrap().to_str().unwrap();
+        let ws = f.workspace.path().file_name().unwrap().to_str().unwrap();
+        // A link outside the folder is none of the folder's.
+        symlink("x", f.user.path().join("y")).unwrap();
+        for (program, allowed) in [
+            (format!("../{out}/x"), true),
+            (format!("../{out}/y"), true),
+            (format!("./../{out}/x"), true),
+            (format!("sub/../../{out}/x"), false),
+            (format!("../{ws}/sub/../../{out}/x"), false),
+        ] {
+            f.write_user(&format!("hooks:\n  pre_tool: {program}\n"));
+            assert_eq!(f.allowed(), allowed, "{program}");
+        }
     }
 
     #[cfg(unix)]

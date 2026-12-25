@@ -10,6 +10,12 @@
 - eht now lists these commands and asks before it opens such a folder, and asks again when any of those files changes ([folder trust](README.md#folder-trust)). Run without a terminal, it refuses an unapproved folder.
 - eht now starts `jcode serve` and `jcode api-bridge` in a directory of its own, so the daemon no longer loads the MCP servers of the directory you happened to be in. **After upgrading, quit eht and jcode and run `jcode server stop --force`** (it ends live sessions): a daemon that eht 0.4.0 or earlier started in an untrusted directory keeps that directory's MCP servers. `jcode server reload` is not enough, as it leaves the daemon running when the jcode binary has not changed.
 
+### `/loop`
+
+- `/loop <Nm|Nh> <instruction>` repeats an instruction in the current Session, starting at once. `/loop status` and `/loop stop` show and end it. A leading `/skillname` calls the skill every time ([loop](README.md#loop)).
+- A loop ends after 20 runs, 2 hours or 2M tokens (`loop.max_runs`, `loop.max_minutes`, `loop.max_tokens`), when one of its turns fails or is interrupted, and on `/new`, `/open` or quit. It is not saved. A folder that raises a budget needs approval.
+- **eht no longer gives any of its sessions jcode's `schedule` tool**, whose tasks run from the daemon without a budget.
+
 ### Agent Skills
 
 - `/name [arguments]` calls a skill: the line is sent as your message with the skill's `SKILL.md` attached, and eht says which directory it loaded ([skills](README.md#skills)).

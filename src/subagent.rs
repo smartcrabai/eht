@@ -175,17 +175,30 @@ pub(crate) fn run_child_session(
         .create_session_with_options(options)
         .map_err(|e| format!("could not create the child session: {e}"))?;
     let child_ref = child.session_id.clone();
-    let result = drive_child(
-        client,
-        &child_ref,
-        model,
-        effort,
-        fallback,
-        task,
-        timeout,
-        parent_cancelled,
-        observer,
-    );
+    // A child gets no tool that EHT blocks either; without that, no task.
+    let result = client
+        .configure_tools(
+            &child_ref,
+            jcode_sdk::ToolConfiguration {
+                enabled: None,
+                disabled: crate::tools::BLOCKED_TOOLS.map(str::to_string).to_vec(),
+                custom: Vec::new(),
+            },
+        )
+        .map_err(|e| format!("could not configure the child session's tools: {e}"))
+        .and_then(|()| {
+            drive_child(
+                client,
+                &child_ref,
+                model,
+                effort,
+                fallback,
+                task,
+                timeout,
+                parent_cancelled,
+                observer,
+            )
+        });
     // Best-effort: the runtime sweeps archived sessions; a failure here must
     // never fail the parent's task.
     let _ = client.archive_session(&child_ref);

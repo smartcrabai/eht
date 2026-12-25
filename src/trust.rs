@@ -19,6 +19,7 @@ use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 
 use crate::config::{self, Config, DefaultMode};
+use crate::loop_run::Budgets;
 use crate::skills;
 
 /// The project files jcode reads MCP servers from.
@@ -685,6 +686,35 @@ fn weakened(user: &Config, merged: &Config) -> Weakened {
             DefaultMode::PlanGoal.as_str(),
             "your default mode plangoal is interactive in this folder".to_string(),
         );
+    }
+    let (wanted, kept) = (Budgets::from(&user.loops), Budgets::from(&merged.loops));
+    for (key, what, wanted, kept) in [
+        (
+            "loop.max_runs",
+            "runs",
+            u64::from(wanted.max_runs),
+            u64::from(kept.max_runs),
+        ),
+        (
+            "loop.max_minutes",
+            "minutes",
+            wanted.max_minutes,
+            kept.max_minutes,
+        ),
+        (
+            "loop.max_tokens",
+            "tokens",
+            wanted.max_tokens,
+            kept.max_tokens,
+        ),
+    ] {
+        if kept > wanted {
+            off.add(
+                key,
+                &wanted.to_string(),
+                format!("your /loop limit of {wanted} {what} is raised to {kept} in this folder"),
+            );
+        }
     }
     off
 }

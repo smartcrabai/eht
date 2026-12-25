@@ -3381,6 +3381,32 @@ impl EhtApp {
         }
     }
 
+    /// The budgets a `/loop` of this Session gets (ADR-0031).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unknown Session or a config that cannot be used.
+    pub fn loop_budgets(&self, session_id: &str) -> Result<crate::loop_run::Budgets> {
+        let session = self.require_session(session_id)?;
+        let config = self.inner.config_for(session_id, &session.workspace.path)?;
+        Ok((&config.loops).into())
+    }
+
+    /// Whether nothing is under way in the Session: no turn (also one that
+    /// waits for an answer), approved plan, skill run, restore or waiting
+    /// input. `/loop` sends only then.
+    #[must_use]
+    pub fn is_idle(&self, session_id: &str) -> bool {
+        let inner = &self.inner;
+        // One lock at a time.
+        let turn = lock(&inner.runs).contains_key(session_id);
+        let plan = lock(&inner.plan_approvals).contains_key(session_id);
+        let restoring = lock(&inner.restoring).contains(session_id);
+        let skill_run = inner.ensure_no_skill_run(session_id).is_err();
+        let waiting = inner.with_inputs(session_id, |queue| queue.is_waiting());
+        !(turn || plan || restoring || skill_run || waiting)
+    }
+
     /// Current Visibility Mode per output category (CONTEXT.md).
     #[must_use]
     pub fn visibility(&self) -> VisibilitySettings {
@@ -3553,6 +3579,8 @@ fn configure_session_tools(
     } else {
         (None, Vec::new())
     };
+    let mut disabled = disabled;
+    disabled.extend(tools::BLOCKED_TOOLS.map(str::to_string));
 
     client.configure_tools(
         native_ref,
@@ -3572,6 +3600,12 @@ fn configure_session_tools(
             "the jcode harness did not expose EHT custom tool {}",
             tool.name
         );
+    }
+    if let Some(name) = tools::BLOCKED_TOOLS
+        .iter()
+        .find(|name| names.contains(name))
+    {
+        bail!("the jcode harness left the blocked tool {name} enabled");
     }
     if plan_mode
         && let Some(name) = plan_mode::PLAN_MODE_DISABLED_TOOLS
@@ -4160,6 +4194,10 @@ mod tests {
     mod fallback;
     mod history;
     #[cfg(unix)]
+    mod loop_mbt;
+    #[cfg(unix)]
+    mod loop_run;
+    #[cfg(unix)]
     mod permission;
     #[cfg(unix)]
     mod questions;
@@ -4707,7 +4745,7 @@ mod tests {
             let state = lock(&fake.state);
             let config = state.configuration.as_ref().unwrap();
             assert!(config.enabled.is_none());
-            assert_eq!(config.disabled, Vec::<String>::new());
+            assert_eq!(config.disabled, ["schedule"]);
             for name in [
                 "bash",
                 "write",
@@ -4774,7 +4812,7 @@ mod tests {
         {
             let state = lock(&fake.state);
             let config = state.configuration.as_ref().unwrap();
-            assert_eq!(config.disabled, Vec::<String>::new());
+            assert_eq!(config.disabled, ["schedule"]);
             for name in [
                 "bash",
                 "write",

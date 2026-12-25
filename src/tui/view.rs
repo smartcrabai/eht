@@ -631,6 +631,7 @@ fn status_hints(model: &Model) -> String {
     hints
 }
 
+#[expect(clippy::too_many_lines, reason = "one layout of the footer's cells")]
 fn draw_status(frame: &mut Frame<'_>, model: &Model, area: Rect) {
     let current = model.current();
     let turn_runtime = model.current_turn_runtime();
@@ -650,6 +651,13 @@ fn draw_status(frame: &mut Frame<'_>, model: &Model, area: Rect) {
         fields.extend([" · ".into(), "plan".yellow()]);
     }
     let width = usize::from(area.width);
+    // A running loop's budgets matter more than the settings of the turn.
+    let loop_status = model.loop_status();
+    if let Some(status) = &loop_status
+        && fields.iter().map(Span::width).sum::<usize>() + unicode_width(status) + 16 > width
+    {
+        fields.clear();
+    }
     let required = fields.iter().map(Span::width).sum::<usize>() + 4;
     let available = width.saturating_sub(required);
     let workspace_width = unicode_width(&workspace);
@@ -664,6 +672,12 @@ fn draw_status(frame: &mut Frame<'_>, model: &Model, area: Rect) {
         // The left side gives way, as it does for workflow progress.
         workflow_reserved = true;
         (clipped(QUIT_HINT, right_budget).to_owned(), "")
+    } else if let Some(status) = &loop_status {
+        // The budgets stay in view; the name and the workspace give way.
+        let room = available.saturating_sub(name_min.min(3) + workspace_floor + 1);
+        let fitted = clipped(status, right_budget.max(room));
+        (right_budget, workflow_reserved) = (unicode_width(fitted), true);
+        (fitted.to_owned(), "")
     } else if let Some(notice) = &model.notice {
         (clipped(notice, right_budget).trim_end().to_owned(), "")
     } else if let Some((progress, run_name)) = model.workflow_progress() {

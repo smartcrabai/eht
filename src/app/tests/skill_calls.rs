@@ -40,6 +40,11 @@ impl Skills {
         }
     }
 
+    /// The screen, and the skill files, which must stay while it is used.
+    pub(super) fn into_screen(self) -> (Screen, [tempfile::TempDir; 2]) {
+        (self.screen, [self.jcode, self.claude])
+    }
+
     /// Add to what jcode lists.
     pub(super) fn list(&self, name: &str, description: &str, body: &str) -> PathBuf {
         let path = write(self.jcode.path(), name, body);

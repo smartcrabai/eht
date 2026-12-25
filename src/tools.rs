@@ -11,6 +11,11 @@ use serde_json::{Value, json};
 use crate::domain::grid::validate_grid;
 use crate::types::{ContentType, GridBlock, as_finite_integral};
 
+/// jcode tools that no session of EHT gets. `schedule` leaves tasks in the
+/// daemon that run later without a budget; `/loop` is EHT's bounded way to
+/// repeat work (ADR-0031).
+pub const BLOCKED_TOOLS: [&str; 1] = ["schedule"];
+
 /// A tool implementation: model-supplied JSON in, JSON result or an error
 /// message out. `Arc` shares a handler with one session's SDK event worker.
 pub type ToolHandler = Arc<dyn Fn(Value) -> Result<Value, String> + Send + Sync>;

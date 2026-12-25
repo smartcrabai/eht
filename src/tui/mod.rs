@@ -233,6 +233,14 @@ fn event_loop(
         }
         dirty |= model.files.arrived();
         dirty |= model.expire_quit(Instant::now());
+        if let Some(id) = model.loop_session() {
+            let idle = app.is_idle(id);
+            let revision = model.revision;
+            if let Some(action) = model.loop_tick(Instant::now(), idle) {
+                route(app, tx, auth, action);
+            }
+            dirty |= model.revision != revision;
+        }
         // Workflow snapshots refresh on a slow tick while the panel is open
         // or a run is active; the clone is small next to a redraw.
         let wf_watching = model.watching_workflows();
@@ -483,6 +491,17 @@ pub(crate) fn execute(app: &EhtApp, action: Action) -> Result<Option<Frame>> {
         Action::Browse(url) => {
             spawn_browser(&url);
             None
+        }
+        Action::LoopBudgets {
+            session_id,
+            request,
+        } => {
+            // A failure is part of the reply: the loop is waiting for it.
+            let reply = match app.loop_budgets(&session_id) {
+                Ok(budgets) => json!({ "request": request, "budgets": budgets }),
+                Err(error) => json!({ "request": request, "error": format!("{error:#}") }),
+            };
+            Some(("tui.loop".to_string(), reply))
         }
         // `route` hands these to the login workers instead.
         Action::Auth(_) => None,

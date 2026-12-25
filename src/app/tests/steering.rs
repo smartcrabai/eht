@@ -14,7 +14,7 @@ pub(super) struct Screen {
     sink: Arc<Recorder>,
     pub(super) app: Arc<EhtApp>,
     pub(super) fake: FakeHarness,
-    _workspace: tempfile::TempDir,
+    pub(super) workspace: tempfile::TempDir,
 }
 
 impl Screen {
@@ -47,10 +47,15 @@ impl Screen {
             sink,
             app,
             fake,
-            _workspace: workspace,
+            workspace,
         };
         screen.sync();
         screen
+    }
+
+    /// The payloads of the app's `name` events so far.
+    pub(super) fn sink_events(&self, name: &str) -> Vec<serde_json::Value> {
+        self.sink.payloads(name)
     }
 
     pub(super) fn sync(&mut self) {
@@ -116,7 +121,7 @@ impl Screen {
     pub(super) fn act(&mut self, action: Action) {
         crate::tui::accept(&self.app, &action);
         match crate::tui::execute(&self.app, action) {
-            Ok(Some((name, reply))) if name == "tui.skills" => {
+            Ok(Some((name, reply))) if name == "tui.skills" || name == "tui.loop" => {
                 self.model.apply_event(&name, &reply);
             }
             Ok(_) => {}

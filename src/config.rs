@@ -26,6 +26,20 @@ pub struct Config {
     pub routing: RoutingConfig,
     pub modes: ModesConfig,
     pub ui: UiConfig,
+    #[serde(rename = "loop")]
+    pub loops: LoopConfig,
+}
+
+/// The budgets of `/loop` (ADR-0031). Unset keeps the built-in limit.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LoopConfig {
+    /// Repetitions of one loop; unset allows 20.
+    pub max_runs: Option<u32>,
+    /// Minutes a loop may run; unset allows 120.
+    pub max_minutes: Option<u64>,
+    /// Input plus output tokens of the loop's turns; unset allows 2000000.
+    pub max_tokens: Option<u64>,
 }
 
 /// Models applied to newly created Sessions.
@@ -162,6 +176,11 @@ impl Config {
         let visibility = over.ui.visibility;
         let base = self.ui.visibility;
         Self {
+            loops: LoopConfig {
+                max_runs: over.loops.max_runs.or(self.loops.max_runs),
+                max_minutes: over.loops.max_minutes.or(self.loops.max_minutes),
+                max_tokens: over.loops.max_tokens.or(self.loops.max_tokens),
+            },
             routing: RoutingConfig {
                 candidates: over.routing.candidates.or(self.routing.candidates),
                 jev: over.routing.jev.or(self.routing.jev),

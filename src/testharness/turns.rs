@@ -168,6 +168,12 @@ impl FakeHarness {
         lock(&self.state).inject();
     }
 
+    /// Whether the daemon has a turn open. The client does not wait for that.
+    #[must_use]
+    pub fn holds_turn(&self) -> bool {
+        lock(&self.state).turn.is_some()
+    }
+
     /// End the open turn; soft interrupts it holds stay queued.
     pub fn finish(&self) {
         lock(&self.state).finish();
@@ -194,6 +200,36 @@ impl FakeHarness {
     /// Have the model ask a question in the open turn.
     pub fn ask_question(&self, question: &str) {
         lock(&self.state).ask_question(question);
+    }
+
+    /// Report the usage of a model call of the open turn.
+    pub fn report_usage(&self, input: u64, output: u64) {
+        self.in_turn(|session_id| ApiEvent::TokenUsage {
+            session_id,
+            input,
+            output,
+            cache_read_input: None,
+            cache_creation_input: None,
+            effective_budget: None,
+        });
+    }
+
+    /// Finish a tool call of the open turn, after which the model is called
+    /// again.
+    pub fn finish_tool(&self) {
+        self.in_turn(|session_id| ApiEvent::ToolDone {
+            session_id,
+            call_id: "tool-1".into(),
+            name: "bash".into(),
+            output: "ran".into(),
+            error: None,
+        });
+    }
+
+    fn in_turn(&self, event: impl FnOnce(String) -> ApiEvent) {
+        if let Some(turn) = &lock(&self.state).turn {
+            send(&turn.writer, event(turn.session_id.clone()));
+        }
     }
 
     /// Ask for one more permission in the open turn.

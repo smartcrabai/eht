@@ -296,6 +296,7 @@ impl FakeHarness {
                 "ls",
                 "glob",
                 "grep",
+                "schedule",
             ];
             let mut tools: Vec<SessionToolDefinition> = builtin_names
                 .iter()

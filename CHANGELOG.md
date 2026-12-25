@@ -23,6 +23,7 @@ eht no longer creates or writes anything in `<workspace>/.eht`, so opening a rep
 ### `/model`
 
 - The `/model` list now also holds the models of your jcode provider profiles (`[[providers.<name>.models]]` in jcode's user `config.toml`), as `<name>:<id>`. A file that cannot be read or is invalid is reported in one line, and the rest of the list is shown.
+- Workflow agents without a `model` option and without `models.subagent` now run on the Session's `/model`, as `eht_subagent` children already did. Before, they ran on jcode's default model.
 
 ### `/mcp`
 

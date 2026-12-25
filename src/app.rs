@@ -1179,6 +1179,7 @@ impl Inner {
         let connect = Arc::clone(&self.connect);
         let wf_workspace = workspace.to_path_buf();
         let subagent_model = config.models.subagent.clone();
+        let parent = session_id.to_string();
         let inner = Arc::clone(self);
         let config = config.clone();
         let sink = Arc::clone(&self.sink);
@@ -1190,7 +1191,19 @@ impl Inner {
             state_dir,
             workspace: wf_workspace.clone(),
             run_agent: Arc::new(move |prompt, spec, stall, cancelled, observer| {
-                let spec = spec.or(subagent_model.as_ref());
+                // Without a model of its own the agent runs on the one the user
+                // chose for the Session, as `eht_subagent` children do.
+                let spec = spec
+                    .cloned()
+                    .or_else(|| subagent_model.clone())
+                    .or_else(|| {
+                        let model = inner.sessions.get(&parent)?.model?;
+                        Some(ModelSpec {
+                            model,
+                            effort: None,
+                        })
+                    });
+                let spec = spec.as_ref();
                 let client = connect().map_err(|e| e.to_string())?;
                 let mut models = ChildModels {
                     inner: &inner,

@@ -528,7 +528,9 @@ feedback. `modes.finish` lists shell commands (the test run) that must pass
 before a SKILL.state run may report done — red output goes back to the model
 with a bounded retry budget. The model can delegate self-contained subtasks to
 `eht_subagent` child sessions (`models.subagent`, capped at two concurrent
-children); cancelling the parent turn cancels its children. With
+children); cancelling the parent turn cancels its children. Without
+`models.subagent`, they and workflow agents without a `model` option run on the
+Session's `/model`. With
 `models.advisor` set, a read-only advisor reviews the plan before approval and
 the work before completion — reference only, never blocking. If the advisor
 fails, one line on screen names its model spec and the kind of failure (model

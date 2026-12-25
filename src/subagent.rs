@@ -7,15 +7,42 @@
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
-use jcode_sdk::JcodeClient;
+use jcode_sdk::{ApiEvent, EventStream, JcodeClient};
 
-use crate::types::ReasoningEffort;
+use crate::event::{StreamChunk, TurnAccumulator};
+use crate::types::{ReasoningEffort, VisibilityCategory};
 
 /// Longest a child may run before it is cancelled as a backstop; the parent
 /// turn's own cancellation is the primary control.
 const SUBAGENT_TIMEOUT: Duration = Duration::from_mins(30);
 /// Poll cadence for events, cancellation, and slot waits.
 const POLL: Duration = Duration::from_millis(100);
+
+/// How an error starts when a child could not continue after it did something.
+pub(crate) const PARTIAL_PROGRESS: &str = "the child got part of the way and could not continue";
+
+/// Model fallback for one child session (ADR-0027). The rules are the app's;
+/// this drives them.
+pub(crate) trait ChildFallback {
+    /// Put the first model and effort on the child. `false`: there is nothing to
+    /// fall back from, so the child runs as without.
+    fn start(&mut self, child_ref: &str) -> Result<bool, String>;
+    /// The child showed text, ran a tool or finished.
+    fn answering(&mut self);
+    /// The model the child is on, when it is not its own.
+    fn switched_to(&self) -> Option<&str>;
+    /// After `failure`: `true` once the next attempt is on its way, `false` when
+    /// `stopped`, an error when nothing more can be tried. `progress` says
+    /// whether the child did something and whether it has the task.
+    fn recover(
+        &mut self,
+        child_ref: &str,
+        events: &EventStream,
+        failure: &str,
+        progress: (bool, bool),
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<bool, String>;
+}
 
 /// Counting semaphore for the global concurrency cap.
 pub struct SubagentSlots {
@@ -80,11 +107,12 @@ pub struct SubagentOutcome {
 /// Returns an error for SDK failures and the slot wait; a cancelled or
 /// timed-out child is an outcome, not an error.
 #[expect(clippy::too_many_arguments, reason = "the parts of one child run")]
-pub fn run_subagent(
+pub(crate) fn run_subagent(
     client: &JcodeClient,
     working_dir: Option<String>,
     model: Option<&str>,
     effort: Option<ReasoningEffort>,
+    fallback: Option<&mut dyn ChildFallback>,
     task: &str,
     slots: &SubagentSlots,
     gate: &dyn Fn() -> Result<(), String>,
@@ -92,14 +120,18 @@ pub fn run_subagent(
 ) -> Result<SubagentOutcome, String> {
     slots.acquire(parent_cancelled)?;
     let _guard = SlotGuard(slots);
-    run_child(
+    run_child_session(
         client,
         working_dir,
         model,
         effort,
+        fallback,
         task,
+        false,
         gate,
+        SUBAGENT_TIMEOUT,
         parent_cancelled,
+        &|_| {},
     )
 }
 
@@ -110,29 +142,6 @@ impl Drop for SlotGuard<'_> {
     fn drop(&mut self) {
         self.0.release();
     }
-}
-
-fn run_child(
-    client: &JcodeClient,
-    working_dir: Option<String>,
-    model: Option<&str>,
-    effort: Option<ReasoningEffort>,
-    task: &str,
-    gate: &dyn Fn() -> Result<(), String>,
-    parent_cancelled: &dyn Fn() -> bool,
-) -> Result<SubagentOutcome, String> {
-    run_child_session(
-        client,
-        working_dir,
-        model,
-        effort,
-        task,
-        false,
-        gate,
-        SUBAGENT_TIMEOUT,
-        parent_cancelled,
-        &|_| {},
-    )
 }
 
 /// One child session driven to completion: created, optionally read-only and
@@ -148,6 +157,7 @@ pub(crate) fn run_child_session(
     working_dir: Option<String>,
     model: Option<&str>,
     effort: Option<ReasoningEffort>,
+    fallback: Option<&mut dyn ChildFallback>,
     task: &str,
     read_only: bool,
     gate: &dyn Fn() -> Result<(), String>,
@@ -170,6 +180,7 @@ pub(crate) fn run_child_session(
         &child_ref,
         model,
         effort,
+        fallback,
         task,
         timeout,
         parent_cancelled,
@@ -186,6 +197,16 @@ pub(crate) fn run_child_session(
 pub enum ChildObservation {
     /// The first output delta arrived: a prompt-cache leader is now readable.
     OutputBegan,
+    /// The child runs on a fallback model; its report goes on at this byte.
+    Switched {
+        /// The model it is on now.
+        model: String,
+        /// Where this model's text starts.
+        report_from: usize,
+    },
+    /// The child did something and fallback cannot finish it: the task must not
+    /// run again.
+    GaveUp,
     /// A tool call changed state.
     Tool {
         /// The call correlation id.
@@ -208,17 +229,95 @@ pub enum ChildToolState {
     Failed,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn drive_child(
+/// The attempts of one child with fallback, read as turns of the parent are.
+struct Attempts<'a> {
+    models: &'a mut dyn ChildFallback,
+    turn: TurnAccumulator,
+    /// It showed text or ran a tool.
+    acted: bool,
+    /// The task is in its transcript.
+    accepted: bool,
+    /// An attempt failed.
+    failed: bool,
+}
+
+impl Attempts<'_> {
+    /// `Some` is the failure that ended the attempt.
+    fn read(&mut self, event: &ApiEvent) -> Option<String> {
+        self.accepted |= matches!(event, ApiEvent::MessageAccepted { .. });
+        match self.turn.push(event.clone())? {
+            StreamChunk::Error(failure) => return Some(failure),
+            StreamChunk::Delta {
+                category: VisibilityCategory::UserOutput,
+                ..
+            }
+            | StreamChunk::Tool(_)
+            | StreamChunk::ToolCall { .. } => {
+                self.acted = true;
+                self.models.answering();
+            }
+            StreamChunk::Done(_) => self.models.answering(),
+            _ => {}
+        }
+        None
+    }
+
+    /// See [`ChildFallback::recover`].
+    fn recover(
+        &mut self,
+        child_ref: &str,
+        events: &EventStream,
+        failure: &str,
+        stopped: &dyn Fn() -> bool,
+    ) -> Result<bool, String> {
+        self.failed = true;
+        self.turn = TurnAccumulator::default();
+        let progress = (self.acted, self.accepted);
+        self.models
+            .recover(child_ref, events, failure, progress, stopped)
+    }
+
+    fn report_switch(&self, observer: &dyn Fn(ChildObservation), report_from: usize) {
+        if let Some(model) = self.models.switched_to() {
+            observer(ChildObservation::Switched {
+                model: model.to_string(),
+                report_from,
+            });
+        }
+    }
+}
+
+/// What the parent gets when a child that did something cannot go on.
+fn partial_progress(observer: &dyn Fn(ChildObservation), why: &str, text: &str) -> String {
+    observer(ChildObservation::GaveUp);
+    let report: String = text.trim_end().chars().take(8192).collect();
+    format!(
+        "{PARTIAL_PROGRESS}: {why}\nIt already wrote text or ran tools. Partial report:\n{report}"
+    )
+}
+
+/// Put the model and effort on the child. `Some` when fallback looks after it.
+fn prepare_child<'a>(
     client: &JcodeClient,
     child_ref: &str,
     model: Option<&str>,
     effort: Option<ReasoningEffort>,
-    task: &str,
-    timeout: Duration,
-    parent_cancelled: &dyn Fn() -> bool,
-    observer: &(dyn Fn(ChildObservation) + Sync),
-) -> Result<SubagentOutcome, String> {
+    fallback: Option<&'a mut dyn ChildFallback>,
+    observer: &dyn Fn(ChildObservation),
+) -> Result<Option<Attempts<'a>>, String> {
+    if let Some(models) = fallback
+        && models.start(child_ref)?
+    {
+        let attempts = Attempts {
+            models,
+            turn: TurnAccumulator::default(),
+            acted: false,
+            accepted: false,
+            failed: false,
+        };
+        attempts.report_switch(observer, 0);
+        return Ok(Some(attempts));
+    }
     if let Some(model) = model {
         client
             .set_model(child_ref, model)
@@ -229,6 +328,22 @@ fn drive_child(
             .set_reasoning_effort(child_ref, effort.as_str())
             .map_err(|e| format!("eht_subagent: could not set the child effort: {e}"))?;
     }
+    Ok(None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drive_child(
+    client: &JcodeClient,
+    child_ref: &str,
+    model: Option<&str>,
+    effort: Option<ReasoningEffort>,
+    fallback: Option<&mut dyn ChildFallback>,
+    task: &str,
+    timeout: Duration,
+    parent_cancelled: &dyn Fn() -> bool,
+    observer: &(dyn Fn(ChildObservation) + Sync),
+) -> Result<SubagentOutcome, String> {
+    let mut attempts = prepare_child(client, child_ref, model, effort, fallback, observer)?;
     let events = client.events(Some(child_ref));
     client
         .send_message(child_ref, task, Vec::new(), None)
@@ -245,12 +360,47 @@ fn drive_child(
         }
         if Instant::now() > deadline {
             let _ = client.cancel(child_ref);
+            // Also final once a model failed: the timeout covers every attempt.
+            if !cancelled && attempts.as_ref().is_some_and(|a| a.failed && a.acted) {
+                return Err(partial_progress(observer, "it ran out of time", &text));
+            }
             return Ok(SubagentOutcome {
                 text,
                 cancelled: true,
             });
         }
-        match events.next_timeout(POLL) {
+        let event = events.next_timeout(POLL);
+        if let Some(attempts) = &mut attempts
+            && let Some(failure) = event.as_ref().and_then(|event| attempts.read(event))
+            && !cancelled
+            && !parent_cancelled()
+        {
+            let stopped = || parent_cancelled() || Instant::now() > deadline;
+            match attempts.recover(child_ref, &events, &failure, &stopped) {
+                Ok(true) => {
+                    // Keep the next model's text apart from the failed one's.
+                    if !text.is_empty() && !text.ends_with("\n\n") {
+                        text.push_str("\n\n");
+                    }
+                    attempts.report_switch(observer, text.len());
+                    continue;
+                }
+                Ok(false) if attempts.acted && !parent_cancelled() => {
+                    return Err(partial_progress(observer, "it ran out of time", &text));
+                }
+                Ok(false) => {
+                    return Ok(SubagentOutcome {
+                        text,
+                        cancelled: true,
+                    });
+                }
+                Err(why) if attempts.acted => {
+                    return Err(partial_progress(observer, &why, &text));
+                }
+                Err(why) => return Err(why),
+            }
+        }
+        match event {
             Some(jcode_sdk::ApiEvent::TextDelta { text: delta, .. }) => {
                 // Bounded report: a runaway child cannot grow memory without limit.
                 if text.len() < 32 * 1024 {

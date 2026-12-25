@@ -69,6 +69,7 @@ impl Fixture {
             .push_back(FakeFailure {
                 message: RATE_LIMIT.to_string(),
                 partial: false,
+                tool: false,
             });
     }
 

@@ -10,6 +10,12 @@
 - eht now lists these commands and asks before it opens such a folder, and asks again when any of those files changes ([folder trust](README.md#folder-trust)). Run without a terminal, it refuses an unapproved folder.
 - eht now starts `jcode serve` and `jcode api-bridge` in a directory of its own, so the daemon no longer loads the MCP servers of the directory you happened to be in. **After upgrading, quit eht and jcode and run `jcode server stop --force`** (it ends live sessions): a daemon that eht 0.4.0 or earlier started in an untrusted directory keeps that directory's MCP servers. `jcode server reload` is not enough, as it leaves the daemon running when the jcode binary has not changed.
 
+### Model fallback for subagents
+
+- `eht_subagent` children and workflow agents now switch models like a turn does, on `models.subagent_fallback`, or on `models.fallback` when that is unset. **If you already set `models.fallback`, children use it too**; `models.subagent_fallback: []` keeps them on their model.
+- A child that already showed text or ran a tool continues on the next model in the same child session, without asking and without getting its task again. If it cannot, the parent is told how far it got.
+- The switch shows as a notice and in the `/workflows` view.
+
 ### Reasoning effort in model specs
 
 - Every model in `models.*` and `routing.candidates`, the `/model` argument and the `model` option of a workflow `agent()` may end in `:<effort>`, as in `claude-opus-5-6:low`. `{model: ..., reasoning_effort: ...}` takes the id verbatim. A suffix that is neither an effort nor plausibly part of the id is now an error. A prefix is part of the id only if it names a connection or a `[providers.<name>]` profile of jcode's `config.toml`.

@@ -459,6 +459,14 @@ fn char_prefix(text: &str, cap: usize) -> &str {
         .map_or(text.len(), |(byte, _)| byte)]
 }
 
+/// ` · <model> (fallback)` for an agent that left its own model.
+fn fallback_note(agent: &crate::workflow::WorkflowAgentView) -> String {
+    agent
+        .model
+        .as_ref()
+        .map_or_else(String::new, |model| format!(" · {model} (fallback)"))
+}
+
 fn wf_status_color(status: &str) -> Color {
     match status {
         "running" => Color::Green,
@@ -583,7 +591,7 @@ pub(super) fn workflows(model: &Model, width: u16) -> Dock<'_> {
                     Span::styled(format!("#{:<3}", agent.seq), Color::DarkGray),
                     label,
                     wf_status_color(&agent.status),
-                    format!(" · {}", agent.status),
+                    format!(" · {}{}", agent.status, fallback_note(agent)),
                     width,
                 ));
             }
@@ -600,7 +608,7 @@ pub(super) fn workflows(model: &Model, width: u16) -> Dock<'_> {
                     400
                 };
                 lines.push(Line::from(format!(
-                    "agent #{} · {} · attempts {}{}",
+                    "agent #{} · {} · attempts {}{}{}",
                     agent.seq,
                     agent.status,
                     agent.attempts,
@@ -608,7 +616,8 @@ pub(super) fn workflows(model: &Model, width: u16) -> Dock<'_> {
                         .label
                         .as_ref()
                         .map(|label| format!(" · {label}"))
-                        .unwrap_or_default()
+                        .unwrap_or_default(),
+                    fallback_note(agent)
                 )));
                 lines.push(Line::default());
                 lines.push(Line::from("prompt:".dark_gray()));
@@ -710,6 +719,7 @@ mod tests {
             result: Some(detail("result")),
             error: None,
             tool_calls: vec![],
+            model: None,
         };
         model.set_workflow_runs(vec![WorkflowRunView {
             id: "run".into(),

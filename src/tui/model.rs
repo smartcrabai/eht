@@ -2434,6 +2434,7 @@ mod tests {
                     result: None,
                     error: None,
                     tool_calls: Vec::new(),
+                    model: None,
                 })
                 .collect(),
             outcome: None,

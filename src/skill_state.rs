@@ -321,6 +321,8 @@ pub struct RunState {
     pub updated_this_turn: Mutex<bool>,
     /// Status of the latest accepted update.
     pub last_status: Mutex<Option<StepStatus>>,
+    /// A repetition of `/loop` led to the run, so its steps have its tools.
+    pub of_loop: bool,
 }
 
 /// Invalid patches tolerated before the run is blocked.
@@ -338,6 +340,7 @@ impl RunState {
             steps: std::sync::atomic::AtomicU32::new(0),
             updated_this_turn: Mutex::new(false),
             last_status: Mutex::new(None),
+            of_loop: false,
         }
     }
 }

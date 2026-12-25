@@ -62,7 +62,7 @@ impl Model {
     /// Whether `/name` goes out as a skill call, which looks for the skill
     /// again. A name the list does not have is an unknown command, unless the
     /// list may be out of date.
-    pub(super) fn may_be_skill(&self, name: &str) -> bool {
+    pub(crate) fn may_be_skill(&self, name: &str) -> bool {
         let listed = self.current_skills().iter().any(|skill| skill.name == name);
         let complete = self.skills.complete
             && self

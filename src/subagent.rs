@@ -9,7 +9,8 @@ use std::time::{Duration, Instant};
 
 use jcode_sdk::{ApiEvent, EventStream, JcodeClient};
 
-use crate::event::{StreamChunk, TurnAccumulator};
+use crate::event::{StreamChunk, TokenUsage, TurnAccumulator};
+use crate::loop_run::{Meter, Work};
 use crate::types::{ReasoningEffort, VisibilityCategory};
 
 /// Longest a child may run before it is cancelled as a backstop; the parent
@@ -17,6 +18,8 @@ use crate::types::{ReasoningEffort, VisibilityCategory};
 const SUBAGENT_TIMEOUT: Duration = Duration::from_mins(30);
 /// Poll cadence for events, cancellation, and slot waits.
 const POLL: Duration = Duration::from_millis(100);
+/// How long the last events of a cancelled child may take to arrive.
+const LAST_USAGE: Duration = Duration::from_secs(2);
 
 /// How an error starts when a child could not continue after it did something.
 pub(crate) const PARTIAL_PROGRESS: &str = "the child got part of the way and could not continue";
@@ -117,6 +120,7 @@ pub(crate) fn run_subagent(
     slots: &SubagentSlots,
     gate: &dyn Fn() -> Result<(), String>,
     parent_cancelled: &dyn Fn() -> bool,
+    work: &Work,
 ) -> Result<SubagentOutcome, String> {
     slots.acquire(parent_cancelled)?;
     let _guard = SlotGuard(slots);
@@ -132,7 +136,78 @@ pub(crate) fn run_subagent(
         SUBAGENT_TIMEOUT,
         parent_cancelled,
         &|_| {},
+        work,
     )
+}
+
+/// The tokens one child uses, read from a stream of its own so that nothing
+/// which drains the driver's stream takes them away.
+struct Usage<'a> {
+    client: &'a JcodeClient,
+    child_ref: &'a str,
+    events: EventStream,
+    meter: Meter,
+    separate_cache: Option<bool>,
+    /// The latest attempt has ended.
+    done: bool,
+    work: &'a Work,
+}
+
+impl Usage<'_> {
+    fn read(&mut self, event: &ApiEvent) {
+        self.done = matches!(event, ApiEvent::TurnDone { .. });
+        match *event {
+            ApiEvent::TokenUsage {
+                input,
+                output,
+                cache_read_input,
+                cache_creation_input,
+                effective_budget,
+                ..
+            } => {
+                let separate = *self.separate_cache.get_or_insert_with(|| {
+                    self.client
+                        .get_runtime_info(self.child_ref)
+                        .ok()
+                        .and_then(|runtime| runtime.provider)
+                        .is_some_and(|provider| crate::loop_run::separate_cache(&provider))
+                });
+                let usage = TokenUsage {
+                    input,
+                    output,
+                    cache_read_input,
+                    cache_creation_input,
+                    effective_budget,
+                };
+                self.work.add(self.meter.add(&usage, separate));
+            }
+            ApiEvent::ToolDone { .. } => self.meter.next_call(),
+            // The next attempt may be on another model.
+            ApiEvent::TurnDone { .. } => {
+                self.meter.next_call();
+                self.separate_cache = None;
+            }
+            _ => {}
+        }
+    }
+
+    /// Read what has arrived.
+    fn poll(&mut self) {
+        while let Some(event) = self.events.next_timeout(Duration::ZERO) {
+            self.read(&event);
+        }
+    }
+
+    /// Read to the end of the last attempt.
+    fn finish(&mut self) {
+        self.poll();
+        let deadline = Instant::now() + LAST_USAGE;
+        while !self.done && Instant::now() < deadline && !self.client.is_closed() {
+            if let Some(event) = self.events.next_timeout(POLL) {
+                self.read(&event);
+            }
+        }
+    }
 }
 
 /// The slot returns even when the child driver panics.
@@ -164,6 +239,7 @@ pub(crate) fn run_child_session(
     timeout: Duration,
     parent_cancelled: &dyn Fn() -> bool,
     observer: &(dyn Fn(ChildObservation) + Sync),
+    work: &Work,
 ) -> Result<SubagentOutcome, String> {
     let options = jcode_sdk::CreateSessionOptions {
         working_dir,
@@ -175,21 +251,61 @@ pub(crate) fn run_child_session(
         .create_session_with_options(options)
         .map_err(|e| format!("could not create the child session: {e}"))?;
     let child_ref = child.session_id.clone();
-    let result = drive_child(
-        client,
-        &child_ref,
-        model,
-        effort,
-        fallback,
-        task,
-        timeout,
-        parent_cancelled,
-        observer,
-    );
+    // A child gets no tool that EHT blocks either; without that, no task.
+    let result = block_tools(client, &child_ref, work.of_loop()).and_then(|()| {
+        let mut usage = Usage {
+            client,
+            child_ref: &child_ref,
+            events: client.events(Some(&child_ref)),
+            meter: Meter::default(),
+            separate_cache: None,
+            done: false,
+            work,
+        };
+        let outcome = drive_child(
+            client,
+            &child_ref,
+            model,
+            effort,
+            fallback,
+            task,
+            timeout,
+            parent_cancelled,
+            observer,
+            &mut usage,
+        );
+        usage.finish();
+        outcome
+    });
     // Best-effort: the runtime sweeps archived sessions; a failure here must
     // never fail the parent's task.
     let _ = client.archive_session(&child_ref);
     result
+}
+
+/// Take the blocked tools from a child and see that they are gone.
+fn block_tools(client: &JcodeClient, child_ref: &str, of_loop: bool) -> Result<(), String> {
+    let blocked = crate::tools::blocked(of_loop);
+    let failed =
+        |e: jcode_sdk::Error| format!("could not configure the child session's tools: {e}");
+    client
+        .configure_tools(
+            child_ref,
+            jcode_sdk::ToolConfiguration {
+                enabled: None,
+                disabled: blocked.iter().map(ToString::to_string).collect(),
+                custom: Vec::new(),
+            },
+        )
+        .map_err(failed)?;
+    let listed = client.list_tools(child_ref).map_err(failed)?;
+    match listed.iter().find(|t| blocked.contains(&t.name.as_str())) {
+        Some(tool) => Err(format!(
+            "the jcode harness left the blocked tool {} enabled",
+            tool.name
+        )),
+        None => Ok(()),
+    }
 }
 
 /// What a workflow or subagent consumer observes about a child turn.
@@ -342,6 +458,7 @@ fn drive_child(
     timeout: Duration,
     parent_cancelled: &dyn Fn() -> bool,
     observer: &(dyn Fn(ChildObservation) + Sync),
+    usage: &mut Usage<'_>,
 ) -> Result<SubagentOutcome, String> {
     let mut attempts = prepare_child(client, child_ref, model, effort, fallback, observer)?;
     let events = client.events(Some(child_ref));
@@ -370,6 +487,7 @@ fn drive_child(
             });
         }
         let event = events.next_timeout(POLL);
+        usage.poll();
         if let Some(attempts) = &mut attempts
             && let Some(failure) = event.as_ref().and_then(|event| attempts.read(event))
             && !cancelled

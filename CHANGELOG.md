@@ -15,12 +15,12 @@
 
 ### Security
 
-- A folder whose `.jcode/mcp.json`, `.mcp.json` and `.claude/mcp.json` together name more than 50 MCP servers is now refused before it opens, even if it was approved before.
 - **eht 0.4.0 and earlier run a folder's commands as soon as you open it, without asking. Upgrade.** Running `eht` in a repository you cloned starts every MCP server in its `.jcode/mcp.json`, `.mcp.json` or `.claude/mcp.json` with your permissions and the jcode daemon's environment, because jcode starts them without approval ([jcode#1176](https://github.com/1jehuang/jcode/issues/1176)). The `hooks.pre_tool`, `hooks.post_tool` and `modes.finish` commands of its `.eht/config.yaml` also run unasked.
 - **A folder's `.eht/config.yaml` could silently turn off the checks in your own config**, in eht 0.4.0 and earlier: `hooks: {pre_tool: []}` removes your `pre_tool` gate. eht now names each such check and asks before it opens the folder, even when the folder has no command: a removed or replaced `pre_tool`, `post_tool` or finish command, a shorter `pre_tool_timeout_ms`, `grilling`, `quint` or `alloy` turned off, and a `plangoal` default replaced by `interactive`. It asks again when your values for them change.
 - **A folder could supply the program that your own hook or finish command runs**, in eht 0.4.0 and earlier: a relative program such as `./guard.sh` in `~/.config/eht/config.yaml` runs with the folder as its current directory. A folder could also ship `./guard.sh` as a link to `/bin/true` and so silence your `pre_tool` gate. eht now asks before the folder chooses the program of a command, yours or the folder's, as a file of its own or a link to any other, and asks again when the target or its content changes.
 - eht now lists these commands and asks before it opens such a folder, and asks again when any of those files changes ([folder trust](README.md#folder-trust)). Run without a terminal, it refuses an unapproved folder.
 - eht now starts `jcode serve` and `jcode api-bridge` in a directory of its own, so the daemon no longer loads the MCP servers of the directory you happened to be in. **After upgrading, quit eht and jcode and run `jcode server stop --force`** (it ends live sessions): a daemon that eht 0.4.0 or earlier started in an untrusted directory keeps that directory's MCP servers. `jcode server reload` is not enough, as it leaves the daemon running when the jcode binary has not changed.
+- A folder whose `.jcode/mcp.json`, `.mcp.json` and `.claude/mcp.json` together name more than 50 MCP servers is now refused before it opens, even if it was approved before.
 
 ### `/loop`
 

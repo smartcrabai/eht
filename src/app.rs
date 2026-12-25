@@ -258,6 +258,8 @@ struct RunControl {
     steering: Mutex<bool>,
     /// The hidden instructions that go with the prompt: a skill's body.
     reminder: Mutex<Option<String>>,
+    /// A repetition of `/loop`, or a step of the skill run one led to.
+    of_loop: bool,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -520,6 +522,10 @@ struct Inner {
     workflow_approved: Mutex<HashSet<String>>,
     workflows: crate::workflow::WorkflowRegistry,
     subagent_slots: crate::subagent::SubagentSlots,
+    /// What `/loop` counts outside its Session's own turns.
+    loop_ledger: Arc<crate::loop_run::Ledger>,
+    /// The input id of the repetition `/loop` is about to send.
+    repetition: Mutex<Option<String>>,
     /// Active SKILL.state runs by Session id.
     skill_runs: Mutex<HashMap<String, Arc<RunState>>>,
     /// Session mode (`Interactive` / `PlanGoal`); absent means the config default.
@@ -631,14 +637,22 @@ impl Inner {
     /// Activate a SKILL.state run on a Session with the built-in coding spec
     /// and drive the first step. `goal` becomes both the initial state goal
     /// and the first observation. Activation fails when a run exists already.
-    pub(crate) fn start_skill_run(self: &Arc<Self>, session_id: &str, goal: &str) -> Result<()> {
+    pub(crate) fn start_skill_run(
+        self: &Arc<Self>,
+        session_id: &str,
+        goal: &str,
+        of_loop: bool,
+    ) -> Result<()> {
         let session = self.require_session(session_id)?;
         // Jev routing (PR10): one classification picks the run's model before
         // its first prompt. No key, no candidates, or any failure leaves the
         // session default — routing never blocks the run. The config itself
         // must load before any run file is written.
         let config = self.load_config(&session.workspace.path)?;
-        if let Some((spec, reason)) = Self::route_models(&config, goal) {
+        let routing = self.begin_work(session_id, &uuid::Uuid::new_v4().to_string());
+        let routed = Self::route_models(&config, goal, &|tokens| routing.add(tokens));
+        drop(routing);
+        if let Some((spec, reason)) = routed {
             match (self.connect)() {
                 Ok(client) => {
                     if let Err(error) = client.set_model(&session.native_ref, &spec.model) {
@@ -667,7 +681,10 @@ impl Inner {
         let state_dir = self.state_dir(&session.workspace.path);
         let store = SkillStore::activate(&state_dir, &session.id, &spec, &initial)
             .map_err(|message| anyhow!(message))?;
-        let run = Arc::new(RunState::new(store));
+        let run = Arc::new(RunState {
+            of_loop,
+            ..RunState::new(store)
+        });
         lock(&self.skill_runs).insert(session.id.clone(), Arc::clone(&run));
         self.emit_skill_state(&session.id, &run);
         let prompt = step_prompt(run.store.spec(), &initial, goal);
@@ -943,7 +960,16 @@ impl Inner {
             self.with_inputs(session_id, |queue| queue.unstart(turn));
             return Err(error);
         }
-        let control = Arc::new(RunControl::default());
+        let of_loop = match prompt {
+            TurnPrompt::Inputs => self.with_inputs(session_id, |queue| queue.is_repetition(turn)),
+            TurnPrompt::Text(_) => lock(&self.skill_runs)
+                .get(&session.id)
+                .is_some_and(|run| run.of_loop),
+        };
+        let control = Arc::new(RunControl {
+            of_loop,
+            ..RunControl::default()
+        });
         let started_at = Instant::now();
         runs.insert(
             session.id.clone(),
@@ -1125,6 +1151,8 @@ impl Inner {
         session_id: &str,
         config: &Config,
     ) -> crate::workflow::WorkflowContext {
+        // Held by every agent too: the run counts as under way while one is.
+        let work = Arc::new(self.begin_work(session_id, &run.id));
         let state_dir = self.state_dir(workspace).join("state").join(session_id);
         let connect = Arc::clone(&self.connect);
         let wf_workspace = workspace.to_path_buf();
@@ -1168,6 +1196,7 @@ impl Inner {
                     stall,
                     cancelled,
                     observer,
+                    &work,
                 )?;
                 if outcome.cancelled {
                     return Err("agent cancelled".to_string());
@@ -1185,6 +1214,14 @@ impl Inner {
             }),
             run: Arc::clone(run),
         }
+    }
+
+    /// Enter child work of `session_id` in the loop's ledger.
+    fn begin_work(&self, session_id: &str, work: &str) -> crate::loop_run::Work {
+        let typed = lock(&self.runs)
+            .get(session_id)
+            .is_some_and(|run| !run.control.of_loop);
+        self.loop_ledger.begin(session_id, work, typed)
     }
 
     /// [`Inner::require_trust`] for right before a child session is created.
@@ -1436,7 +1473,7 @@ impl Inner {
     /// One Jev classification for a run about to start; `None` keeps the
     /// session default. Reads `OPENROUTER_API_KEY`; absent key or any failure
     /// disables routing silently — the run must never depend on it.
-    fn route_models(cfg: &Config, goal: &str) -> Option<(ModelSpec, String)> {
+    fn route_models(cfg: &Config, goal: &str, count: &dyn Fn(u64)) -> Option<(ModelSpec, String)> {
         let candidates = cfg.routing.candidates.as_ref()?;
         if candidates.is_empty() {
             return None;
@@ -1451,7 +1488,7 @@ impl Inner {
             .unwrap_or(crate::routing::DEFAULT_JEV_MODEL);
         // Jev sees `id:effort`, so one id may be offered at several efforts.
         let labels: Vec<String> = candidates.iter().map(ModelSpec::to_string).collect();
-        match crate::routing::decide(&key, jev, goal, &labels) {
+        match crate::routing::decide(&key, jev, goal, &labels, count) {
             Ok(decision) => {
                 let picked = labels.iter().position(|label| *label == decision.model)?;
                 Some((candidates[picked].clone(), decision.reason))
@@ -1490,6 +1527,7 @@ impl Inner {
             "You are a read-only advisor reviewing {subject}. Give a short, concrete assessment: \
              risks, gaps, and whether it is sound. Do not write code.\n\n{content}"
         );
+        let work = self.begin_work(session_id, &uuid::Uuid::new_v4().to_string());
         let outcome = (self.connect)()
             .map_err(|error| format!("{error:#}"))
             .and_then(|client| {
@@ -1505,6 +1543,7 @@ impl Inner {
                     std::time::Duration::from_mins(5),
                     &|| false,
                     &|_| {},
+                    &work,
                 )
             });
         let text = self.report_advisor(session_id, session_ref, spec, outcome)?;
@@ -1570,6 +1609,7 @@ impl Inner {
         };
         let fallback = (!ChildModels::list(&cfg).is_empty())
             .then_some(&mut models as &mut dyn crate::subagent::ChildFallback);
+        let work = self.begin_work(session_id, &uuid::Uuid::new_v4().to_string());
         let outcome = crate::subagent::run_subagent(
             &client,
             Some(session.workspace.path.to_string_lossy().into_owned()),
@@ -1580,6 +1620,7 @@ impl Inner {
             &self.subagent_slots,
             &gate,
             &parent_cancelled,
+            &work,
         )?;
         if outcome.cancelled {
             return Err(format!(
@@ -3024,7 +3065,7 @@ impl EhtApp {
     /// Returns an error when the Session is unknown, a run exists already, or
     /// the first step cannot be sent.
     pub fn start_skill_run(&self, session_id: &str, goal: &str) -> Result<()> {
-        self.inner.start_skill_run(session_id, goal)
+        self.inner.start_skill_run(session_id, goal, false)
     }
 
     /// Resume a run whose files survive an app restart.
@@ -3053,8 +3094,20 @@ impl EhtApp {
     /// and fixes the input's place in the order. Follow with
     /// [`Self::deliver_inputs`] on a worker thread.
     pub fn accept_input(&self, session_id: &str, id: String, text: String) {
-        self.inner
-            .with_inputs(session_id, |queue| queue.accept(id, text));
+        let repetition = lock(&self.inner.repetition).take_if(|expected| *expected == id);
+        self.inner.with_inputs(session_id, |queue| {
+            if repetition.is_some() {
+                queue.accept_repetition(id, text);
+            } else {
+                queue.accept(id, text);
+            }
+        });
+    }
+
+    /// Say that the input `id`, not accepted yet, is a repetition of `/loop`:
+    /// its turn gets a turn of its own and fewer tools.
+    pub fn expect_repetition(&self, id: &str) {
+        *lock(&self.inner.repetition) = Some(id.to_string());
     }
 
     /// Bring accepted inputs to the model: into the running turn, or as a new
@@ -3383,6 +3436,38 @@ impl EhtApp {
         }
     }
 
+    /// The budgets a `/loop` of this Session gets (ADR-0031).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for an unknown Session or a config that cannot be used.
+    pub fn loop_budgets(&self, session_id: &str) -> Result<crate::loop_run::Budgets> {
+        let session = self.require_session(session_id)?;
+        let config = self.inner.config_for(session_id, &session.workspace.path)?;
+        Ok((&config.loops).into())
+    }
+
+    /// Where the tokens of a loop's child sessions are counted.
+    #[must_use]
+    pub fn loop_ledger(&self) -> Arc<crate::loop_run::Ledger> {
+        Arc::clone(&self.inner.loop_ledger)
+    }
+
+    /// Whether nothing is under way in the Session: no turn (also one that
+    /// waits for an answer), approved plan, skill run, restore or waiting
+    /// input. `/loop` sends only then.
+    #[must_use]
+    pub fn is_idle(&self, session_id: &str) -> bool {
+        let inner = &self.inner;
+        // One lock at a time.
+        let turn = lock(&inner.runs).contains_key(session_id);
+        let plan = lock(&inner.plan_approvals).contains_key(session_id);
+        let restoring = lock(&inner.restoring).contains(session_id);
+        let skill_run = inner.ensure_no_skill_run(session_id).is_err();
+        let waiting = inner.with_inputs(session_id, |queue| queue.is_waiting());
+        !(turn || plan || restoring || skill_run || waiting)
+    }
+
     /// Current Visibility Mode per output category (CONTEXT.md).
     #[must_use]
     pub fn visibility(&self) -> VisibilitySettings {
@@ -3425,6 +3510,8 @@ impl Inner {
             workflow_approved: Mutex::new(HashSet::new()),
             workflows: std::sync::Arc::new(Mutex::new(std::collections::HashMap::new())),
             subagent_slots: crate::subagent::SubagentSlots::new(2),
+            loop_ledger: Arc::default(),
+            repetition: Mutex::default(),
             pending: Mutex::new(HashMap::new()),
             question_wait: Mutex::new(QUESTION_CONTINUATION_TIMEOUT),
             runs: Mutex::new(HashMap::new()),
@@ -3520,7 +3607,9 @@ fn configure_session_tools(
     native_ref: &str,
     tools: &[EhtTool],
     plan_mode: bool,
+    of_loop: bool,
 ) -> Result<()> {
+    let blocked = tools::blocked(of_loop);
     let custom = tools
         .iter()
         .map(|tool| {
@@ -3556,6 +3645,8 @@ fn configure_session_tools(
     } else {
         (None, Vec::new())
     };
+    let mut disabled = disabled;
+    disabled.extend(blocked.iter().map(ToString::to_string));
 
     client.configure_tools(
         native_ref,
@@ -3575,6 +3666,9 @@ fn configure_session_tools(
             "the jcode harness did not expose EHT custom tool {}",
             tool.name
         );
+    }
+    if let Some(name) = blocked.iter().find(|name| names.contains(name)) {
+        bail!("the jcode harness left the blocked tool {name} enabled");
     }
     if plan_mode
         && let Some(name) = plan_mode::PLAN_MODE_DISABLED_TOOLS
@@ -3764,7 +3858,7 @@ fn drive_turn(
         runtime = client.get_runtime_info(&native_ref)?;
     }
     inner.remember_provider(session_id, runtime.provider.as_deref());
-    configure_session_tools(&client, &native_ref, &tools, plan_mode)?;
+    configure_session_tools(&client, &native_ref, &tools, plan_mode, control.of_loop)?;
     {
         let runs = lock(&inner.runs);
         if runs.get(session_id).is_none_or(|run| run.turn != turn) {
@@ -3839,7 +3933,7 @@ fn drive_turn(
             .sessions
             .get(session_id)
             .is_some_and(|s| s.status == SessionStatus::Idle);
-        if idle && let Err(error) = inner.start_skill_run(session_id, &goal) {
+        if idle && let Err(error) = inner.start_skill_run(session_id, &goal, control.of_loop) {
             tracing::error!(%error, "could not start the approved plan's skill run");
             inner.emit_stream_error(
                 &inner.session_ref(session_id),
@@ -4164,6 +4258,10 @@ mod tests {
     #[cfg(unix)]
     mod fallback;
     mod history;
+    #[cfg(unix)]
+    mod loop_mbt;
+    #[cfg(unix)]
+    mod loop_run;
     #[cfg(unix)]
     mod permission;
     #[cfg(unix)]
@@ -4712,7 +4810,7 @@ mod tests {
             let state = lock(&fake.state);
             let config = state.configuration.as_ref().unwrap();
             assert!(config.enabled.is_none());
-            assert_eq!(config.disabled, Vec::<String>::new());
+            assert_eq!(config.disabled, ["schedule"]);
             for name in [
                 "bash",
                 "write",
@@ -4779,7 +4877,7 @@ mod tests {
         {
             let state = lock(&fake.state);
             let config = state.configuration.as_ref().unwrap();
-            assert_eq!(config.disabled, Vec::<String>::new());
+            assert_eq!(config.disabled, ["schedule"]);
             for name in [
                 "bash",
                 "write",

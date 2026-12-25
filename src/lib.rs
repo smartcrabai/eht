@@ -13,6 +13,7 @@ pub mod event;
 pub mod hooks;
 mod input_queue;
 pub mod jcode;
+pub mod loop_run;
 pub mod models;
 pub mod plan_mode;
 pub mod routing;

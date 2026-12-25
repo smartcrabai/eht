@@ -16,7 +16,7 @@ EHT is a terminal UI for the jcode coding agent. It is configured with YAML file
 - Both files and every field are optional. A missing or empty file changes nothing.
 - A workspace value replaces the user value field by field. Lists are replaced, never concatenated.
 - An omitted field, or one with no value (`default:`), inherits. An empty list (`[]`) is a value: it turns off the user's `hooks.*`, `modes.finish` or `routing.candidates` for that workspace.
-- When a workspace file turns off a check of the user file (a hook, a finish command, a longer `hooks.pre_tool_timeout_ms`, `modes.grilling`, `modes.quint`, `modes.alloy` or a `plangoal` default), EHT asks the user to approve the folder first.
+- When a workspace file turns off a check of the user file (a hook, a finish command, a longer `hooks.pre_tool_timeout_ms`, `modes.grilling`, `modes.quint`, `modes.alloy` or a `plangoal` default) or raises a `loop.*` limit above the user's or the built-in one, EHT asks the user to approve the folder first.
 
 ## Rules when writing a config
 
@@ -52,6 +52,9 @@ models:
 | `modes.quint` | boolean | `false` | PlanGoal: tell the model to get a Quint spec approved by the user before the plan (an instruction; a plan without one is not blocked). Needs Node and pinned Quint tools (the error prints the install command). |
 | `modes.alloy` | boolean | `false` | Same with Alloy (needs Java 17 or newer). With both on, the model picks one. |
 | `modes.finish` | list of commands | none | Finish gate: each must exit 0 before a SKILL.state run can report done. |
+| `loop.max_runs` | integer, 1 or more | `20` | Repetitions one `/loop` may run. |
+| `loop.max_minutes` | integer, 1 or more | `120` | Minutes a `/loop` may run. |
+| `loop.max_tokens` | integer, 1 or more | `2000000` | Input plus output tokens the turns of a `/loop` may use. Cached prompt tokens and the child sessions its turns cause count. |
 | `ui.visibility.tool_call` | `hidden`, `rolling`, `full` | `rolling` | Display of tool calls. |
 | `ui.visibility.user_output` | `hidden`, `rolling`, `full` | `rolling` | Display of replies. |
 | `ui.visibility.thought` | `hidden`, `rolling`, `full` | `hidden` | Display of reasoning. |
@@ -155,6 +158,15 @@ routing:
     - claude-opus-4-5
 ```
 
+Tighter `/loop` budgets:
+
+```yaml
+loop:
+  max_runs: 10
+  max_minutes: 60
+  max_tokens: 500000
+```
+
 Quieter screen (user file):
 
 ```yaml
@@ -182,4 +194,4 @@ The message is `invalid config <path>: error: line L column C: ...` (`reading <p
 | `duplicate mapping key` | Merge the two entries into one. |
 | `did not match any variant of untagged enum HookCommands` | A hook must be a string or a list of strings. |
 | `tabs disallowed` | Indent with spaces. |
-| `invalid u32` | Use a whole number, 0 or more. |
+| `invalid u32`, `invalid u64` | Use a whole number, 0 or more. |

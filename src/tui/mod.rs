@@ -233,6 +233,27 @@ fn event_loop(
         }
         dirty |= model.files.arrived();
         dirty |= model.expire_quit(Instant::now());
+        // Idle first: a child is in the ledger before its turn can end.
+        let idle = model.loop_session().map(|id| app.is_idle(id));
+        let revision = model.revision;
+        let (generation, turn) = model.loop_ledger_key();
+        let (spent, running) = app.loop_ledger().sync(generation, turn);
+        model.loop_children(spent, running);
+        dirty |= model.revision != revision;
+        if let Some(idle) = idle {
+            let revision = model.revision;
+            let action = model.loop_tick(Instant::now(), idle);
+            // Before the repetition goes out, so that what it causes counts.
+            let (generation, turn) = model.loop_ledger_key();
+            app.loop_ledger().sync(generation, turn);
+            if let Some(action) = action {
+                if let Some(id) = model.loop_input() {
+                    app.expect_repetition(id);
+                }
+                route(app, tx, auth, action);
+            }
+            dirty |= model.revision != revision;
+        }
         // Workflow snapshots refresh on a slow tick while the panel is open
         // or a run is active; the clone is small next to a redraw.
         let wf_watching = model.watching_workflows();
@@ -483,6 +504,17 @@ pub(crate) fn execute(app: &EhtApp, action: Action) -> Result<Option<Frame>> {
         Action::Browse(url) => {
             spawn_browser(&url);
             None
+        }
+        Action::LoopBudgets {
+            session_id,
+            request,
+        } => {
+            // A failure is part of the reply: the loop is waiting for it.
+            let reply = match app.loop_budgets(&session_id) {
+                Ok(budgets) => json!({ "request": request, "budgets": budgets }),
+                Err(error) => json!({ "request": request, "error": format!("{error:#}") }),
+            };
+            Some(("tui.loop".to_string(), reply))
         }
         // `route` hands these to the login workers instead.
         Action::Auth(_) => None,

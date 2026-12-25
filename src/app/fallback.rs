@@ -582,7 +582,13 @@ impl Inner {
         };
         self.require_trust(&session.workspace.path)?;
         self.use_model(client, &session, native_ref, fallback, true)?;
-        configure_session_tools(client, native_ref, &fallback.tools, fallback.plan_mode)?;
+        configure_session_tools(
+            client,
+            native_ref,
+            &fallback.tools,
+            fallback.plan_mode,
+            control.of_loop,
+        )?;
         let runtime = client.get_runtime_info(native_ref)?;
         self.remember_provider(&session.id, runtime.provider.as_deref());
         self.sink.emit(

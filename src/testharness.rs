@@ -124,6 +124,12 @@ pub struct FakeHarnessState {
     /// Test hook: keep every turn open until told to end it, instead of
     /// answering by the prompt's text.
     pub hold_every_turn: bool,
+    /// Test hook: keep the turns of child sessions open, apart from the
+    /// parent's.
+    pub hold_children: bool,
+    /// Test hook: list this tool whatever the configuration disables.
+    pub kept_tool: Option<String>,
+    children: Vec<turns::HeldTurn>,
     /// Questions asked in held turns, to number their calls.
     calls: usize,
     /// Like jcode, forget a session without a message once no connection is
@@ -296,6 +302,8 @@ impl FakeHarness {
                 "ls",
                 "glob",
                 "grep",
+                "schedule",
+                "swarm",
             ];
             let mut tools: Vec<SessionToolDefinition> = builtin_names
                 .iter()
@@ -305,7 +313,8 @@ impl FakeHarness {
                             .enabled
                             .as_ref()
                             .is_none_or(|enabled| enabled.iter().any(|item| item == **name))
-                            && !config.disabled.iter().any(|item| item == **name)
+                            && (!config.disabled.iter().any(|item| item == **name)
+                                || state.kept_tool.as_deref() == Some(**name))
                     })
                 })
                 .map(|name| tool(name))
@@ -635,6 +644,12 @@ impl FakeHarness {
                                         .cloned()
                                         .unwrap_or_default();
                                     state.message_efforts.push(effort);
+                                    if state.hold_children && session_id.starts_with("child-") {
+                                        state.hold_child(&session_id, &writer);
+                                        drop(state);
+                                        reply(&mut *lock(&writer), frame.id, ApiEvent::Ok);
+                                        continue;
+                                    }
                                     if state.hold_every_turn
                                         || matches!(content.as_str(), "hold" | "permission")
                                     {

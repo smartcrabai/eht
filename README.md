@@ -55,6 +55,7 @@ config, even if the folder has no command, and names each one:
 - a `pre_tool` or `post_tool` hook or a `modes.finish` command of yours that the
   folder removes or replaces;
 - a shorter `pre_tool_timeout_ms` than yours while you have a `pre_tool` hook;
+- a `loop.*` budget above yours, or above the built-in one;
 - `modes.grilling`, `modes.quint` or `modes.alloy` set to `false` where you set
   `true`;
 - `modes.default: interactive` where you set `plangoal`.
@@ -233,6 +234,69 @@ precedence; the model does not see these on its own.
 
 This needs a jcode that advertises `runtime_commands`. See
 [ADR-0030](docs/adr/0030-agent-skill-invocation.md).
+
+## Loop
+
+`/loop <Nm|Nh> <instruction>` repeats one instruction in the current Session, at
+once and then every N minutes or hours (at least `1m`). `/loop status` shows it
+and `/loop stop` ends it. There is one loop per eht process, and only you can
+start it: the model has no tool for it.
+
+```
+/loop 10m /review-pr 42
+```
+
+Each repetition is sent like a line you typed, so a leading `/skillname [args]`
+is a [skill call](#skills) every time. While the loop runs, the status line shows
+`loop n/20 · next HH:MM · tokens/budget`.
+
+`/loop` is refused, with the reason, in [PlanGoal mode](#usage) or while a skill
+run is active. A repetition starts only when the Session is idle. While a turn,
+a question, a permission request, a plan approval or a skill run is under way,
+PlanGoal mode is on, or a child session or workflow that a repetition started
+still runs, any number of missed repetitions become one, which goes out
+afterwards.
+
+The loop ends, and says why, when:
+
+- it reaches a budget: 20 runs, 2 hours or 2M tokens;
+- one of its turns fails, or you interrupt one with Esc or Ctrl+C;
+- you run `/loop stop`, `/new` or `/open`;
+- eht exits. Nothing is saved: `--continue`, `--resume` and a restart start
+  without a loop.
+
+`/loop stop` does not interrupt the turn under way. Runs and tokens are checked
+when a turn ends, so the last turn can go past the token budget; the time limit
+applies at once, and the turn then under way still finishes.
+
+Tokens are input and output, cached prompt tokens included, of the loop's own
+turns and of what they cause: `eht_subagent`, workflows and their agents (also
+after the turn has ended, or when you resume one), the advisor, the models any of
+these fall back to, and [model routing](#configuration). Turns you type yourself,
+and their children, do not count. When children use up the budget the loop ends;
+those still running are not stopped.
+
+Turns the loop sends, the steps of a skill run one of them leads to, and their
+child sessions run **without jcode's `swarm` tool**: jcode does not report the
+usage of the agents it starts, so the token budget could not hold them. What you
+type into such a turn while it runs shares its tools; your own turns have `swarm`
+as before. Model calls jcode makes for itself, and processes a shell command
+starts, are not counted either.
+
+Change the budgets in [`config.yaml`](#configuration):
+
+```yaml
+loop:
+  max_runs: 20          # repetitions
+  max_minutes: 120      # how long the loop may run
+  max_tokens: 2000000   # input plus output tokens of its turns
+```
+
+A workspace file that raises one of them needs your [approval](#folder-trust).
+
+EHT also takes jcode's `schedule` tool away from every session it starts or
+drives, child sessions included: its tasks live in the jcode daemon, run without
+a budget and outlast eht. See [ADR-0031](docs/adr/0031-session-loop.md).
 
 ## Session settings
 
@@ -476,8 +540,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-`tests/formal/workflow.qnt`, `tests/formal/tui_session.qnt` and
-`tests/formal/skills.qnt` are also replayed against the implementation; this needs Node.js 22:
+`tests/formal/workflow.qnt`, `tests/formal/tui_session.qnt`,
+`tests/formal/skills.qnt` and `tests/formal/loop.qnt` are also replayed against the implementation; this needs Node.js 22:
 
 ```sh
 cd tests/formal

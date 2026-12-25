@@ -104,6 +104,11 @@ pub enum Action {
     },
     /// `/login`, `/logout` and `/auth`; runs on the login workers.
     Auth(AuthAction),
+    /// Read the budgets of a new `/loop`; the reply carries `request` back.
+    LoopBudgets {
+        session_id: String,
+        request: u64,
+    },
 }
 
 /// What one transcript entry holds.
@@ -347,6 +352,8 @@ pub struct Model {
     pub(crate) login: Option<login::Panel>,
     /// The login or logout whose worker is still running.
     auth_running: Option<u64>,
+    /// The `/loop` of this process.
+    pub(crate) looping: crate::loop_run::LoopState,
     /// Set by Ctrl+C: another one before this instant quits.
     pub(crate) quit_armed: Option<Instant>,
     pub quit: bool,
@@ -366,7 +373,7 @@ pub(crate) struct Suggestion<'a> {
 }
 
 /// Commands offered after `/`: name, arguments, description.
-const COMMANDS: [(&str, &str, &str); 17] = [
+const COMMANDS: [(&str, &str, &str); 18] = [
     ("auth", "", "show the login status"),
     ("browse", "", "open the latest card in terminal-browser"),
     ("copy", "", "copy the latest response"),
@@ -374,6 +381,11 @@ const COMMANDS: [(&str, &str, &str); 17] = [
     ("help", "", "list commands and keys"),
     ("login", "[provider]", "sign in to a provider"),
     ("logout", "[provider]", "remove a provider's login"),
+    (
+        "loop",
+        "<Nm|Nh> <instruction>|status|stop",
+        "repeat an instruction at an interval",
+    ),
     ("mode", "[interactive|plangoal]", "set the session mode"),
     ("model", "[id]", "set the model"),
     ("new", "[provider]", "start a new session"),
@@ -390,7 +402,7 @@ const COMMANDS: [(&str, &str, &str); 17] = [
     ("workflows", "", "show workflow runs"),
 ];
 
-const HELP: &str = "/new [provider]  /open <dir>  /workflows  /browse  /copy  /skills  /<skill> [args]  /model [id]  /effort [level]  /mode [interactive|plangoal]  /plan [on|off]  /login [provider]  /logout [provider]  /auth  /show [tool|output|thought hidden|rolling|full]  /quit · a command without its argument opens a list · Enter: send · Ctrl-J: newline · Up/Down: history · Tab: complete / or @, move focus while a panel, list or question is open, else switch mode · Shift-Tab: move focus back, else reasoning effort (default, low, medium, high) · Esc: interrupt · Ctrl-C: interrupt or clear, twice to quit · Ctrl-E: expand · wheel/PgUp/PgDn: scroll · End: latest · Ctrl-D: quit · ? in an empty message: this help";
+const HELP: &str = "/new [provider]  /open <dir>  /workflows  /browse  /copy  /skills  /<skill> [args]  /loop <Nm|Nh> <instruction>  /loop status|stop  /model [id]  /effort [level]  /mode [interactive|plangoal]  /plan [on|off]  /login [provider]  /logout [provider]  /auth  /show [tool|output|thought hidden|rolling|full]  /quit · a command without its argument opens a list · Enter: send · Ctrl-J: newline · Up/Down: history · Tab: complete / or @, move focus while a panel, list or question is open, else switch mode · Shift-Tab: move focus back, else reasoning effort (default, low, medium, high) · Esc: interrupt · Ctrl-C: interrupt or clear, twice to quit · Ctrl-E: expand · wheel/PgUp/PgDn: scroll · End: latest · Ctrl-D: quit · ? in an empty message: this help";
 
 impl Model {
     #[must_use]
@@ -486,18 +498,39 @@ impl Model {
         if budget == 0 {
             return None;
         }
+        let session_ref = &self.current()?.native_ref;
         let provider = self.runtime()?.provider.as_deref()?.to_ascii_lowercase();
         let input = u128::from(usage.input);
-        let used = match provider.as_str() {
-            "anthropic" | "anthropic api" | "anthropic-api" | "claude" => {
-                input
-                    + u128::from(usage.cache_read_input.unwrap_or(0))
-                    + u128::from(usage.cache_creation_input.unwrap_or(0))
-            }
-            "openai" | "openai api" | "openai-api" => input,
-            _ => return None,
+        let used = if self.separate_cache(session_ref) {
+            input
+                + u128::from(usage.cache_read_input.unwrap_or(0))
+                + u128::from(usage.cache_creation_input.unwrap_or(0))
+        } else if matches!(provider.as_str(), "openai" | "openai api" | "openai-api") {
+            input
+        } else {
+            return None;
         };
         Some(budget.saturating_sub(used) * 100 / budget)
+    }
+
+    /// Whether the Provider counts cached prompt tokens beside the input.
+    pub(crate) fn separate_cache(&self, session_ref: &str) -> bool {
+        self.runtime
+            .get(session_ref)
+            .and_then(|runtime| runtime.provider.as_deref())
+            .is_some_and(crate::loop_run::separate_cache)
+    }
+
+    pub(crate) fn in_skill_run(&self, session_ref: &str) -> bool {
+        self.skill_steps.contains_key(session_ref)
+    }
+
+    pub(crate) fn has_pending_input(&self, id: &str) -> bool {
+        self.pending.iter().any(|input| input.id == id)
+    }
+
+    pub(crate) fn is_command(name: &str) -> bool {
+        login::is_command(name) || name == "q" || COMMANDS.iter().any(|(word, ..)| *word == name)
     }
 
     pub(crate) fn working(&self) -> Option<(Duration, Option<u64>)> {
@@ -660,7 +693,8 @@ impl Model {
                 }
             }
             "input.returned" => {
-                let returned = self.settle_pending(payload);
+                let mut returned = self.settle_pending(payload);
+                returned.retain(|input| !self.loop_input_returned(&input.id));
                 let texts: Vec<_> = returned.iter().map(|input| input.text.as_str()).collect();
                 self.input.put_back(&texts.join("\n"));
             }
@@ -788,6 +822,7 @@ impl Model {
                 self.push(session_ref, EntryKind::Card, &text);
             }
             "tui.models" => self.receive_models(payload),
+            "tui.loop" => self.receive_loop_budgets(payload),
             "tui.skills" => self.receive_skills(payload),
             "skill.loaded" => {
                 if let (Some(session_ref), Some(text)) =
@@ -882,6 +917,7 @@ impl Model {
         let Some(session_ref) = payload["sessionRef"].as_str() else {
             return;
         };
+        self.loop_stream(session_ref, payload);
         if let Ok(tool) = ToolBlock::deserialize(&payload["tool"]) {
             self.update_tool(session_ref, tool);
         } else if let Ok(usage) = TokenUsage::deserialize(&payload["usage"]) {
@@ -1007,7 +1043,7 @@ impl Model {
 
     /// Append to a transcript; consecutive output of one category joins the
     /// same entry, as the stream delivers it in pieces.
-    fn push(&mut self, session_ref: &str, kind: EntryKind, text: &str) {
+    pub(crate) fn push(&mut self, session_ref: &str, kind: EntryKind, text: &str) {
         if text.is_empty() {
             return;
         }
@@ -1742,15 +1778,18 @@ impl Model {
             .current()
             .filter(|session| session.is_busy() || on_its_way)
             .map(|session| Action::Interrupt(session.id.clone()));
-        if live.is_none() {
-            self.input.clear();
+        match &live {
+            Some(Action::Interrupt(id)) => self.loop_interrupted(id),
+            _ => self.input.clear(),
         }
         live
     }
 
-    fn interrupt_turn(&self) -> Option<Action> {
+    fn interrupt_turn(&mut self) -> Option<Action> {
         let session = self.current().filter(|session| session.is_busy())?;
-        Some(Action::Interrupt(session.id.clone()))
+        let id = session.id.clone();
+        self.loop_interrupted(&id);
+        Some(Action::Interrupt(id))
     }
 
     pub(crate) fn command_diagnostic(&mut self, text: String) {
@@ -1795,7 +1834,7 @@ impl Model {
 
     /// Accept `text` as an input of the current Session: a message, or a
     /// `/name [args]` skill call.
-    fn send_input(&mut self, text: &str) -> Option<Action> {
+    pub(crate) fn send_input(&mut self, text: &str) -> Option<Action> {
         let session = self.current()?;
         let input = PendingInput {
             id: uuid::Uuid::new_v4().to_string(),
@@ -1827,6 +1866,16 @@ impl Model {
         };
         if login::is_auth_command(name) {
             return self.auth_command(name, &rest);
+        }
+        // Its instruction keeps the spaces and lines as typed.
+        if name == "loop" {
+            let arguments = command.trim_start().strip_prefix(name).unwrap_or("");
+            return self.loop_command(arguments);
+        }
+        match (name, rest.as_slice()) {
+            ("new", [] | [_]) => self.abandon_loop("/new"),
+            ("open", [_]) => self.abandon_loop("/open"),
+            _ => {}
         }
         match (name, rest.as_slice()) {
             ("quit" | "q", []) => {
@@ -3159,7 +3208,7 @@ mod tests {
         assert!(model.workflows.open);
         assert_eq!(model.input, "");
         // `/quit` follows `/plan on|off` in the list.
-        assert!(run("/", 12).1.quit);
+        assert!(run("/", 13).1.quit);
         // An optional argument does not keep a command from running.
         assert!(matches!(
             run("/ne", 0).0,

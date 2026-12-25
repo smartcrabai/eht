@@ -18,7 +18,7 @@ use serde_json::value::{RawValue, to_raw_value};
 use serde_json::{Value, json};
 
 use super::{ConfigFile, Entry, Environment, MAX_CONFIG_BYTES, Scope, configs, winner};
-use crate::trust::printable;
+use crate::trust::{mask_words, printable, secret_name};
 
 /// Names that must not get a literal value.
 const SECRET_NAMES: [&str; 5] = ["TOKEN", "KEY", "SECRET", "PASSWORD", "AUTHORIZATION"];
@@ -40,8 +40,9 @@ pub enum Change {
     Disable,
 }
 
+/// What a new entry runs or connects to.
 #[derive(Clone, PartialEq, Eq)]
-enum Target {
+pub(crate) enum Target {
     Stdio {
         command: String,
         args: Vec<String>,
@@ -60,6 +61,17 @@ pub struct NewServer {
     /// `User` or `Project`.
     pub scope: Scope,
     target: Target,
+}
+
+impl NewServer {
+    /// The parts of the step-by-step `add`, each already checked.
+    pub(crate) fn new(name: String, scope: Scope, target: Target) -> Self {
+        Self {
+            name,
+            scope,
+            target,
+        }
+    }
 }
 
 /// Without the values.
@@ -150,7 +162,59 @@ fn only_references(value: &str) -> bool {
     any
 }
 
-/// One `--env` or `--header`, split at `separator`.
+/// A new server's name.
+pub(crate) fn check_name(name: &str) -> Result<(), String> {
+    if valid_name(name) {
+        return Ok(());
+    }
+    Err(format!(
+        "A server name is 1 to {MAX_NAME_CHARS} letters, digits, `_`, `.` or `-`, and does not \
+         start with `.` or `-`"
+    ))
+}
+
+/// The command and its arguments, as words; `missing` says that there is none.
+fn check_command(mut args: Vec<String>, missing: &str) -> Result<(String, Vec<String>), String> {
+    if args.iter().any(|arg| arg.chars().any(char::is_control)) {
+        return Err("The command holds a control character".to_string());
+    }
+    if args
+        .first()
+        .is_none_or(|command| command.trim().is_empty() || command.starts_with('-'))
+    {
+        return Err(missing.to_string());
+    }
+    let command = args.remove(0);
+    Ok((command, args))
+}
+
+/// A whole command line, split and checked as what follows `--` is.
+pub(crate) fn parse_command(line: &str) -> Result<(String, Vec<String>), String> {
+    check_command(
+        words(line)?,
+        "A command is needed, and it does not start with `-`",
+    )
+}
+
+pub(crate) fn check_url(label: &str, url: &str) -> Result<(), String> {
+    let http = url.starts_with("http://") || url.starts_with("https://");
+    if !http || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!("{label} needs an http:// or https:// URL"));
+    }
+    Ok(())
+}
+
+/// Add `NAME=VALUE` to `env`.
+pub(crate) fn add_env(text: &str, env: &mut Vec<(String, String)>) -> Result<(), String> {
+    pair("env", text, '=', variable_name, env)
+}
+
+/// Add `Name: value` to `headers`.
+pub(crate) fn add_header(text: &str, headers: &mut Vec<(String, String)>) -> Result<(), String> {
+    pair("header", text, ':', header_name, headers)
+}
+
+/// One env or header entry, split at `separator`.
 fn pair(
     option: &str,
     text: &str,
@@ -199,12 +263,7 @@ pub fn parse_add(text: &str) -> Result<NewServer, String> {
     let usage = || ADD_USAGE.to_string();
     let mut words = words(text)?.into_iter();
     let name = words.next().ok_or_else(usage)?;
-    if !valid_name(&name) {
-        return Err(format!(
-            "A server name is 1 to {MAX_NAME_CHARS} letters, digits, `_`, `.` or `-`, and does \
-             not start with `.` or `-`"
-        ));
-    }
+    check_name(&name)?;
     let mut scope = Scope::User;
     let (mut env, mut headers) = (Vec::new(), Vec::new());
     let mut url = None;
@@ -223,24 +282,12 @@ pub fn parse_add(text: &str) -> Result<NewServer, String> {
         }
     }
     let target = match (command, url) {
-        (Some(mut args), None) if headers.is_empty() => {
-            if args.iter().any(|arg| arg.chars().any(char::is_control)) {
-                return Err("The command holds a control character".to_string());
-            }
-            if args
-                .first()
-                .is_none_or(|command| command.trim().is_empty() || command.starts_with('-'))
-            {
-                return Err("`--` needs a command behind it".to_string());
-            }
-            let command = args.remove(0);
+        (Some(args), None) if headers.is_empty() => {
+            let (command, args) = check_command(args, "`--` needs a command behind it")?;
             Target::Stdio { command, args, env }
         }
         (None, Some(url)) if env.is_empty() => {
-            let http = url.starts_with("http://") || url.starts_with("https://");
-            if !http || url.chars().any(|c| c.is_whitespace() || c.is_control()) {
-                return Err("--url needs an http:// or https:// URL".to_string());
-            }
+            check_url("--url", &url)?;
             Target::Remote { url, headers }
         }
         _ => return Err(usage()),
@@ -261,7 +308,7 @@ pub fn may_remember(arguments: &str) -> bool {
         .split_once(char::is_whitespace)
         .unwrap_or((arguments, ""));
     match first {
-        "add" => parse_add(rest).is_ok(),
+        "add" => rest.is_empty() || parse_add(rest).is_ok(),
         _ => rest.is_empty() || super::SUBCOMMANDS.iter().any(|(word, ..)| *word == first),
     }
 }
@@ -505,6 +552,81 @@ impl Written {
     }
 }
 
+/// The entry that `add` writes.
+fn entry_of(target: &Target) -> Value {
+    let map = |pairs: &[(String, String)]| -> Value {
+        pairs
+            .iter()
+            .map(|(name, value)| (name.clone(), Value::from(value.as_str())))
+            .collect::<serde_json::Map<_, _>>()
+            .into()
+    };
+    match target {
+        Target::Stdio {
+            command,
+            args,
+            env: variables,
+        } => {
+            let mut entry = json!({ "command": command, "args": args });
+            if !variables.is_empty() {
+                entry["env"] = map(variables);
+            }
+            entry
+        }
+        Target::Remote { url, headers } => {
+            let mut entry = json!({ "type": "http", "url": url });
+            if !headers.is_empty() {
+                entry["headers"] = map(headers);
+            }
+            entry
+        }
+    }
+}
+
+/// The value of an env or header entry, fit to show.
+fn shown_value(name: &str, value: &str) -> String {
+    if only_references(value) || value.is_empty() {
+        printable(value)
+    } else if secret_name(name) {
+        "***".to_string()
+    } else {
+        super::redact(value, &[])
+    }
+}
+
+/// The entry `add` would write, with whatever looks like a credential as `***`.
+pub(crate) fn preview(target: &Target) -> String {
+    let pairs = |pairs: &[(String, String)]| -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(name, value)| (name.clone(), shown_value(name, value)))
+            .collect()
+    };
+    let masked = match target {
+        Target::Stdio { command, args, env } => {
+            let words: Vec<&str> = std::iter::once(command)
+                .chain(args)
+                .map(String::as_str)
+                .collect();
+            // Flags such as `--token x` need their neighbour, so mask the
+            // words together and then each by its shape.
+            let mut words = mask_words(&words)
+                .into_iter()
+                .map(|word| super::redact(&word, &[]));
+            Target::Stdio {
+                command: words.next().unwrap_or_default(),
+                args: words.collect(),
+                env: pairs(env),
+            }
+        }
+        Target::Remote { url, headers } => Target::Remote {
+            url: super::redact(url, &[]),
+            headers: pairs(headers),
+        },
+    };
+    format!("{:#}", entry_of(&masked))
+}
+
 /// `/mcp add`.
 ///
 /// # Errors
@@ -524,33 +646,7 @@ pub fn add(env: &Environment, workspace: &Path, server: &NewServer) -> Result<Wr
     if file.servers.get(name).is_some() {
         bail!("`{name}` is already in {shown}: remove it first");
     }
-    let map = |pairs: &[(String, String)]| -> Value {
-        pairs
-            .iter()
-            .map(|(name, value)| (name.clone(), Value::from(value.as_str())))
-            .collect::<serde_json::Map<_, _>>()
-            .into()
-    };
-    let entry = match &server.target {
-        Target::Stdio {
-            command,
-            args,
-            env: variables,
-        } => {
-            let mut entry = json!({ "command": command, "args": args });
-            if !variables.is_empty() {
-                entry["env"] = map(variables);
-            }
-            entry
-        }
-        Target::Remote { url, headers } => {
-            let mut entry = json!({ "type": "http", "url": url });
-            if !headers.is_empty() {
-                entry["headers"] = map(headers);
-            }
-            entry
-        }
-    };
+    let entry = entry_of(&server.target);
     // Indented as a value of the server map.
     let entry = serde_json::to_string_pretty(&entry)?.replace('\n', "\n    ");
     file.servers.set(name, raw(entry)?);

@@ -11,7 +11,7 @@ use crate::mcp::{Overview, SUBCOMMANDS, Scope, Server};
 use crate::models::Choice;
 use crate::tui::choices::{ChoiceList, ListKind};
 
-const USAGE: &str = "Usage: /mcp [list | test <name> | login <name> | logout <name> | add <name> … \
+const USAGE: &str = "Usage: /mcp [list | test <name> | login <name> | logout <name> | add [<name> …] \
     | remove|enable|disable <name> [--scope user|project]]";
 
 /// Something a worker must do for `/mcp`.
@@ -76,7 +76,7 @@ pub(crate) struct State {
 }
 
 impl Model {
-    fn mcp_workspace(&self) -> String {
+    pub(super) fn mcp_workspace(&self) -> String {
         self.current().map_or_else(
             || self.workspace.clone(),
             |session| session.workspace.path.to_string_lossy().into_owned(),
@@ -111,8 +111,13 @@ impl Model {
         Some(Action::Mcp(action))
     }
 
-    /// What follows `/mcp add`, as typed. A refusal names no value.
+    /// What follows `/mcp add`, as typed; nothing opens the steps. A refusal
+    /// names no value.
     pub(super) fn mcp_add(&mut self, arguments: &str) -> Option<Action> {
+        if arguments.trim().is_empty() {
+            self.open_mcp_add();
+            return None;
+        }
         match write::parse_add(arguments) {
             Ok(server) => Some(Action::Mcp(McpAction::Add {
                 session_id: self.current().map(|session| session.id.clone()),

@@ -258,6 +258,7 @@ tracker  claude   http   on   failed
 | `/mcp test <name>` | `jcode mcp test`: starts the server, lists its tools, stops it. |
 | `/mcp login <name>` | `jcode mcp login`, for an `http` or `sse` server. |
 | `/mcp logout <name>` | `jcode mcp logout`: forgets the stored login. |
+| `/mcp add` | Asks for a new server [step by step](#adding-step-by-step). |
 | `/mcp add <name> [--scope user\|project] [--env NAME=VALUE]… -- <command> [args…]` | Adds a local server. |
 | `/mcp add <name> [--scope user\|project] [--header 'Name: value']… --url <url>` | Adds a remote (HTTP) server. |
 | `/mcp remove <name> [--scope user\|project]` | Removes the entry. |
@@ -326,6 +327,24 @@ file applies from the next `/new`; a change to `.mcp.json` needs EHT run again
   run `eht <workspace>` to review and use the change. Until then no Session or
   turn starts there, `/new` included, and the open Session takes no further
   turns. A change that leaves the folder without commands needs no review.
+
+#### Adding step by step
+
+`/mcp add` with nothing behind it asks, one field at a time, for the name, the
+type (stdio or http), the command line or URL, the environment variables or
+headers (one per Enter, an empty one moves on) and the scope. It then shows the
+file and the entry, and writes only on `y`. Esc cancels at any step and writes
+nothing.
+
+- The rules and messages are those of the typed `add` above. Input it refuses,
+  such as a literal value for a secret name, is explained at that step and can be
+  typed again. What only the files can tell, such as a name already there or a
+  broken file, is reported after `y`.
+- The command line is split as after `--`: `'…'` and `"…"` keep spaces. A header
+  or variable is typed without quotes around it.
+- What you type is shown as you type it. The confirmation shows `***` for what
+  looks like a credential; the file gets what you typed.
+- Nothing typed in the steps is kept in the composer's history.
 
 This needs a jcode that has `jcode mcp list --json` (tried with 1.10.1).
 

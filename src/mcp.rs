@@ -34,7 +34,7 @@ pub const SUBCOMMANDS: [(&str, &str, &str); 8] = [
     ("test", "<name>", "connect once and list its tools"),
     ("login", "<name>", "sign in to a remote server"),
     ("logout", "<name>", "forget a remote server's login"),
-    ("add", "<name> -- <command>", "configure a server"),
+    ("add", "[<name> -- <command>]", "configure a server"),
     ("remove", "<name>", "take a server out of its file"),
     ("enable", "<name>", "start a disabled server again"),
     ("disable", "<name>", "keep a server without starting it"),

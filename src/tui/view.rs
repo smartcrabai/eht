@@ -132,7 +132,8 @@ fn login_dock(
     fixed_height: u16,
     dock_limit: u16,
 ) -> (Option<dock::Dock<'_>>, u16, u16) {
-    let login = dock::login(model, area.width);
+    // The steps of `/mcp add` take the same place; only one is ever open.
+    let login = dock::login(model, area.width).or_else(|| dock::mcp_add(model, area.width));
     let room = area.height.saturating_sub(fixed_height);
     let height = login
         .as_ref()
@@ -517,6 +518,8 @@ fn draw_input(
     if model.input.is_empty() {
         lines[0].spans.push(if model.login.is_some() {
             "Login in progress · Esc cancels it".dark_gray()
+        } else if model.mcp_add.is_some() {
+            "Adding an MCP server · Esc cancels it".dark_gray()
         } else if editing {
             "Message eht  ( / commands · @ files )".dark_gray()
         } else {

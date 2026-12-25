@@ -8,6 +8,7 @@
 - `/mcp list` prints the table; `/mcp test|login|logout <name>` run directly; `/` completion offers the subcommands and server names.
 - A config file that is not valid, which jcode skips without a word, is listed as `broken: <path>`. A failed remote server shows `/mcp login <name>`.
 - `/mcp add`, `remove`, `enable` and `disable`, also as actions of a server, change jcode's `~/.jcode/mcp.json`, or with `--scope project` the workspace's `.mcp.json`. User changes apply from the next `/new` ([changing servers](README.md#changing-servers)). Claude Code's files are only read, and a change that would have no effect is refused.
+- `/mcp add` with no arguments asks step by step for the name, type, command line or URL, environment or headers and scope, shows the entry, and writes it on `y` ([step by step](README.md#adding-step-by-step)). Esc cancels and writes nothing.
 - A secret-looking `--env` or `--header` must be given as `${VAR}`. After a project change, quit eht and run `eht <dir>` to review the folder again: until then it starts no session or turn there.
 
 ### Advisor

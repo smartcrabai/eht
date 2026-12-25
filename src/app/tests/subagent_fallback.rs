@@ -65,6 +65,7 @@ impl Fixture {
                 message: message.to_string(),
                 partial,
                 tool,
+                unaccepted: false,
             });
     }
 

@@ -71,6 +71,10 @@ your pre_tool hook "./guard.sh" runs this folder's link to "/usr/bin/true"
 
 To always run your own script, give its absolute path or `~/…`.
 
+Whenever EHT asks, it also names the folder's project [skills](#skills), as in
+`skills (this folder): changelog, review` (at most 50). Skills alone do not ask
+for approval, and adding one does not ask again.
+
 - Only `y` or `yes` opens the folder. Anything else, or a run without a
   terminal, exits without starting anything.
 - The approval is kept in `$XDG_STATE_HOME/eht/trust.json` for this path and
@@ -201,6 +205,34 @@ field.
 EHT honors `$JCODE_HOME` when set and otherwise uses `~/.jcode`, but does not
 set or relocate it. It does not edit the user's `mcp.json`; its custom tools
 are session-scoped to EHT and are not exposed to plain jcode TUI sessions.
+
+## Skills
+
+`/name [arguments]` calls an Agent Skill: the arguments go to the model as your
+message, with the skill's `SKILL.md` attached, and EHT says which directory it
+loaded. `/` completion lists skills after the commands, marked `[project]` or
+`[user]`, and `/skills` lists all of them with their directories, including the
+ones that cannot be called.
+
+The skills are those jcode finds: `.jcode/skills`, `.agents/skills` and
+`.claude/skills` in the project, `~/.jcode/skills`, `~/.agents/skills` and
+Claude Code plugins. EHT also offers those in `~/.claude/skills`, at the lowest
+precedence; the model does not see these on its own.
+
+- A command wins over a skill of the same name. A name must match
+  `[A-Za-z0-9_-]{1,64}`.
+- A skill that was deleted or broke since it was listed is not sent, nor is a
+  `SKILL.md` over 256 KiB.
+- Loading runs nothing, and `allowed-tools` grants nothing.
+- A call made during a turn waits and becomes its own turn. While a turn runs,
+  completion and `/skills` show the last list read.
+- `--continue` and `--resume` show the call as you typed it, never the attached
+  body.
+- When eht asks you to [trust a folder](#folder-trust), it also names the
+  folder's project skills. Skills alone do not ask for approval.
+
+This needs a jcode that advertises `runtime_commands`. See
+[ADR-0030](docs/adr/0030-agent-skill-invocation.md).
 
 ## Session settings
 
@@ -440,8 +472,8 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
 ```
 
-`tests/formal/workflow.qnt` and `tests/formal/tui_session.qnt` are also replayed
-against the implementation; this needs Node.js 22:
+`tests/formal/workflow.qnt`, `tests/formal/tui_session.qnt` and
+`tests/formal/skills.qnt` are also replayed against the implementation; this needs Node.js 22:
 
 ```sh
 cd tests/formal

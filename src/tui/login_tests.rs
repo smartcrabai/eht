@@ -189,6 +189,15 @@ impl Tui {
         match action {
             None => {}
             Some(Action::Auth(action)) => self.auth.run(action),
+            // Typing `/` asks for them; these tests have none.
+            Some(Action::ListSkills {
+                session_id,
+                request,
+                ..
+            }) => self.model.apply_event(
+                "tui.skills",
+                &json!({"sessionId": session_id, "request": request, "skills": []}),
+            ),
             Some(other) => panic!("a login must not ask for {other:?}"),
         }
     }

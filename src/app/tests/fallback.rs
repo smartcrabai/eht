@@ -58,6 +58,7 @@ impl Fixture {
                 message: message.to_string(),
                 partial,
                 tool: false,
+                unaccepted: false,
             });
     }
 
@@ -401,5 +402,38 @@ fn a_question_the_failed_turn_left_open_does_not_block_asking_to_continue() {
     wait_until(|| f.status() == SessionStatus::Idle);
     assert_eq!(f.models_sent(), ["first", "second"]);
     assert!(lock(&f.app.inner.pending).is_empty());
+    f.app.shutdown();
+}
+
+/// ADR-0030: a skill call that another model takes over keeps its body.
+#[test]
+fn a_resent_skill_call_carries_the_reminder_again() {
+    let f = fixture();
+    let skill = f.workspace.path().join("SKILL.md");
+    std::fs::write(
+        &skill,
+        "---\nname: review\ndescription: d\n---\nRead the diff.\n",
+    )
+    .unwrap();
+    lock(&f.fake.state).skills.push((
+        "review".to_string(),
+        "d".to_string(),
+        skill.display().to_string(),
+    ));
+    f.fail("first", RATE_LIMIT, false);
+    lock(&f.fake.state).failures.get_mut("first").unwrap()[0].unaccepted = true;
+    // As the composer sends it.
+    f.app
+        .accept_input(&f.session.id, "call".to_string(), "/review now".to_string());
+    f.app.deliver_inputs(&f.session.id).unwrap();
+    wait_until(|| f.status() != SessionStatus::Running);
+
+    assert_eq!(
+        f.messages(),
+        pairs(&[("first", "/review now"), ("second", "/review now")])
+    );
+    let reminders = lock(&f.fake.state).reminders.clone();
+    assert!(reminders[0].as_ref().unwrap().ends_with("Read the diff."));
+    assert_eq!(reminders[0], reminders[1]);
     f.app.shutdown();
 }

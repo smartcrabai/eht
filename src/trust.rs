@@ -19,6 +19,7 @@ use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 
 use crate::config::{self, Config, DefaultMode};
+use crate::skills;
 
 /// The project files jcode reads MCP servers from.
 const MCP_FILES: [&str; 3] = [".jcode/mcp.json", ".mcp.json", ".claude/mcp.json"];
@@ -27,6 +28,11 @@ const RECORD_FILE: &str = "trust.json";
 const MAX_FILE_BYTES: u64 = 1 << 20;
 /// A folder's link can lead to a file without a real end, such as one in `/proc`.
 const MAX_PROGRAM_BYTES: u64 = 1 << 30;
+/// Bounds of the prompt's skill names, so that a huge folder neither floods the
+/// terminal nor stalls the start.
+const MAX_SKILL_ENTRIES: usize = 1000;
+const MAX_SKILL_FILES: usize = 200;
+const MAX_SKILL_NAMES: usize = 50;
 
 /// One reading of a folder's gated files and of the user config.
 pub struct Folder {
@@ -259,6 +265,58 @@ fn program_line(owner: &str, label: &str, found: &FolderProgram) -> String {
     )
 }
 
+/// The names of the workspace's project skills, for the prompt. They need no
+/// approval and are no part of it: jcode runs nothing of a skill by itself.
+fn skills_line(workspace: &Path) -> Option<String> {
+    let mut names = BTreeSet::new();
+    let (mut files, mut cut) = (0, false);
+    for dir in skills::PROJECT_DIRS {
+        let Ok(entries) = std::fs::read_dir(workspace.join(dir)) else {
+            continue;
+        };
+        let mut entries = entries.flatten();
+        let mut paths: Vec<_> = entries
+            .by_ref()
+            .take(MAX_SKILL_ENTRIES)
+            .map(|entry| entry.path().join("SKILL.md"))
+            .collect();
+        cut |= entries.next().is_some();
+        paths.sort();
+        for path in paths {
+            if files == MAX_SKILL_FILES {
+                cut = true;
+                break;
+            }
+            // Whatever cannot be read as a regular file is not a skill.
+            let Ok(Some(file)) = open_gated(&path) else {
+                continue;
+            };
+            files += 1;
+            let mut head = Vec::new();
+            if file
+                .take(skills::MAX_FRONTMATTER_BYTES as u64)
+                .read_to_end(&mut head)
+                .is_ok()
+            {
+                names.extend(skills::callable_name(&String::from_utf8_lossy(&head)));
+            }
+        }
+    }
+    cut |= names.len() > MAX_SKILL_NAMES;
+    let mut shown: Vec<_> = names
+        .iter()
+        .take(MAX_SKILL_NAMES)
+        .map(|name| printable(name))
+        .collect();
+    if shown.is_empty() {
+        return None;
+    }
+    if cut {
+        shown.push("…".to_string());
+    }
+    Some(format!("skills (this folder): {}", shown.join(", ")))
+}
+
 /// Reads the gated files of `workspace` and the user config in `user_dir` once.
 ///
 /// # Errors
@@ -455,6 +513,9 @@ fn confirm(
             writeln!(out, "  {line}")?;
         }
         writeln!(out, "\nContinue only if you trust these files.")?;
+    }
+    if let Some(line) = skills_line(&folder.path) {
+        writeln!(out, "\n{line}")?;
     }
     let what = if !folder.entries.is_empty() {
         "commands"
@@ -1548,5 +1609,60 @@ mod tests {
         assert!(out.contains(r"./d/x\u{202e}"), "{out}");
         assert!(out.contains(r#""API_KEY=***" runs"#), "{out}");
         assert!(!out.contains("abc"), "{out}");
+    }
+
+    fn skill(f: &Fixture, dir: &str, name: &str) {
+        f.write(
+            &format!("{dir}/SKILL.md"),
+            &format!("---\nname: {name}\ndescription: d\n---\nbody\n"),
+        );
+    }
+
+    #[test]
+    fn the_prompt_names_project_skills_which_need_no_approval() {
+        let f = Fixture::new();
+        skill(&f, ".jcode/skills/one", "zeta");
+        skill(&f, ".agents/skills/two", "alpha");
+        skill(&f, ".claude/skills/three", "alpha");
+        skill(&f, ".claude/skills/bad", "\"a\\u001b[2J\"");
+        skill(&f, ".claude/skills/spaced", "a b");
+        f.write(".claude/skills/broken/SKILL.md", "no frontmatter");
+        // Skills alone ask nothing.
+        let (result, out) = f.ask(false, "");
+        result.unwrap();
+        assert_eq!(out, "");
+        assert!(f.allowed());
+
+        f.write(".mcp.json", SERVER);
+        let (result, out) = f.ask(true, "y\n");
+        result.unwrap();
+        assert!(
+            out.contains("\nskills (this folder): alpha, zeta\n"),
+            "{out}"
+        );
+        // Nor are they part of what was approved.
+        skill(&f, ".jcode/skills/later", "later");
+        assert!(f.allowed());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_huge_skills_folder_neither_floods_nor_stalls_the_prompt() {
+        let f = Fixture::new();
+        f.write(".mcp.json", SERVER);
+        for n in 0..MAX_SKILL_FILES + 5 {
+            skill(&f, &format!(".jcode/skills/{n:04}"), &format!("s{n:04}"));
+        }
+        // A file without an end is not read.
+        let endless = f.workspace.path().join(".agents/skills/endless");
+        std::fs::create_dir_all(&endless).unwrap();
+        std::os::unix::fs::symlink("/dev/zero", endless.join("SKILL.md")).unwrap();
+        let (_, out) = f.ask(false, "");
+        let line = out
+            .lines()
+            .find(|line| line.starts_with("skills (this folder): "))
+            .unwrap();
+        assert_eq!(line.matches(", ").count(), MAX_SKILL_NAMES);
+        assert!(line.ends_with("s0049, …"), "{line}");
     }
 }

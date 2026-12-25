@@ -25,6 +25,11 @@ struct Input {
 }
 
 impl Input {
+    /// No other input starts with `/`: the composer runs it as a command.
+    fn is_skill_call(&self) -> bool {
+        crate::skills::invocation(&self.text).is_some()
+    }
+
     fn is_steered(&self) -> bool {
         matches!(self.place, Place::Steered { .. })
     }
@@ -44,16 +49,30 @@ impl InputQueue {
         self.0.iter().any(|input| input.place == Place::Waiting)
     }
 
-    /// Claim everything that waits as the prompt of `turn`.
+    /// Claim what waits as the prompt of `turn`. A skill call is a turn of its
+    /// own, because its body goes with that one message.
     pub(crate) fn start(&mut self, turn: u64) -> Option<String> {
         let mut texts = Vec::new();
         for input in &mut self.0 {
-            if input.place == Place::Waiting {
-                input.place = Place::Starting(turn);
-                texts.push(input.text.as_str());
+            if input.place != Place::Waiting {
+                continue;
+            }
+            let call = input.is_skill_call();
+            if call && !texts.is_empty() {
+                break;
+            }
+            input.place = Place::Starting(turn);
+            texts.push(input.text.as_str());
+            if call {
+                break;
             }
         }
         (!texts.is_empty()).then(|| texts.join("\n\n"))
+    }
+
+    /// Take the prompt of `turn`, which is not sent, to give it back.
+    pub(crate) fn refuse(&mut self, turn: u64) -> Vec<String> {
+        self.remove(|input| input.place == Place::Starting(turn))
     }
 
     /// `turn` could not start.
@@ -72,8 +91,12 @@ impl InputQueue {
 
     /// Claim the oldest waiting input for the running turn. Claiming comes
     /// before sending, so its injection can never be reported unknown.
+    /// A skill call waits for a turn of its own, and so does what follows it.
     pub(crate) fn steer(&mut self) -> Option<(String, String)> {
         let input = self.0.iter_mut().find(|i| i.place == Place::Waiting)?;
+        if input.is_skill_call() {
+            return None;
+        }
         input.place = Place::Steered { held: false };
         Some((input.id.clone(), input.text.clone()))
     }
@@ -168,6 +191,21 @@ mod tests {
         queue.accept("d".into(), "later".into());
         assert_eq!(queue.started(3), ids(&["a", "b", "c"]));
         assert_eq!(queue.take_all(), ids(&["d"]));
+    }
+
+    #[test]
+    fn a_skill_call_is_a_turn_of_its_own_and_is_never_steered() {
+        let mut queue = queue(&["a"]);
+        queue.accept("s".into(), "/review this".into());
+        queue.accept("b".into(), "text b".into());
+        assert_eq!(queue.steer(), Some(("a".into(), "text a".into())));
+        assert_eq!(queue.steer(), None, "the call holds back what follows");
+        queue.unsteer(&ids(&["a"]));
+        assert_eq!(queue.start(1).as_deref(), Some("text a"));
+        assert_eq!(queue.started(1), ids(&["a"]));
+        assert_eq!(queue.start(2).as_deref(), Some("/review this"));
+        assert_eq!(queue.refuse(2), ids(&["s"]));
+        assert_eq!(queue.start(3).as_deref(), Some("text b"));
     }
 
     #[test]

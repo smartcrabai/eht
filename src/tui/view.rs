@@ -490,13 +490,16 @@ fn draw_suggestions(
         .into_iter()
         .map(|(selected, label, suggestion)| {
             let gap = " ".repeat(column - unicode_width(&label) + 2);
+            let scope = suggestion
+                .scope
+                .map_or_else(String::new, |scope| format!("[{scope}]  "));
             Line::from(vec![
                 if selected {
                     format!("› {label}").cyan().bold()
                 } else {
                     format!("  {label}").into()
                 },
-                format!("{gap}{}", suggestion.description).dark_gray(),
+                format!("{gap}{scope}{}", suggestion.description).dark_gray(),
             ])
         })
         .collect();

@@ -13,6 +13,7 @@
 mod fallback;
 mod history;
 mod permission;
+mod skill_call;
 mod steering;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -34,6 +35,7 @@ use serde_json::{Map, Value, json};
 use jcode_fallback::CooldownTable;
 
 use self::fallback::{ChildModels, Fallback, Recovery};
+pub use self::skill_call::SkillList;
 use crate::browser::{BrowserServer, Page};
 use crate::config;
 use crate::config::{Config, DefaultMode};
@@ -44,6 +46,7 @@ use crate::models::{self, Choice, ModelSpec};
 use crate::plan_mode::{self, PlanModeResult, PlanProposal};
 use crate::session::{SessionStore, WorkspaceStore};
 use crate::skill_state::{RunPhase, RunState, SkillStore, StepStatus, coding_spec, step_prompt};
+use crate::skills::Skill;
 use crate::tools::{self, EhtTool, Question};
 use crate::types::{
     AUTO_PROVIDER, CapabilityFlags, GridBlock, JCODE_CAPABILITIES, ProviderId, ReasoningEffort,
@@ -252,6 +255,8 @@ struct RunControl {
     completed: Condvar,
     /// Whether inputs may join the turn now.
     steering: Mutex<bool>,
+    /// The hidden instructions that go with the prompt: a skill's body.
+    reminder: Mutex<Option<String>>,
 }
 
 #[derive(Default, PartialEq, Eq)]
@@ -322,7 +327,16 @@ impl RunControl {
     }
 
     fn send_message(&self, prompt: &str) -> Result<bool> {
-        self.send(|client, native_ref| client.send_message(native_ref, prompt, Vec::new(), None))
+        let reminder = lock(&self.reminder).clone();
+        self.send(|client, native_ref| {
+            client.send_message_with_reminder(
+                native_ref,
+                prompt,
+                Vec::new(),
+                reminder.as_deref(),
+                None,
+            )
+        })
     }
 
     /// Put one message on the wire unless the turn was interrupted.
@@ -521,6 +535,11 @@ struct Inner {
     /// How long one tool call waits for an answer; tests shorten it.
     question_wait: Mutex<Duration>,
     runs: Mutex<HashMap<String, ActiveRun>>,
+    /// jcode's skills by Session id, as last listed. Only shown: a call reads
+    /// the list again.
+    skills: Mutex<HashMap<String, Vec<Skill>>>,
+    /// `~/.claude/skills`; `None` in tests and without a home directory.
+    claude_skills: Option<PathBuf>,
     /// Accepted inputs by Session id that the model has not received yet.
     /// Never locked while waiting for `runs`.
     inputs: Mutex<HashMap<String, InputQueue>>,
@@ -939,13 +958,26 @@ impl Inner {
             .copied()
             .unwrap_or(false);
         let mode = lock(&self.modes).get(&session.id).copied();
+        // A skill call goes as it was typed, so that the history shows it; the
+        // skill's body goes beside it.
+        let call = matches!(prompt, TurnPrompt::Inputs)
+            .then(|| crate::skills::invocation(&text))
+            .flatten()
+            .map(|(name, args)| (name.to_string(), args.to_string()));
         if mode.or(config.modes.default) == Some(DefaultMode::PlanGoal)
             && !lock(&self.skill_runs).contains_key(&session.id)
         {
             plan_mode = true;
             apply_plangoal_transform(&config, &mut session, &mut text);
         }
-        let prompt = expand_ultracode(&text);
+        // The name of a skill is not a Magic Word of the user's.
+        let prompt = match &call {
+            Some((_, args)) if crate::domain::magic_words::find_magic_words(args).is_empty() => {
+                text
+            }
+            _ => expand_ultracode(&text),
+        };
+        let skill = call.map(|(name, _)| name);
 
         let inner = Arc::clone(self);
         let id = session.id.clone();
@@ -956,7 +988,15 @@ impl Inner {
             .spawn(move || {
                 pump_span.in_scope(|| {
                     let result = drive_turn(
-                        &inner, &id, turn, &session, &prompt, plan_mode, &control, &config,
+                        &inner,
+                        &id,
+                        turn,
+                        &session,
+                        &prompt,
+                        skill.as_deref(),
+                        plan_mode,
+                        &control,
+                        &config,
                     );
                     if let Err(error) = result
                         && inner.is_current_turn(&id, turn)
@@ -2763,7 +2803,8 @@ impl EhtApp {
         drop(client);
         let state_root = crate::dirs::state_root()
             .ok_or_else(|| anyhow!("no state directory: set HOME or XDG_STATE_HOME"))?;
-        let inner = Inner::new(sink, connect, config_dir, state_root);
+        let mut inner = Inner::new(sink, connect, config_dir, state_root);
+        inner.claude_skills = home::home_dir().map(|home| home.join(".claude/skills"));
         *lock(&inner.visibility) = visibility;
         Ok(Self {
             inner: Arc::new(inner),
@@ -3385,6 +3426,8 @@ impl Inner {
             pending: Mutex::new(HashMap::new()),
             question_wait: Mutex::new(QUESTION_CONTINUATION_TIMEOUT),
             runs: Mutex::new(HashMap::new()),
+            skills: Mutex::new(HashMap::new()),
+            claude_skills: None,
             inputs: Mutex::new(HashMap::new()),
             restoring: Mutex::new(HashSet::new()),
             plan_modes: Mutex::new(HashMap::new()),
@@ -3613,6 +3656,7 @@ fn drive_turn(
     turn: u64,
     session: &Session,
     prompt: &str,
+    skill: Option<&str>,
     plan_mode: bool,
     control: &Arc<RunControl>,
     config: &Config,
@@ -3735,6 +3779,22 @@ fn drive_turn(
             }),
         );
     }
+    // Last thing before sending, so that a deleted skill is not sent.
+    let mut loaded = None;
+    if let Some(name) = skill {
+        match inner.load_skill(&client, &native_ref, &session, control, name) {
+            Ok(call) => {
+                *lock(&control.reminder) = Some(call.reminder);
+                loaded = Some(call.line);
+            }
+            Err(error) => {
+                inner.return_inputs(session_id, |queue| queue.refuse(turn));
+                inner.emit_stream_error(&native_ref, format!("/{name} was not sent: {error:#}"));
+                inner.finish_turn(session_id, turn, SessionStatus::Idle)?;
+                return Ok(());
+            }
+        }
+    }
     if !control.send_message(prompt)? {
         inner.finish_turn(session_id, turn, SessionStatus::Idle)?;
         return Ok(());
@@ -3742,6 +3802,12 @@ fn drive_turn(
     inner.prompt_sent(session_id);
     let started = inner.with_inputs(session_id, |queue| queue.started(turn));
     inner.inputs_delivered(session_id, &started);
+    if let Some(line) = loaded {
+        inner.sink.emit(
+            "skill.loaded",
+            json!({"sessionRef": native_ref, "text": line}),
+        );
+    }
     inner.open_steering(session_id, control);
 
     tracing::info!(session_id, turn, native_ref, "jcode SDK turn started");
@@ -4099,6 +4165,10 @@ mod tests {
     mod questions;
     #[cfg(unix)]
     mod session_mbt;
+    #[cfg(unix)]
+    mod skill_calls;
+    #[cfg(unix)]
+    mod skills_mbt;
     #[cfg(unix)]
     mod steering;
     #[cfg(unix)]

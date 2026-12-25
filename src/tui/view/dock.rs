@@ -265,11 +265,12 @@ pub(super) fn choices(model: &Model, width: u16) -> Option<Dock<'_>> {
             Line::from("  No match · Backspace edits the filter").dark_gray()
         });
     }
-    if let Some(note) = model
-        .mcp_note()
-        .filter(|_| list.kind == ListKind::Mcp && !loading)
-    {
-        lines.push(Line::from(format!("  {note}")).dark_gray());
+    if list.kind == ListKind::Mcp && !loading {
+        let broken = model.mcp_broken().iter();
+        lines.extend(broken.map(|path| Line::from(format!("  broken: {path}")).red()));
+        if let Some(note) = model.mcp_note() {
+            lines.push(Line::from(format!("  {note}")).dark_gray());
+        }
     }
     let hints: &[&str] = if model.focus != Focus::Choices {
         &["Tab to choose from this list"]

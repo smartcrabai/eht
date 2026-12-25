@@ -48,6 +48,8 @@ or `.claude/mcp.json`, which jcode starts without asking
 finish commands in `.eht/config.yaml`. Before EHT opens a folder that has any,
 it lists each command or URL, the file it comes from, the names of its env
 variables and headers, and the `${VAR}`s it reads, then asks `[y/N]`.
+A folder whose three MCP files name more than 50 servers is refused without
+asking; a name in two files counts once.
 
 It also asks when the folder's `.eht/config.yaml` turns off a check of your own
 config, even if the folder has no command, and names each one:
@@ -260,13 +262,16 @@ tracker  claude   http   on   failed
   `.mcp.json` or `.claude/mcp.json` in the workspace; `claude` is Claude Code's
   `~/.claude.json` or `~/.claude/mcp.json`. When a name is in several, the row
   jcode uses says where it `wins` from and the others say `overridden`.
+- **Broken files**: jcode skips a config file that is not valid without a word.
+  The list and `/mcp list` name it as `broken: <path>`.
 - **Status**: on/off and the transport come from `jcode mcp list --json`, which
   connects to nothing. To learn which servers failed, EHT attaches to the current
   Session, which makes jcode load its MCP servers as any attachment does. Tool
   counts come from the Session's tool list where jcode puts MCP tools in it
   (Claude models, or `tools.mcp_tools = "eager"`), else from the tool cache jcode
   keeps (`mcp-schema-cache.json`). `status not reported` means jcode said neither,
-  as while a turn is running and its tool list has no MCP tools.
+  as while a turn is running and its tool list has no MCP tools. A failed
+  `http` or `sse` server shows `/mcp login <name>`, the usual fix.
 - **Login** takes over the terminal until jcode is done, so the OAuth flow looks
   as it does in `jcode mcp login`; Ctrl+C cancels it. Turns go on meanwhile and
   EHT shows their output when you return.
@@ -463,7 +468,11 @@ with a bounded retry budget. The model can delegate self-contained subtasks to
 `eht_subagent` child sessions (`models.subagent`, capped at two concurrent
 children); cancelling the parent turn cancels its children. With
 `models.advisor` set, a read-only advisor reviews the plan before approval and
-the work before completion — reference only, never blocking. With
+the work before completion — reference only, never blocking. If the advisor
+fails, one line on screen names its model spec and the kind of failure (model
+not available, authentication, rate limit, timeout or other). It shows again
+in that Session only when the model or the kind changes, or after the advisor
+has answered in between. With
 `routing.candidates` and `OPENROUTER_API_KEY` set, one Jev classification picks
 each skill run's model before it starts (paid per call, opt-in only); failure
 keeps the default. `hooks.pre_tool`/`hooks.post_tool` mirror jcode's hook

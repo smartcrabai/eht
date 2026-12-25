@@ -146,6 +146,10 @@ impl Model {
         self.mcp.overview.note.as_deref()
     }
 
+    pub(crate) fn mcp_broken(&self) -> &[String] {
+        &self.mcp.overview.broken
+    }
+
     /// Enter on a server: its actions, unless jcode does not use this entry.
     pub(super) fn choose_mcp_server(&mut self, value: &str) -> Option<Action> {
         let server = self.mcp_row(&Choice {

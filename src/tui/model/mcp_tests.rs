@@ -31,6 +31,7 @@ fn overview() -> Overview {
             server("web", "http", Status::Failed, false),
         ],
         note: None,
+        broken: Vec::new(),
     }
 }
 
@@ -114,6 +115,32 @@ fn the_list_shows_one_row_per_entry_with_its_columns() {
     ] {
         assert!(screen.contains(row), "{row}: {screen}");
     }
+}
+
+#[test]
+fn the_list_and_the_table_name_broken_files_and_the_login_hint() {
+    let mut model = model();
+    let Some(Action::Mcp(McpAction::Overview { request, .. })) = run(&mut model, "/mcp") else {
+        panic!("no overview");
+    };
+    let mut payload = reply(request, false);
+    payload["overview"]["broken"] = json!(["/w/.mcp.json"]);
+    model.apply_event("tui.mcp", &payload);
+    let shown = screen(&model, 100, 24);
+    assert!(shown.contains("failed · /mcp login web"), "{shown}");
+    assert!(shown.contains("broken: /w/.mcp.json"), "{shown}");
+    press(&mut model, KeyCode::Esc);
+
+    let Some(Action::Mcp(McpAction::Overview { request, .. })) = run(&mut model, "/mcp list")
+    else {
+        panic!("no overview");
+    };
+    let mut payload = reply(request, true);
+    payload["overview"]["broken"] = json!(["/w/.mcp.json"]);
+    model.apply_event("tui.mcp", &payload);
+    let card = last_card(&model);
+    assert!(card.contains("failed · /mcp login web"), "{card}");
+    assert!(card.contains("\nbroken: /w/.mcp.json"), "{card}");
 }
 
 #[test]

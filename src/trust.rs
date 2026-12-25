@@ -27,6 +27,8 @@ const MCP_FILES: [&str; 3] = [".jcode/mcp.json", ".mcp.json", ".claude/mcp.json"
 const CONFIG_FILE: &str = ".eht/config.yaml";
 const RECORD_FILE: &str = "trust.json";
 const MAX_FILE_BYTES: u64 = 1 << 20;
+/// jcode would start them all, and the prompt would list more than one can check.
+const MAX_MCP_SERVERS: usize = 50;
 /// A folder's link can lead to a file without a real end, such as one in `/proc`.
 const MAX_PROGRAM_BYTES: u64 = 1 << 30;
 /// Bounds of the prompt's skill names, so that a huge folder neither floods the
@@ -323,13 +325,15 @@ fn skills_line(workspace: &Path) -> Option<String> {
 /// # Errors
 ///
 /// Returns an error when one of them exists and cannot be read or is larger
-/// than 1 MiB.
+/// than 1 MiB, or when the MCP files hold more than 50 servers.
 pub fn inspect(user_dir: Option<&Path>, workspace: &Path) -> Result<Folder> {
     let path = crate::session::normalize(workspace);
     let mut hash = Sha256::new();
     let mut entries = Vec::new();
     let mut warnings = Vec::new();
     let mut config = Ok(Config::default());
+    // By name: a name in two files is one server.
+    let mut server_names = BTreeSet::new();
     for name in MCP_FILES.into_iter().chain([CONFIG_FILE]) {
         let file = path.join(name);
         let Some(bytes) = read_gated(&file)? else {
@@ -347,6 +351,15 @@ pub fn inspect(user_dir: Option<&Path>, workspace: &Path) -> Result<Folder> {
             }
         } else if let Ok(servers) = serde_json::from_slice::<McpFile>(&bytes) {
             for (server, entry) in servers.servers.iter().chain(&servers.mcp_servers) {
+                server_names.insert(server.clone());
+                if server_names.len() > MAX_MCP_SERVERS {
+                    bail!(
+                        "cannot open the folder: {} holds more than {MAX_MCP_SERVERS} MCP \
+                         servers in {}",
+                        printable_path(&path),
+                        MCP_FILES.join(", ")
+                    );
+                }
                 entries.push(server_entry(name, server, entry));
             }
         } else {
@@ -1078,6 +1091,28 @@ mod tests {
     }
 
     const SERVER: &str = r#"{"mcpServers":{"a":{"command":"run-me"}}}"#;
+
+    #[test]
+    fn more_than_fifty_mcp_servers_are_refused_before_asking() {
+        let servers = |from: usize, to: usize| {
+            let entries: Vec<_> = (from..to)
+                .map(|i| format!(r#""s{i}":{{"command":"c"}}"#))
+                .collect();
+            format!(r#"{{"mcpServers":{{{}}}}}"#, entries.join(","))
+        };
+        let f = Fixture::new();
+        f.write(".mcp.json", &servers(0, 30));
+        // The names of the first file again, and twenty more: fifty.
+        f.write(".claude/mcp.json", &servers(0, 50));
+        assert!(f.ask(true, "y\n").0.is_ok());
+
+        // One more, in a third file, also after that approval.
+        f.write(".jcode/mcp.json", &servers(50, 51));
+        let (result, out) = f.ask(true, "y\n");
+        let error = result.unwrap_err().to_string();
+        assert!(error.contains("more than 50 MCP servers"), "{error}");
+        assert!(out.is_empty(), "{out}");
+    }
 
     #[test]
     fn nothing_to_run_asks_nothing() {

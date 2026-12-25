@@ -188,6 +188,13 @@ impl Server {
         if self.wins {
             let _ = write!(status, " · wins ({scope})");
         }
+        if self.status == Status::Failed && self.remote() {
+            let _ = write!(
+                status,
+                " · /mcp login {}",
+                crate::trust::printable(&self.name)
+            );
+        }
         [
             scope.to_string(),
             self.transport.clone(),
@@ -202,14 +209,24 @@ impl Server {
 pub struct Overview {
     pub servers: Vec<Server>,
     pub note: Option<String>,
+    /// MCP config files that jcode skips as they are not valid, ready to show.
+    #[serde(default)]
+    pub broken: Vec<String>,
 }
 
 impl Overview {
     /// The `/mcp list` table.
     #[must_use]
     pub fn table(&self) -> String {
+        let broken = |table: &mut String| {
+            for path in &self.broken {
+                let _ = write!(table, "\nbroken: {path}");
+            }
+        };
         if self.servers.is_empty() {
-            return "No MCP servers configured".to_string();
+            let mut table = "No MCP servers configured".to_string();
+            broken(&mut table);
+            return table;
         }
         let header = ["NAME", "SCOPE", "TYPE", "ON", "STATUS"].map(str::to_string);
         let rows: Vec<[String; 5]> = std::iter::once(header)
@@ -232,6 +249,7 @@ impl Overview {
             }
             table.push_str(&row[4]);
         }
+        broken(&mut table);
         if let Some(note) = &self.note {
             let _ = write!(table, "\n{note}");
         }
@@ -278,7 +296,16 @@ struct Entry {
     enabled: Option<bool>,
     #[serde(default)]
     disabled: Option<bool>,
+    // Read only so that a value jcode rejects breaks the file here too.
+    #[serde(default, rename = "shared")]
+    _shared: Shared,
+    #[serde(default, rename = "timeout_secs")]
+    _timeout_secs: Option<u64>,
 }
+
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(transparent)]
+struct Shared(#[expect(dead_code, reason = "only its type matters")] bool);
 
 impl Entry {
     /// jcode's `remote_transport` and `is_stdio`; `None` for what it skips.
@@ -312,15 +339,65 @@ struct ConfigFile {
     servers: BTreeMap<String, Entry>,
 }
 
-#[derive(Default, Deserialize)]
-struct ClaudeJson {
-    #[serde(default, rename = "mcpServers")]
-    servers: Option<serde_json::Value>,
-    #[serde(default)]
-    projects: BTreeMap<String, serde_json::Value>,
+/// What the config files hold.
+#[derive(Default)]
+struct Configs {
+    /// Every entry, the lowest precedence first.
+    entries: Vec<(Scope, String, Entry)>,
+    /// Files that are there and that jcode skips, as they are not valid.
+    broken: Vec<PathBuf>,
 }
 
-/// A regular file of at most 1 MiB; anything else holds no server.
+impl Configs {
+    fn add(&mut self, scope: Scope, map: BTreeMap<String, Entry>) {
+        self.entries
+            .extend(map.into_iter().map(|(name, entry)| (scope, name, entry)));
+    }
+
+    /// `None` when there is no such file, or it is broken.
+    fn read<T: for<'de> Deserialize<'de>>(&mut self, path: &Path) -> Option<T> {
+        let metadata = std::fs::metadata(path).ok()?;
+        // Opening a pipe would wait for a writer.
+        let value = metadata
+            .is_file()
+            .then(|| std::fs::read_to_string(path).ok())
+            .flatten()
+            .and_then(|text| serde_json::from_str(&text).ok());
+        if value.is_none() {
+            self.broken.push(path.to_path_buf());
+        }
+        value
+    }
+
+    fn file(&mut self, scope: Scope, path: &Path) {
+        if let Some(file) = self.read::<ConfigFile>(path) {
+            self.add(scope, file.servers);
+        }
+    }
+
+    /// Claude Code's `~/.claude.json`: jcode skips only the part it cannot read.
+    fn claude_json(&mut self, path: &Path, workspace: &Path) {
+        let Some(value) = self.read::<serde_json::Value>(path) else {
+            return;
+        };
+        let project = value
+            .get("projects")
+            .and_then(|projects| projects.get(workspace.to_string_lossy().as_ref()))
+            .and_then(|project| project.get("mcpServers"));
+        let mut skipped = false;
+        for servers in [value.get("mcpServers"), project].into_iter().flatten() {
+            match BTreeMap::<String, Entry>::deserialize(servers) {
+                Ok(servers) => self.add(Scope::Claude, servers),
+                Err(_) => skipped = true,
+            }
+        }
+        if skipped {
+            self.broken.push(path.to_path_buf());
+        }
+    }
+}
+
+/// A regular file of at most 1 MiB.
 fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
     if !std::fs::metadata(path).ok()?.is_file() {
         return None;
@@ -334,39 +411,22 @@ fn read_json<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
     serde_json::from_slice(&bytes).ok()
 }
 
-/// Every configured entry, the lowest precedence first: jcode's `load_for_dir`.
-fn entries(env: &Environment, workspace: &Path) -> Vec<(Scope, String, Entry)> {
-    fn add(into: &mut Vec<(Scope, String, Entry)>, scope: Scope, map: BTreeMap<String, Entry>) {
-        into.extend(map.into_iter().map(|(name, entry)| (scope, name, entry)));
-    }
-    let mut all = Vec::new();
-    let file = |path: PathBuf| read_json::<ConfigFile>(&path).unwrap_or_default().servers;
+/// jcode's `load_for_dir`.
+fn configs(env: &Environment, workspace: &Path) -> Configs {
+    let mut found = Configs::default();
     if let Some(dir) = env.jcode_dir() {
-        add(&mut all, Scope::User, file(dir.join("mcp.json")));
+        found.file(Scope::User, &dir.join("mcp.json"));
     }
     if env.claude
         && let Some(home) = env.external_home()
     {
-        // `~/.claude.json` is large and holds much else.
-        if let Ok(text) = std::fs::read_to_string(home.join(".claude.json"))
-            && let Ok(claude) = serde_json::from_str::<ClaudeJson>(&text)
-        {
-            let servers = |value: Option<&serde_json::Value>| {
-                value
-                    .and_then(|value| BTreeMap::<String, Entry>::deserialize(value).ok())
-                    .unwrap_or_default()
-            };
-            add(&mut all, Scope::Claude, servers(claude.servers.as_ref()));
-            let project = claude.projects.get(workspace.to_string_lossy().as_ref());
-            let project = project.and_then(|project| project.get("mcpServers"));
-            add(&mut all, Scope::Claude, servers(project));
-        }
-        add(&mut all, Scope::Claude, file(home.join(".claude/mcp.json")));
+        found.claude_json(&home.join(".claude.json"), workspace);
+        found.file(Scope::Claude, &home.join(".claude/mcp.json"));
     }
     for name in [".jcode/mcp.json", ".mcp.json", ".claude/mcp.json"] {
-        add(&mut all, Scope::Project, file(workspace.join(name)));
+        found.file(Scope::Project, &workspace.join(name));
     }
-    all
+    found
 }
 
 /// One server of `jcode mcp list --json`.
@@ -535,7 +595,7 @@ pub fn apply_runtime(env: &Environment, overview: &mut Overview, runtime: &Runti
 pub fn list(env: &Environment, workspace: &Path) -> Result<Overview> {
     let mut command = env.command(workspace, &["list", "--json"])?;
     let output = run(&mut command, QUICK_TIMEOUT)?;
-    let entries = entries(env, workspace);
+    let Configs { entries, broken } = configs(env, workspace);
     if !output.success {
         bail!(
             "`jcode mcp list --json` failed: {}",
@@ -548,6 +608,10 @@ pub fn list(env: &Environment, workspace: &Path) -> Result<Overview> {
     let mut overview = Overview {
         servers: rows(&listed, &entries),
         note: None,
+        broken: broken
+            .iter()
+            .map(|path| crate::trust::printable(&path.to_string_lossy()))
+            .collect(),
     };
     for server in &mut overview.servers {
         if server.status == Status::Unknown && !server.enabled {
@@ -569,7 +633,7 @@ fn report(
     name: &str,
     limit: Duration,
 ) -> String {
-    let secrets = secrets(&entries(env, workspace));
+    let secrets = secrets(&configs(env, workspace).entries);
     let shown = redact(name, &secrets);
     let result = env
         .command(workspace, &named(action, name))
@@ -868,6 +932,64 @@ pub(crate) mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_config_that_jcode_skips_is_shown_as_broken() {
+        let fixture = Fixture::new("echo '[]'");
+        fixture.write("home/.jcode/mcp.json", "{ not json");
+        fixture.write(
+            "home/.claude.json",
+            r#"{"mcpServers":{"a":{"command":"c","timeout_secs":"soon"}},"projects":7}"#,
+        );
+        fixture.write("home/.claude/mcp.json", "{}");
+        fixture.write("ws/.jcode/mcp.json", "");
+        fixture.write(
+            "ws/.mcp.json",
+            r#"{"mcpServers":{"a":{"command":"c","shared":1}}}"#,
+        );
+        std::fs::create_dir_all(fixture.workspace.join(".claude/mcp.json")).unwrap();
+        let overview = list(&fixture.env, &fixture.workspace).unwrap();
+        let expected: Vec<String> = [
+            "home/.jcode/mcp.json",
+            "home/.claude.json",
+            "ws/.jcode/mcp.json",
+            "ws/.mcp.json",
+            "ws/.claude/mcp.json",
+        ]
+        .iter()
+        .map(|path| fixture.dir.path().join(path).display().to_string())
+        .collect();
+        assert_eq!(overview.broken, expected);
+        let table = overview.table();
+        assert!(table.starts_with("No MCP servers configured\n"), "{table}");
+        for path in expected {
+            assert!(table.contains(&format!("\nbroken: {path}")), "{table}");
+        }
+    }
+
+    #[test]
+    fn a_failed_remote_server_names_the_login_command() {
+        let server = |transport: &str, status| Server {
+            name: "web".into(),
+            scope: Some(Scope::User),
+            transport: transport.into(),
+            enabled: true,
+            status,
+            wins: false,
+        };
+        for transport in ["http", "sse"] {
+            assert_eq!(
+                server(transport, Status::Failed).cells()[3],
+                "failed · /mcp login web"
+            );
+        }
+        assert_eq!(server("stdio", Status::Failed).cells()[3], "failed");
+        assert_eq!(
+            server("http", Status::Unknown).cells()[3],
+            "status not reported"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn a_remote_entry_does_not_override_a_local_one() {
         let fixture =
             Fixture::new(r#"echo '[{"name":"a","transport":"stdio","enabled":true,"auth":""}]'"#);
@@ -1012,6 +1134,7 @@ exit 1"#,
                 wins: false,
             }],
             note: Some("note".into()),
+            broken: Vec::new(),
         };
         assert_eq!(
             overview.table(),

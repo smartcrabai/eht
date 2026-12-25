@@ -10,6 +10,7 @@
 //! - ADR-0004: Plan Mode configures an allowlist on the next turn.
 //! - ADR-0015: EHT tools are per-session custom SDK tools, not home MCP servers.
 
+mod advisor;
 mod fallback;
 mod history;
 mod permission;
@@ -559,6 +560,8 @@ struct Inner {
     plan_modes: Mutex<HashMap<String, bool>>,
     /// Models that failed lately; a turn starts past them.
     cooldowns: CooldownTable,
+    /// The advisor failure each Session was last told about.
+    advisor_failures: advisor::Failures,
     visibility: Mutex<VisibilitySettings>,
     turn_seq: AtomicU64,
     /// Set by `shutdown`, under the `runs` lock: no turn starts after it.
@@ -1521,7 +1524,8 @@ impl Inner {
 
     /// The advisor (PR9): a read-only child session on `models.advisor`,
     /// invoked before plan approval and before completion. Every failure is
-    /// swallowed into `None` — the advisor never blocks the main flow.
+    /// swallowed into `None` — the advisor never blocks the main flow — and
+    /// named on screen once (`report_advisor`).
     fn advisor_opinion(
         self: &Arc<Self>,
         session_id: &str,
@@ -1541,33 +1545,31 @@ impl Inner {
             }
         };
         let spec = cfg.models.advisor.as_ref()?;
-        let client = (self.connect)().ok()?;
         let prompt = format!(
             "You are a read-only advisor reviewing {subject}. Give a short, concrete assessment: \
              risks, gaps, and whether it is sound. Do not write code.\n\n{content}"
         );
         let work = self.begin_work(session_id, &uuid::Uuid::new_v4().to_string());
-        let outcome = crate::subagent::run_child_session(
-            &client,
-            Some(workspace.to_string_lossy().into_owned()),
-            Some(&spec.model),
-            spec.effort,
-            None,
-            &prompt,
-            true,
-            &self.child_gate(workspace),
-            std::time::Duration::from_mins(5),
-            &|| false,
-            &|_| {},
-            &work,
-        )
-        // It does not block, but a refused model or effort is said.
-        .map_err(|error| self.notice(session_ref, format!("advisor: {error}")))
-        .ok()?;
-        if outcome.cancelled || outcome.text.trim().is_empty() {
-            return None;
-        }
-        let text: String = outcome.text.chars().take(4096).collect();
+        let outcome = (self.connect)()
+            .map_err(|error| format!("{error:#}"))
+            .and_then(|client| {
+                crate::subagent::run_child_session(
+                    &client,
+                    Some(workspace.to_string_lossy().into_owned()),
+                    Some(&spec.model),
+                    spec.effort,
+                    None,
+                    &prompt,
+                    true,
+                    &self.child_gate(workspace),
+                    std::time::Duration::from_mins(5),
+                    &|| false,
+                    &|_| {},
+                    &work,
+                )
+            });
+        let text = self.report_advisor(session_id, session_ref, spec, outcome)?;
+        let text: String = text.chars().take(4096).collect();
         self.sink.emit(
             "tool.advisor",
             json!({
@@ -3650,6 +3652,7 @@ impl Inner {
             restoring: Mutex::new(HashSet::new()),
             plan_modes: Mutex::new(HashMap::new()),
             cooldowns: CooldownTable::new(),
+            advisor_failures: advisor::Failures::default(),
             skill_runs: Mutex::new(HashMap::new()),
             modes: Mutex::new(HashMap::new()),
             runtime_providers: Mutex::new(HashMap::new()),
@@ -4378,6 +4381,8 @@ impl EhtApp {
 mod tests {
     #![allow(clippy::unwrap_used)]
 
+    #[cfg(unix)]
+    mod advisor;
     mod config;
     #[cfg(unix)]
     mod effort;

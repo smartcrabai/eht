@@ -605,6 +605,21 @@ fn execute_mcp(app: &EhtApp, env: &mcp::Environment, action: McpAction) -> Optio
             session_id,
             app.mcp_logout(env, Path::new(&workspace), &name),
         ),
+        McpAction::Add {
+            session_id,
+            workspace,
+            server,
+        } => output(session_id, app.mcp_add(env, Path::new(&workspace), &server)),
+        McpAction::Change {
+            session_id,
+            workspace,
+            name,
+            scope,
+            change,
+        } => output(
+            session_id,
+            app.mcp_change(env, Path::new(&workspace), &name, scope, change),
+        ),
         // The event loop runs it: it needs the terminal.
         McpAction::Login { .. } => None,
     }

@@ -175,3 +175,53 @@ fn a_user_config_change_stops_a_folder_that_turns_a_hook_off() {
     assert!(format!("{error:#}").contains("invalid config"), "{error:#}");
     assert_eq!(lock(&h.fake.state).sent_sessions.len(), 0);
 }
+
+#[cfg(unix)]
+#[test]
+fn a_project_change_by_mcp_asks_for_the_folder_again() {
+    use crate::mcp::{Scope, write};
+
+    let h = fixture();
+    let jcode = crate::mcp::tests::Fixture::new("echo '[]'");
+    write_server(h.workspace.path(), "approved");
+    crate::trust::trust_for_tests(h.workspace.path());
+    let approvals = crate::dirs::test_state_root().join("trust.json");
+    let record = |path: &std::path::Path| {
+        let text = std::fs::read_to_string(&approvals).unwrap();
+        let records: serde_json::Value = serde_json::from_str(&text).unwrap();
+        let path = path.canonicalize().unwrap();
+        records.to_string().split(path.to_str().unwrap()).count()
+    };
+    let before = record(h.workspace.path());
+
+    // The user file is not part of the folder.
+    let server = write::parse_add("mine -- c").unwrap();
+    let message = h
+        .app
+        .mcp_add(&jcode.env, h.workspace.path(), &server)
+        .unwrap();
+    assert!(!message.contains("approve"), "{message}");
+
+    let server = write::parse_add("new --scope project -- c").unwrap();
+    let message = h
+        .app
+        .mcp_add(&jcode.env, h.workspace.path(), &server)
+        .unwrap();
+    assert!(message.contains("to approve it"), "{message}");
+    assert_eq!(record(h.workspace.path()), before);
+    let path = h.workspace.path().to_string_lossy().into_owned();
+    assert_refused(h.app.create_native_session(AUTO_PROVIDER, &path));
+    // And nothing more is written until then.
+    let written = std::fs::read(h.workspace.path().join(".mcp.json")).unwrap();
+    assert_refused(h.app.mcp_change(
+        &jcode.env,
+        h.workspace.path(),
+        "new",
+        Scope::Project,
+        write::Change::Remove,
+    ));
+    assert_eq!(
+        std::fs::read(h.workspace.path().join(".mcp.json")).unwrap(),
+        written
+    );
+}

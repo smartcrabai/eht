@@ -6,6 +6,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serde_json::{Value, json};
 
 use super::*;
+use crate::mcp::write::Change;
 use crate::mcp::{Scope, Status};
 
 fn server(name: &str, transport: &str, status: Status, wins: bool) -> Server {
@@ -167,7 +168,7 @@ fn enter_opens_the_actions_of_the_winning_entry() {
     assert!(drawn.contains("/mcp web"), "{drawn}");
     let list = model.choices.as_ref().unwrap();
     let actions: Vec<_> = list.matches().map(|c| c.value.as_str()).collect();
-    assert_eq!(actions, ["test", "login", "logout"]);
+    assert_eq!(actions, ["test", "login", "logout", "disable", "remove"]);
     press(&mut model, KeyCode::Down);
     assert_eq!(
         press(&mut model, KeyCode::Enter),
@@ -181,12 +182,13 @@ fn enter_opens_the_actions_of_the_winning_entry() {
 }
 
 #[test]
-fn a_stdio_server_has_only_a_test_whose_output_becomes_a_card() {
+fn a_stdio_server_has_no_login_and_a_test_becomes_a_card() {
     let mut model = model();
     open(&mut model);
     press(&mut model, KeyCode::Enter);
     let list = model.choices.as_ref().unwrap();
-    assert_eq!(list.matches().count(), 1);
+    let actions: Vec<_> = list.matches().map(|c| c.value.as_str()).collect();
+    assert_eq!(actions, ["test", "disable", "remove"]);
     assert!(matches!(
         press(&mut model, KeyCode::Enter),
         Some(Action::Mcp(McpAction::Test { name, .. })) if name == "files"
@@ -228,11 +230,13 @@ fn list_prints_the_table_without_a_list() {
 }
 
 #[test]
-fn subcommands_run_directly_and_later_ones_are_refused() {
+fn subcommands_run_directly() {
     for (line, expected) in [
         ("/mcp test web", "Test"),
         ("/mcp login web", "Login"),
         ("/mcp logout web", "Logout"),
+        ("/mcp add web -- cmd", "Add"),
+        ("/mcp remove web", "Change"),
     ] {
         let mut model = model();
         let action = run(&mut model, line);
@@ -241,13 +245,145 @@ fn subcommands_run_directly_and_later_ones_are_refused() {
             "{line}: {action:?}"
         );
     }
-    for subcommand in LATER_SUBCOMMANDS {
+}
+
+#[test]
+fn typed_changes_carry_their_name_scope_and_change() {
+    for (line, name, scope, change) in [
+        ("/mcp remove web", "web", Scope::User, Change::Remove),
+        (
+            "/mcp enable web --scope project",
+            "web",
+            Scope::Project,
+            Change::Enable,
+        ),
+        (
+            "/mcp disable --scope user web",
+            "web",
+            Scope::User,
+            Change::Disable,
+        ),
+    ] {
         let mut model = model();
-        assert_eq!(run(&mut model, &format!("/mcp {subcommand} web")), None);
-        let notice = model.notice.unwrap();
+        assert_eq!(
+            run(&mut model, line),
+            Some(Action::Mcp(McpAction::Change {
+                session_id: Some("a".into()),
+                workspace: "/w".into(),
+                name: name.into(),
+                scope,
+                change,
+            })),
+            "{line}"
+        );
+    }
+    for line in [
+        "/mcp remove --scope project",
+        "/mcp remove web --scope",
+        "/mcp remove web --scope claude",
+    ] {
+        let mut model = model();
+        assert_eq!(run(&mut model, line), None, "{line}");
+        assert!(model.transcript("n-a")[0].text.contains("Usage"), "{line}");
+    }
+}
+
+#[test]
+fn a_typed_add_keeps_quoted_words() {
+    let mut model = model();
+    let line = "/mcp add x --header 'Authorization: Bearer ${T}' --url https://h/";
+    let Some(Action::Mcp(McpAction::Add { server, .. })) = run(&mut model, line) else {
+        panic!("no add");
+    };
+    assert_eq!(
+        server,
+        crate::mcp::write::parse_add("x --header 'Authorization: Bearer ${T}' --url https://h/")
+            .unwrap()
+    );
+}
+
+#[test]
+fn a_refused_add_shows_and_keeps_no_value() {
+    let mut model = model();
+    let line = "/mcp add x --env API_KEY=hunter2-literal -- cmd";
+    assert_eq!(run(&mut model, line), None);
+    let shown = screen(&model, 100, 24);
+    assert!(shown.contains("API_KEY looks like a secret"), "{shown}");
+    assert!(!shown.contains("hunter2"), "{shown}");
+    press(&mut model, KeyCode::Up);
+    assert!(
+        !model.input.text().contains("hunter2"),
+        "{}",
+        model.input.text()
+    );
+}
+
+#[test]
+fn only_typed_input_changes_the_config() {
+    // What a `/loop` sends goes to the model, also when it looks like a command.
+    let mut model = model();
+    for line in ["/mcp add x -- cmd", "/mcp remove x"] {
         assert!(
-            notice.ends_with("is not in this version, see PR2"),
-            "{notice}"
+            matches!(model.send_input(line), Some(Action::Send { .. })),
+            "{line}"
+        );
+    }
+}
+
+#[test]
+fn a_server_offers_the_changes_of_its_scope() {
+    let changes = |status: Status, scope: Option<Scope>| {
+        let mut model = model();
+        let Some(Action::Mcp(McpAction::Overview { request, .. })) = run(&mut model, "/mcp") else {
+            panic!("no overview");
+        };
+        let mut entry = server("files", "stdio", status, false);
+        entry.scope = scope;
+        let mut payload = reply(request, false);
+        payload["overview"]["servers"] = json!([entry]);
+        model.apply_event("tui.mcp", &payload);
+        press(&mut model, KeyCode::Enter);
+        let shown = screen(&model, 100, 24);
+        (model, shown)
+    };
+
+    let (mut model, shown) = changes(Status::Connected(1), Some(Scope::Project));
+    assert!(
+        shown.contains("disable") && shown.contains("remove"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("in .mcp.json, from the next /new"),
+        "{shown}"
+    );
+    press(&mut model, KeyCode::Down);
+    assert!(matches!(
+        press(&mut model, KeyCode::Enter),
+        Some(Action::Mcp(McpAction::Change { name, scope: Scope::Project, change: Change::Disable, .. }))
+            if name == "files"
+    ));
+
+    let (mut model, shown) = changes(Status::Off, Some(Scope::User));
+    assert!(
+        shown.contains("enable") && !shown.contains("disable"),
+        "{shown}"
+    );
+    press(&mut model, KeyCode::Down);
+    press(&mut model, KeyCode::Down);
+    assert!(matches!(
+        press(&mut model, KeyCode::Enter),
+        Some(Action::Mcp(McpAction::Change {
+            scope: Scope::User,
+            change: Change::Remove,
+            ..
+        }))
+    ));
+
+    for scope in [Some(Scope::Claude), None] {
+        let (_, shown) = changes(Status::Connected(1), scope);
+        assert!(
+            !shown.contains("disable") && !shown.contains("remove"),
+            "{shown}"
         );
     }
 }
@@ -263,7 +399,12 @@ fn completion_offers_the_command_then_subcommands_then_server_names() {
     assert_eq!(words(&model), ["mcp"]);
     press(&mut model, KeyCode::Tab);
     assert_eq!(model.input, "/mcp ");
-    assert_eq!(words(&model), ["list", "test", "login", "logout"]);
+    assert_eq!(
+        words(&model),
+        [
+            "list", "test", "login", "logout", "add", "remove", "enable", "disable"
+        ]
+    );
     typed(&mut model, "te");
     press(&mut model, KeyCode::Tab);
     assert_eq!(model.input, "/mcp test ");
@@ -288,9 +429,11 @@ fn completion_offers_the_command_then_subcommands_then_server_names() {
         Some(Action::Mcp(McpAction::Login { name, .. })) if name == "web"
     ));
 
-    model.input.clear();
-    typed(&mut model, "/mcp test ");
-    assert_eq!(words(&model), ["files", "web"]);
+    for subcommand in ["test", "remove", "enable", "disable"] {
+        model.input.clear();
+        typed(&mut model, &format!("/mcp {subcommand} "));
+        assert_eq!(words(&model), ["files", "web"], "{subcommand}");
+    }
 }
 
 #[test]

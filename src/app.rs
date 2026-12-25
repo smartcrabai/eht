@@ -3578,6 +3578,59 @@ impl EhtApp {
         mcp::login_command(env, workspace, name)
     }
 
+    /// `/mcp add` (ADR-0032). Only what the user typed reaches this; the model
+    /// has no tool for it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the folder is not trusted or nothing was written.
+    pub fn mcp_add(
+        &self,
+        env: &mcp::Environment,
+        workspace: &std::path::Path,
+        server: &mcp::write::NewServer,
+    ) -> Result<String> {
+        self.inner.require_trust(workspace)?;
+        let message = mcp::write::add(env, workspace, server)?;
+        Ok(self.mcp_written(message, workspace, server.scope))
+    }
+
+    /// `/mcp remove`, `enable` and `disable` (ADR-0032).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the folder is not trusted or nothing was written.
+    pub fn mcp_change(
+        &self,
+        env: &mcp::Environment,
+        workspace: &std::path::Path,
+        name: &str,
+        scope: mcp::Scope,
+        change: mcp::write::Change,
+    ) -> Result<String> {
+        self.inner.require_trust(workspace)?;
+        let message = mcp::write::change(env, workspace, name, scope, change)?;
+        Ok(self.mcp_written(message, workspace, scope))
+    }
+
+    /// A project change alters what the folder's approval covers. EHT leaves the
+    /// record alone, so it asks again (ADR-0029).
+    fn mcp_written(
+        &self,
+        mut message: String,
+        workspace: &std::path::Path,
+        scope: mcp::Scope,
+    ) -> String {
+        if scope == mcp::Scope::Project && self.inner.require_trust(workspace).is_err() {
+            let path = crate::trust::printable(&workspace.to_string_lossy());
+            message = format!(
+                "{message}\nThe folder's content changed: quit eht and run `eht {path}` to \
+                 approve it. Until then no Session or turn starts here."
+            );
+        }
+        message
+    }
+
     /// Where the tokens of a loop's child sessions are counted.
     #[must_use]
     pub fn loop_ledger(&self) -> Arc<crate::loop_run::Ledger> {

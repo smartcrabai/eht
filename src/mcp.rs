@@ -1,5 +1,6 @@
-//! `/mcp`: read-only browsing of the MCP servers jcode runs. EHT registers none
-//! of its own and edits no MCP config (ADR-0015).
+//! `/mcp`: browsing of the MCP servers jcode runs, and the changes the user
+//! asks for, which are in [`write`](self::write). EHT registers no server of its
+//! own (ADR-0015, ADR-0032).
 //!
 //! What a row says comes from three places:
 //!
@@ -25,16 +26,19 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 
+pub mod write;
+
 /// The `/mcp` subcommands, in the order completion offers them.
-pub const SUBCOMMANDS: [(&str, &str, &str); 4] = [
+pub const SUBCOMMANDS: [(&str, &str, &str); 8] = [
     ("list", "", "print the MCP servers"),
     ("test", "<name>", "connect once and list its tools"),
     ("login", "<name>", "sign in to a remote server"),
     ("logout", "<name>", "forget a remote server's login"),
+    ("add", "<name> -- <command>", "configure a server"),
+    ("remove", "<name>", "take a server out of its file"),
+    ("enable", "<name>", "start a disabled server again"),
+    ("disable", "<name>", "keep a server without starting it"),
 ];
-
-/// Subcommands that change the config, which this version does not do.
-pub const LATER_SUBCOMMANDS: [&str; 4] = ["add", "remove", "enable", "disable"];
 
 /// How long `jcode mcp list` and `logout` may take.
 const QUICK_TIMEOUT: Duration = Duration::from_secs(20);
@@ -344,12 +348,15 @@ struct ConfigFile {
 struct Configs {
     /// Every entry, the lowest precedence first.
     entries: Vec<(Scope, String, Entry)>,
+    /// The file of each entry.
+    sources: Vec<PathBuf>,
     /// Files that are there and that jcode skips, as they are not valid.
     broken: Vec<PathBuf>,
 }
 
 impl Configs {
-    fn add(&mut self, scope: Scope, map: BTreeMap<String, Entry>) {
+    fn add(&mut self, scope: Scope, path: &Path, map: BTreeMap<String, Entry>) {
+        self.sources.extend(map.keys().map(|_| path.to_path_buf()));
         self.entries
             .extend(map.into_iter().map(|(name, entry)| (scope, name, entry)));
     }
@@ -371,7 +378,7 @@ impl Configs {
 
     fn file(&mut self, scope: Scope, path: &Path) {
         if let Some(file) = self.read::<ConfigFile>(path) {
-            self.add(scope, file.servers);
+            self.add(scope, path, file.servers);
         }
     }
 
@@ -387,7 +394,7 @@ impl Configs {
         let mut skipped = false;
         for servers in [value.get("mcpServers"), project].into_iter().flatten() {
             match BTreeMap::<String, Entry>::deserialize(servers) {
-                Ok(servers) => self.add(Scope::Claude, servers),
+                Ok(servers) => self.add(Scope::Claude, path, servers),
                 Err(_) => skipped = true,
             }
         }
@@ -437,6 +444,21 @@ struct Listed {
     enabled: bool,
 }
 
+/// Which of the entries of one name jcode uses, the lowest precedence first: the
+/// last one, except that a remote entry never displaces a local one.
+fn winner(found: &[&(Scope, String, Entry)]) -> Option<usize> {
+    let mut winner: Option<usize> = None;
+    for (index, (.., entry)) in found.iter().enumerate() {
+        let keeps = winner.is_some_and(|at| {
+            found[at].2.transport() == Some("stdio") && entry.transport() != Some("stdio")
+        });
+        if !keeps {
+            winner = Some(index);
+        }
+    }
+    winner
+}
+
 /// The rows: what jcode lists, each followed by the entries it overrides.
 fn rows(listed: &[Listed], entries: &[(Scope, String, Entry)]) -> Vec<Server> {
     let mut listed = listed.to_vec();
@@ -447,23 +469,13 @@ fn rows(listed: &[Listed], entries: &[(Scope, String, Entry)]) -> Vec<Server> {
             .iter()
             .filter(|(_, name, entry)| *name == server.name && entry.transport().is_some())
             .collect();
-        // A remote entry never displaces a local one.
-        let mut winner: Option<usize> = None;
-        for (index, (.., entry)) in found.iter().enumerate() {
-            let keeps = winner.is_some_and(|at| {
-                found[at].2.transport() == Some("stdio") && entry.transport() != Some("stdio")
-            });
-            if !keeps {
-                winner = Some(index);
-            }
-        }
         // jcode's word counts where it differs from this reading.
         let matches = |at: &usize| {
             let entry = &found[*at].2;
             entry.transport() == Some(server.transport.as_str())
                 && entry.is_enabled() == server.enabled
         };
-        let winner = winner
+        let winner = winner(&found)
             .filter(matches)
             .or_else(|| (0..found.len()).rev().find(matches));
         let shadowed = |index: &usize| Some(*index) != winner;
@@ -595,7 +607,9 @@ pub fn apply_runtime(env: &Environment, overview: &mut Overview, runtime: &Runti
 pub fn list(env: &Environment, workspace: &Path) -> Result<Overview> {
     let mut command = env.command(workspace, &["list", "--json"])?;
     let output = run(&mut command, QUICK_TIMEOUT)?;
-    let Configs { entries, broken } = configs(env, workspace);
+    let Configs {
+        entries, broken, ..
+    } = configs(env, workspace);
     if !output.success {
         bail!(
             "`jcode mcp list --json` failed: {}",

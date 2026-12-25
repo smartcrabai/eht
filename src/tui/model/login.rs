@@ -197,6 +197,10 @@ pub(super) fn may_remember(line: &str) -> bool {
     let mut words = command.split_whitespace();
     let name = words.next().unwrap_or_default();
     let rest = words.collect::<Vec<_>>().join(" ");
+    if name == "mcp" {
+        let after = command.strip_prefix(name).unwrap_or_default();
+        return crate::mcp::write::may_remember(after);
+    }
     if !is_auth_command(name) {
         return rest.is_empty() || is_command(name);
     }

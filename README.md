@@ -206,7 +206,8 @@ to an SDK-created session; the SDK create-session API has no provider-selection
 field.
 
 EHT honors `$JCODE_HOME` when set and otherwise uses `~/.jcode`, but does not
-set or relocate it. It does not edit the user's `mcp.json`; its custom tools
+set or relocate it. It edits `mcp.json` only on your [`/mcp`](#mcp-servers)
+commands; its custom tools
 are session-scoped to EHT and are not exposed to plain jcode TUI sessions.
 
 ## Skills
@@ -257,6 +258,11 @@ tracker  claude   http   on   failed
 | `/mcp test <name>` | `jcode mcp test`: starts the server, lists its tools, stops it. |
 | `/mcp login <name>` | `jcode mcp login`, for an `http` or `sse` server. |
 | `/mcp logout <name>` | `jcode mcp logout`: forgets the stored login. |
+| `/mcp add <name> [--scope user\|project] [--env NAME=VALUE]… -- <command> [args…]` | Adds a local server. |
+| `/mcp add <name> [--scope user\|project] [--header 'Name: value']… --url <url>` | Adds a remote (HTTP) server. |
+| `/mcp remove <name> [--scope user\|project]` | Removes the entry. |
+| `/mcp disable <name> [--scope user\|project]` | Keeps the entry and stops jcode from starting it. |
+| `/mcp enable <name> [--scope user\|project]` | Undoes `disable`. |
 
 - **Scope**: `user` is `~/.jcode/mcp.json`; `project` is `.jcode/mcp.json`,
   `.mcp.json` or `.claude/mcp.json` in the workspace; `claude` is Claude Code's
@@ -280,9 +286,43 @@ tracker  claude   http   on   failed
   your terminal directly, unmasked.
 - Like a session, `/mcp` runs nothing in a folder you have not
   [trusted](#folder-trust).
-- EHT only reads the config. It registers no server of its own
-  ([ADR-0015](docs/adr/0015-jcode-sdk.md)), and adding, removing, enabling and
-  disabling servers is not in this version.
+- EHT registers no server of its own
+  ([ADR-0015](docs/adr/0015-jcode-sdk.md)) and changes the config only when you
+  ask, as below.
+
+### Changing servers
+
+`add`, `remove`, `disable` and `enable` run only when you type them or pick them
+from a server's actions; the model has no tool for them. **Changes apply from the
+next `/new`.**
+
+```
+/mcp add files -- npx -y @modelcontextprotocol/server-filesystem /tmp
+/mcp add tracker --url https://example.com/mcp --header 'Authorization: Bearer ${TRACKER_TOKEN}'
+```
+
+- **Files**: the default scope `user` is jcode's `~/.jcode/mcp.json`
+  (`$JCODE_HOME/mcp.json` when set). `--scope project` is `<workspace>/.mcp.json`.
+  EHT writes no other file: Claude Code's files, `.jcode/mcp.json` and
+  `.claude/mcp.json` are read-only to it.
+- **Words**: `'…'` and `"…"` keep spaces; nothing is escaped or expanded.
+  Everything after `--` belongs to the server's command. A new name is up to 64
+  letters, digits, `_`, `.` or `-`.
+- **Secrets**: an `--env` or `--header` whose name contains `TOKEN`, `KEY`,
+  `SECRET`, `PASSWORD` or `AUTHORIZATION` takes only `${VAR}` references,
+  optionally after `Bearer`, `Basic` or `Token`. EHT warns when a variable is not
+  set in its own environment, and shows no value. It does not check other names,
+  command arguments or URLs, which are stored as you type them.
+- **No effect, no write**: `disable` and `enable` are refused when jcode uses
+  another entry of that name, such as Claude Code's over yours. `add` and `remove`
+  say which entry jcode uses when it is not the one you changed.
+- **The file**: other entries and unknown fields keep their text and order. The
+  file is replaced in one step and is readable by you only (mode 0600). A file
+  that does not parse is left alone, and so is a link that leads out of jcode's
+  directory or the workspace.
+- **Project changes need your approval again**: `.mcp.json` is part of what
+  [folder trust](#folder-trust) approves. After `--scope project`, quit EHT and
+  run `eht <workspace>`; until then no Session or turn starts there.
 
 This needs a jcode that has `jcode mcp list --json` (tried with 1.10.1).
 

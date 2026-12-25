@@ -32,7 +32,8 @@ pub(crate) enum Query<'a> {
     File(&'a str),
     /// The word after `/mcp`.
     McpSubcommand(&'a str),
-    /// The server name after `/mcp test`, `login` or `logout`.
+    /// The server name after `/mcp test`, `login`, `logout`, `remove`,
+    /// `enable` or `disable`.
     McpServer { action: &'a str, typed: &'a str },
 }
 
@@ -239,7 +240,10 @@ impl Composer {
         let before: Vec<_> = head[..start].split_whitespace().collect();
         let argument = match before.as_slice() {
             ["/mcp"] => Some(Query::McpSubcommand(word)),
-            ["/mcp", action @ ("test" | "login" | "logout")] => Some(Query::McpServer {
+            [
+                "/mcp",
+                action @ ("test" | "login" | "logout" | "remove" | "enable" | "disable"),
+            ] => Some(Query::McpServer {
                 action,
                 typed: word,
             }),

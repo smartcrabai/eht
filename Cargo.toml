@@ -107,15 +107,15 @@ toml = { version = "1.2.3", default-features = false, features = ["parse", "serd
 libc = "0.2"
 
 [dev-dependencies]
-quint-connect = "0.1.2"
+quint-connect = "=0.1.2"
 
 # The end-to-end tests (tests/e2e, AGENTS.md).
 [target.'cfg(unix)'.dev-dependencies]
-libtest-mimic = "0.8"
-png = "0.18"
-portable-pty = "0.9"
-swash = "0.2"
-vt100 = "0.18"
+libtest-mimic = "=0.8.2"
+png = "=0.18.1"
+portable-pty = "=0.9.0"
+swash = "=0.2.11"
+vt100 = "=0.18.1"
 
 # It runs itself inside a network sandbox before any test, so it has its own main.
 [[test]]

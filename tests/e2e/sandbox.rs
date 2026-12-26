@@ -14,6 +14,9 @@ use crate::term::{DEADLINE, Term, poll_until};
 
 /// Where `scripts/e2e-assets.sh` puts the downloads.
 pub fn assets() -> PathBuf {
+    if let Some(path) = std::env::var_os("EHT_E2E_ASSETS") {
+        return std::path::absolute(path).expect("EHT_E2E_ASSETS");
+    }
     // CARGO_TARGET_TMPDIR is `<target>/tmp`.
     Path::new(env!("CARGO_TARGET_TMPDIR"))
         .parent()

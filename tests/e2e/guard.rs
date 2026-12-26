@@ -60,8 +60,10 @@ fn sandboxed() -> Command {
 #[cfg(target_os = "macos")]
 fn sandboxed() -> Command {
     let home = std::env::var("HOME").expect("HOME");
-    // `<repository>/target`, unless CARGO_TARGET_DIR moves it.
-    let target = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+    // Cargo's configuration can move the build away from `<repository>/target`,
+    // where the screenshots go.
+    let repo = env!("CARGO_MANIFEST_DIR");
+    let build = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
         .parent()
         .expect("target directory")
         .display();
@@ -76,7 +78,8 @@ fn sandboxed() -> Command {
 (allow network-outbound (remote ip "localhost:*"))
 (allow process-exec (literal "/bin/ps") (with no-sandbox))
 (deny file-write* (subpath "{home}"))
-(allow file-write* (subpath "{target}"))
+(allow file-write* (subpath "{repo}/target"))
+(allow file-write* (subpath "{build}"))
 "#
     );
     let exe = myself();

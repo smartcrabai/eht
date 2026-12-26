@@ -27,6 +27,8 @@ scripts/screenshots.sh                # PNGs in target/e2e-screenshots
 
 The first run downloads jcode and the fonts (`scripts/e2e-assets.sh`). Linux
 needs `unshare` with unprivileged user namespaces, macOS `sandbox-exec`.
+On macOS the two scenes that use jcode's `bash` tool fail with `could not load
+saved cloud environment`; this is not yet explained.
 Without the downloads, `cargo test` says that the scenes were not run.
 
 CI runs the scenes once. While the description of a pull request holds

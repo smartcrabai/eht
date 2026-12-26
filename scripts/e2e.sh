@@ -10,7 +10,10 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-target="${CARGO_TARGET_DIR:-target}"
+# Where cargo puts what it builds, as its configuration has it.
+target="$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')"
+# The tests are told: cargo's build-dir can differ from it, and they cannot see it.
+export EHT_E2E_ASSETS="${EHT_E2E_ASSETS:-$target/e2e-assets}"
 repeat=1
 pictures=""
 copy_to=""
@@ -22,7 +25,6 @@ while [ $# -gt 0 ]; do
     ;;
   --screenshots)
     pictures="$target/e2e-screenshots"
-    [[ $pictures == /* ]] || pictures="$PWD/$pictures"
     shift
     if [ $# -gt 0 ] && [[ $1 != -* ]]; then
       copy_to="$1"

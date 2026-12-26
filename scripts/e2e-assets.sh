@@ -5,7 +5,12 @@
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
-dest="${CARGO_TARGET_DIR:-target}/e2e-assets"
+dest="${EHT_E2E_ASSETS:-}"
+if [ -z "$dest" ]; then
+  # Where cargo puts what it builds, as its configuration has it.
+  target="$(cargo metadata --format-version 1 --no-deps | sed -n 's/.*"target_directory":"\([^"]*\)".*/\1/p')"
+  dest="$target/e2e-assets"
+fi
 
 # jcode: https://github.com/1jehuang/jcode (MIT). Hashes are those of the
 # SHA256SUMS file of the release.

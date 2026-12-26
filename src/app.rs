@@ -2528,7 +2528,7 @@ impl Inner {
             // no events while the tool runs, which can wait for the person.
             if let Some((_, _, name, _, asked)) = calls.front()
                 && let Some(card) = accumulator
-                    .custom_call_card(name)
+                    .claim_custom_call(name)
                     .or_else(|| (Instant::elapsed(asked) >= CARD_WAIT).then_some(None))
                 && let Some((tool_session, call_id, name, input, _)) = calls.pop_front()
             {

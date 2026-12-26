@@ -46,6 +46,8 @@ pub struct Faults {
     refusals: Arc<Mutex<HashMap<Refusable, Counts>>>,
     overtake: Arc<AtomicBool>,
     overtaken: Arc<AtomicUsize>,
+    delay_done: Arc<AtomicBool>,
+    delayed: Arc<AtomicUsize>,
 }
 
 impl Faults {
@@ -73,6 +75,22 @@ impl Faults {
     /// Requests that arrived before events about their call.
     pub fn overtaken(&self) -> usize {
         self.overtaken.load(Ordering::SeqCst)
+    }
+
+    /// Let the second request to run a tool arrive before the first `ToolDone`,
+    /// as jcode, which sends the two by separate tasks, can do.
+    pub fn delay_first_tool_done(&self) {
+        self.delay_done.store(true, Ordering::SeqCst);
+    }
+
+    fn passed_done(&self) {
+        self.delayed.fetch_add(1, Ordering::SeqCst);
+        self.delay_done.store(false, Ordering::SeqCst);
+    }
+
+    /// `ToolDone` events that a later request passed.
+    pub fn delayed(&self) -> usize {
+        self.delayed.load(Ordering::SeqCst)
     }
 
     fn take(&self, request: Refusable) -> bool {
@@ -166,6 +184,8 @@ fn forward(client: UnixStream, server: UnixStream, faults: Faults) {
         // A call's events and its request, kept back until both are in.
         let (mut events, mut request) = (String::new(), String::new());
         let mut announced = false;
+        // The first `ToolDone`, and the requests to run a tool seen so far.
+        let (mut done, mut requests) = (String::new(), 0);
         while reader.read_line(&mut line).is_ok_and(|read| read > 0) {
             if overtaking.overtake.load(Ordering::SeqCst) {
                 match serde_json::from_str::<ServerFrame>(&line).map(|frame| frame.event) {
@@ -189,6 +209,26 @@ fn forward(client: UnixStream, server: UnixStream, faults: Faults) {
                 }
                 if line.is_empty() {
                     continue;
+                }
+            }
+            if overtaking.delay_done.load(Ordering::SeqCst) {
+                match serde_json::from_str::<ServerFrame>(&line).map(|frame| frame.event) {
+                    // jcode itself can send the second request first.
+                    Ok(ApiEvent::ToolDone { .. }) if done.is_empty() => {
+                        if requests < 2 {
+                            done = std::mem::take(&mut line);
+                            continue;
+                        }
+                        overtaking.passed_done();
+                    }
+                    Ok(ApiEvent::ToolCall { .. }) => {
+                        requests += 1;
+                        if requests == 2 && !done.is_empty() {
+                            line.push_str(&std::mem::take(&mut done));
+                            overtaking.passed_done();
+                        }
+                    }
+                    _ => {}
                 }
             }
             let mut out = client_writer.lock().unwrap_or_else(PoisonError::into_inner);

@@ -1,7 +1,7 @@
 //! The scenes. Each says in one line what would break it.
 
 use libtest_mimic::Trial;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::model::{Gate, MODELS, Reply};
 use crate::proxy::Refusable;
@@ -30,6 +30,8 @@ scenes![
     every_workflow_run_has_one_card,
     a_workflow_card_is_single_when_its_request_comes_first,
     a_stopped_approval_leaves_one_card_with_the_reason,
+    a_second_run_keeps_its_card_when_the_first_is_late_to_finish,
+    a_run_after_batch_keeps_one_card_when_batch_is_late_to_finish,
     esc_stops_the_turn,
     model_list_filters_and_selects,
     model_list_opens_after_a_failed_turn,
@@ -310,6 +312,100 @@ fn a_stopped_approval_leaves_one_card_with_the_reason() {
     term.quit();
     // No `assert_done`: whether jcode still sends the model the cancelled
     // result before the stop reaches its turn depends on timing.
+}
+
+/// The arguments of a workflow that only returns `result`.
+fn returning(result: &str) -> Value {
+    json!({"script": format!(
+        "export const meta = {{\"name\": \"demo\", \"description\": \"Return\"}};\n\
+         return '{result}';"
+    )})
+}
+
+/// Allow the workflow that eht asks about, and wait for the question to close.
+fn allow(term: &mut Term) {
+    term.wait_for_text("› 1. Yes");
+    term.send(ENTER);
+    term.wait_for("the answered question to close", |screen| {
+        !lines(screen).iter().any(|line| line.contains("› 1. Yes"))
+    });
+}
+
+// Breaks when: the request for a second run arrives before jcode's `ToolDone`
+// of the first, and eht reports the second on the first one's card.
+fn a_second_run_keeps_its_card_when_the_first_is_late_to_finish() {
+    let mut sandbox = Sandbox::new();
+    let faults = sandbox.through_proxy();
+    faults.delay_first_tool_done();
+    sandbox.model.on(
+        "run both",
+        Reply::Tools(vec![
+            ("eht_workflow", returning("alpha")),
+            ("eht_workflow", returning("beta")),
+        ]),
+    );
+    let mut term = sandbox.open(SIZE);
+    term.submit("run both");
+    allow(&mut term);
+    // Stop the turn at the second question: only eht knows why that run failed.
+    term.wait_for_text("› 1. Yes");
+    term.send("\t");
+    term.wait_for_text("› Message eht");
+    term.send(ESC);
+    term.wait_for_text("nterrupted");
+    term.wait_idle();
+    term.shot("second-run-late-done");
+    assert_eq!(faults.delayed(), 1, "never met");
+    assert_eq!(
+        cards(&term, "eht_workflow"),
+        ["done", "failed"],
+        "{}",
+        term.text()
+    );
+    assert!(
+        term.text().contains("eht_question: cancelled"),
+        "{}",
+        term.text()
+    );
+    term.quit();
+    // No `assert_done`: see the scene about one stopped approval.
+}
+
+// Breaks when: the request for a run arrives before jcode's `ToolDone` of a
+// `batch` before it, and eht takes the run for one that `batch` makes.
+fn a_run_after_batch_keeps_one_card_when_batch_is_late_to_finish() {
+    let mut sandbox = Sandbox::new();
+    let faults = sandbox.through_proxy();
+    faults.delay_first_tool_done();
+    sandbox.model.on(
+        "run both",
+        Reply::Tools(vec![
+            (
+                "batch",
+                json!({"tool_calls": [
+                    {"tool": "eht_workflow", "parameters": returning("alpha")},
+                ]}),
+            ),
+            ("eht_workflow", returning("beta")),
+        ]),
+    );
+    sandbox.model.on("beta", Reply::Text(&["Both have run."]));
+    let mut term = sandbox.open((SIZE.0, 50));
+    term.submit("run both");
+    allow(&mut term);
+    allow(&mut term);
+    term.wait_for_text("Both have run.");
+    term.wait_idle();
+    term.shot("run-after-batch");
+    assert_eq!(faults.delayed(), 1, "never met");
+    assert_eq!(
+        cards(&term, "eht_workflow"),
+        ["done", "done"],
+        "{}",
+        term.text()
+    );
+    term.quit();
+    sandbox.model.assert_done();
 }
 
 /// Two runs that the model asks for one after the other, and a third by `batch`.

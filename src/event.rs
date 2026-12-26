@@ -241,6 +241,9 @@ pub struct TurnAccumulator {
     /// Scanners of the running tools' inputs by call id.
     arguments: HashMap<String, ArgumentScanner>,
     last_started: Option<String>,
+    /// Requests to run a custom tool counted against the unfinished calls, by
+    /// call id and tool name.
+    served: HashMap<(String, String), usize>,
 }
 
 impl TurnAccumulator {
@@ -316,6 +319,8 @@ impl TurnAccumulator {
                 ..
             } => {
                 self.arguments.remove(&call_id);
+                // A later message of the model can use the id again.
+                self.served.retain(|(served, _), _| *served != call_id);
                 let mut tool = self
                     .tools
                     .remove(&call_id)
@@ -372,23 +377,33 @@ impl TurnAccumulator {
     /// The card that jcode's events so far give the call of the custom tool
     /// `name` that it asks `eht` to run: `Some(Some(id))` for a card under that
     /// id, `Some(None)` when they give it none, and `None` when they do not
-    /// show the call yet.
+    /// show the call yet. An answer counts the request against that call.
     ///
     /// Those events carry the model's call id, not the one of the request to
-    /// run the tool, and jcode can send the request ahead of them. jcode runs
-    /// the model's calls one at a time in their order, so the one it runs is
-    /// the oldest unfinished one. `batch` sends no events about the calls it
-    /// makes.
+    /// run the tool, and jcode can send the request ahead of them, also ahead
+    /// of the `ToolDone` of the call before. jcode runs the model's calls one
+    /// at a time in their order, so the one it runs is the oldest that can
+    /// still ask for this tool: a call of the tool once, `batch` as often as it
+    /// lists the tool. `batch` sends no events about the calls it makes.
     #[expect(
         clippy::option_option,
         reason = "not shown yet and shown without a card are different answers"
     )]
-    pub(crate) fn custom_call_card(&self, name: &str) -> Option<Option<String>> {
-        let running = self.tools.values().min_by_key(|tool| tool.started)?;
-        match running.name.as_str() {
-            "batch" => Some(None),
-            running_name => (running_name == name).then(|| Some(running.call_id.clone())),
-        }
+    pub(crate) fn claim_custom_call(&mut self, name: &str) -> Option<Option<String>> {
+        let (call_id, batched) = self
+            .tools
+            .values()
+            .filter(|tool| {
+                let served = self.served.get(&(tool.call_id.clone(), name.to_string()));
+                served.copied().unwrap_or(0) < requests_of(tool, name)
+            })
+            .min_by_key(|tool| tool.started)
+            .map(|tool| (tool.call_id.clone(), tool.name == "batch"))?;
+        *self
+            .served
+            .entry((call_id.clone(), name.to_string()))
+            .or_default() += 1;
+        Some((!batched).then_some(call_id))
     }
 
     fn tool(&mut self, call_id: String, name: String) -> &mut ToolBlock {
@@ -434,6 +449,27 @@ impl TurnAccumulator {
     fn fail_with(&mut self, message: String) -> StreamChunk {
         self.terminal = true;
         StreamChunk::Error(message)
+    }
+}
+
+/// How many requests to run `name` the model's call `tool` can cause.
+fn requests_of(tool: &ToolBlock, name: &str) -> usize {
+    if tool.name == name {
+        return 1;
+    }
+    if tool.name != "batch" {
+        return 0;
+    }
+    // jcode takes `name` for `tool` in an entry.
+    match serde_json::from_str::<Value>(&tool.input) {
+        Ok(input) => input["tool_calls"].as_array().map_or(0, |calls| {
+            calls
+                .iter()
+                .filter(|call| call["tool"] == name || call["name"] == name)
+                .count()
+        }),
+        // Not all of it has arrived, or only its start is kept.
+        Err(_) => usize::MAX,
     }
 }
 

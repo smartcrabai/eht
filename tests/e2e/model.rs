@@ -23,6 +23,8 @@ pub enum Reply {
     },
     /// A tool call.
     Tool(&'static str, Value),
+    /// Several tool calls in one reply.
+    Tools(Vec<(&'static str, Value)>),
     /// An HTTP error.
     Error(u16, Value),
 }
@@ -231,7 +233,7 @@ fn serve(stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
             None
         }
     };
-    let model = request.model;
+    let model = request.model.clone();
     match reply {
         None => respond(
             &mut out,
@@ -254,19 +256,35 @@ fn serve(stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
             finish(&mut out, &model, "stop")
         }
         Some(Reply::Tool(name, arguments)) => {
-            open_stream(&mut out)?;
+            call_tools(&mut out, &request, &model, &[(name, arguments)])
+        }
+        Some(Reply::Tools(calls)) => call_tools(&mut out, &request, &model, &calls),
+    }
+}
+
+fn call_tools(
+    out: &mut TcpStream,
+    request: &Request,
+    model: &str,
+    calls: &[(&str, Value)],
+) -> std::io::Result<()> {
+    open_stream(out)?;
+    let calls: Vec<Value> = calls
+        .iter()
+        .enumerate()
+        .map(|(index, (name, arguments))| {
             // Unique within a conversation: it grows with every turn.
-            let id = format!("call_{}", request.messages.len());
-            let call = json!({"tool_calls": [{
-                "index": 0,
+            let id = format!("call_{}_{index}", request.messages.len());
+            json!({
+                "index": index,
                 "id": id,
                 "type": "function",
                 "function": {"name": name, "arguments": arguments.to_string()},
-            }]});
-            event(&mut out, &model, &call, None)?;
-            finish(&mut out, &model, "tool_calls")
-        }
-    }
+            })
+        })
+        .collect();
+    event(out, model, &json!({"tool_calls": calls}), None)?;
+    finish(out, model, "tool_calls")
 }
 
 fn respond(out: &mut TcpStream, status: u16, body: &Value) -> std::io::Result<()> {

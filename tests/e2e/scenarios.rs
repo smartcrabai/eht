@@ -528,8 +528,10 @@ fn mcp_opens_while_jcode_holds_the_session() {
     let faults = sandbox.through_proxy();
     let mut term = sandbox.open(SIZE);
     exchange(&sandbox, &mut term, "first turn", &["Ready."]);
+    faults.refuse(Refusable::AttachBusySession, 3);
     faults.refuse(Refusable::ListTools, 3);
     open_mcp(&mut term);
+    assert_eq!(faults.refused(Refusable::AttachBusySession), 3, "never met");
     assert_eq!(faults.refused(Refusable::ListTools), 3, "never met");
     term.shot("mcp-held");
     term.send(ESC);

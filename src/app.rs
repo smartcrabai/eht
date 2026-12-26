@@ -4168,12 +4168,23 @@ fn put_effort(
 }
 
 /// Run `attach` until jcode has freed the runtime of the connection before.
+///
+/// jcode 1.11.7 refuses in two ways until then. The second comes when it cannot
+/// lock the Session's agent to read its working directory, and says so although
+/// the Session is there. A Session that cannot be loaded is refused in other
+/// words, which are not asked again.
 fn after_release(mut attach: impl FnMut() -> Result<()>) -> Result<()> {
+    const NOT_YET: [&str; 2] = [
+        "still has a runtime owner",
+        "or session has no working directory",
+    ];
     let deadline = Instant::now() + ATTACH_LINGER;
     loop {
         match attach() {
             Err(error)
-                if format!("{error:#}").contains("still has a runtime owner")
+                if NOT_YET
+                    .iter()
+                    .any(|refusal| format!("{error:#}").contains(refusal))
                     && Instant::now() < deadline =>
             {
                 std::thread::sleep(Duration::from_millis(50));

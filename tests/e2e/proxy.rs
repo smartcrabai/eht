@@ -26,7 +26,10 @@ use jcode_sdk::api::{ApiEvent, ApiRequest, ClientFrame, ErrorCode, ServerFrame};
 /// A request of `eht`'s that the proxy can refuse.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Refusable {
+    /// An attach while the runtime of the last connection has not been freed.
     AttachSession,
+    /// An attach while jcode's agent of the Session is busy.
+    AttachBusySession,
     ConfigureTools,
     ListTools,
 }
@@ -110,14 +113,14 @@ fn refusal(request: &ApiRequest, faults: &Faults) -> Option<(ErrorCode, String)>
     };
     match request {
         ApiRequest::AttachSession { session_id } => {
-            faults.take(Refusable::AttachSession).then(|| {
-                (
-                    ErrorCode::UnknownSession,
-                    format!(
-                        "Failed to restore session: Session {session_id} still has a runtime owner"
-                    ),
-                )
-            })
+            let message = if faults.take(Refusable::AttachSession) {
+                format!("Failed to restore session: Session {session_id} still has a runtime owner")
+            } else if faults.take(Refusable::AttachBusySession) {
+                format!("Unknown session '{session_id}' or session has no working directory")
+            } else {
+                return None;
+            };
+            Some((ErrorCode::UnknownSession, message))
         }
         ApiRequest::ConfigureTools { .. } => busy(Refusable::ConfigureTools),
         ApiRequest::ListTools { .. } => busy(Refusable::ListTools),
@@ -160,26 +163,32 @@ fn forward(client: UnixStream, server: UnixStream, faults: Faults) {
     std::thread::spawn(move || {
         let mut reader = BufReader::new(server);
         let mut line = String::new();
-        // Events about a call, kept back until its request has passed.
-        let mut held = String::new();
+        // A call's events and its request, kept back until both are in.
+        let (mut events, mut request) = (String::new(), String::new());
+        let mut announced = false;
         while reader.read_line(&mut line).is_ok_and(|read| read > 0) {
             if overtaking.overtake.load(Ordering::SeqCst) {
                 match serde_json::from_str::<ServerFrame>(&line).map(|frame| frame.event) {
-                    Ok(
-                        ApiEvent::ToolStart { .. }
-                        | ApiEvent::ToolInputDelta { .. }
-                        | ApiEvent::ToolExec { .. },
-                    ) => {
-                        held.push_str(&line);
+                    Ok(ApiEvent::ToolStart { .. } | ApiEvent::ToolInputDelta { .. }) => {
+                        events.push_str(&line);
                         line.clear();
-                        continue;
                     }
-                    Ok(ApiEvent::ToolCall { .. }) if !held.is_empty() => {
-                        overtaking.overtaken.fetch_add(1, Ordering::SeqCst);
-                        line.push_str(&held);
-                        held.clear();
+                    Ok(ApiEvent::ToolExec { .. }) => {
+                        events.push_str(&line);
+                        line.clear();
+                        announced = true;
                     }
+                    Ok(ApiEvent::ToolCall { .. }) => request = std::mem::take(&mut line),
                     _ => {}
+                }
+                if announced && !request.is_empty() {
+                    overtaking.overtaken.fetch_add(1, Ordering::SeqCst);
+                    line = std::mem::take(&mut request);
+                    line.push_str(&std::mem::take(&mut events));
+                    announced = false;
+                }
+                if line.is_empty() {
+                    continue;
                 }
             }
             let mut out = client_writer.lock().unwrap_or_else(PoisonError::into_inner);

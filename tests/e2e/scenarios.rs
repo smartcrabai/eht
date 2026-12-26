@@ -1,16 +1,18 @@
 //! The scenes. Each says in one line what would break it.
 
-use std::time::Instant;
-
 use libtest_mimic::Trial;
 use serde_json::json;
 
 use crate::model::{Gate, MODELS, Reply};
+use crate::proxy::Refusable;
 use crate::sandbox::Sandbox;
-use crate::term::{CTRL_D, DEADLINE, DOWN, ENTER, ESC, Term, lines, poll_until};
+use crate::term::{CTRL_D, DOWN, ENTER, ESC, Term, lines, poll_until};
 use crate::{guard, mcp};
 
 const SIZE: (u16, u16) = (100, 30);
+
+/// jcode's refusal, as eht shows it.
+const BUSY: &str = "Session is busy";
 
 macro_rules! scenes {
     ($($name:ident),* $(,)?) => {
@@ -29,6 +31,9 @@ scenes![
     model_list_filters_and_selects,
     model_list_opens_after_a_failed_turn,
     model_list_opens_while_jcode_still_holds_the_session,
+    a_prompt_waits_while_jcode_holds_the_session,
+    a_session_that_stays_busy_is_still_reported,
+    mcp_opens_while_jcode_holds_the_session,
     continue_restores_the_conversation,
     mcp_screen_lists_and_tests_a_server,
     a_finished_background_command_wakes_the_model,
@@ -36,40 +41,10 @@ scenes![
     quitting_restores_the_terminal,
 ];
 
-/// Send a prompt and wait until the model has it.
-///
-/// A turn that is over on screen can still be open in jcode, which then refuses
-/// the tools eht sets up for the next one with "Session is busy". eht shows that
-/// and puts the draft back, so the scene does what a user would: presses Enter
-/// again. Only a new refusal with that message does this.
-fn submit(sandbox: &Sandbox, term: &mut Term, prompt: &str) {
-    const REFUSED: &str = "✗ internal: Session is busy";
-    let taken = || {
-        sandbox
-            .model
-            .requests()
-            .iter()
-            .any(|request| request.messages.iter().any(|sent| sent.contains(prompt)))
-    };
-    let mut refusals = term.text().matches(REFUSED).count();
-    term.submit(prompt);
-    poll_until("the model has the prompt", || {
-        if taken() {
-            return true;
-        }
-        let seen = term.text().matches(REFUSED).count();
-        if seen > refusals && term.text().contains(&format!("› {prompt}")) {
-            refusals = seen;
-            term.send(ENTER);
-        }
-        false
-    });
-}
-
 /// One exchange: what proves that a Session works.
 fn exchange(sandbox: &Sandbox, term: &mut Term, prompt: &'static str, reply: &'static [&str]) {
     sandbox.model.on(prompt, Reply::Text(reply));
-    submit(sandbox, term, prompt);
+    term.submit(prompt);
     term.wait_for_text(reply.last().expect("a reply").trim());
     term.wait_idle();
 }
@@ -81,31 +56,16 @@ fn open_list(term: &mut Term, command: &str) {
     term.send(ENTER);
 }
 
-/// Open `/mcp` and wait for jcode's answer about the tools.
-///
-/// jcode refuses to list tools, with "Session is busy", while anything else
-/// holds the Session: the end of a turn, or the skill list that typing `/`
-/// asks for. eht shows that refusal and has no key that asks again, so the
-/// scene does what a user would: closes the list and opens it again. Only
-/// that message does this.
+/// Open `/mcp` once: jcode's answer about the tools shows with it.
 fn open_mcp(term: &mut Term) {
-    const BUSY: &str = "Session is busy";
-    let deadline = Instant::now() + DEADLINE;
-    loop {
-        open_list(term, "/mcp");
-        term.wait_for("jcode's answer about the server", |screen| {
-            lines(screen).iter().any(|line| line.contains(BUSY))
-                || list_rows(screen)
-                    .iter()
-                    .any(|row| row.contains("demo") && row.contains("connected · 1 tool"))
-        });
-        if !term.text().contains(BUSY) {
-            return;
-        }
-        assert!(Instant::now() < deadline, "jcode stayed busy");
-        term.send(ESC);
-        term.wait_for("the list closed", |screen| list_rows(screen).is_empty());
-    }
+    open_list(term, "/mcp");
+    term.wait_for("jcode's answer about the server", |screen| {
+        lines(screen).iter().any(|line| line.contains(BUSY))
+            || list_rows(screen)
+                .iter()
+                .any(|row| row.contains("demo") && row.contains("connected · 1 tool"))
+    });
+    assert!(!term.text().contains(BUSY), "{}", term.text());
 }
 
 /// The rows of the list that is open below the transcript.
@@ -140,7 +100,7 @@ fn nothing_reaches_outside() {
         .model
         .on("probe.sh: ", Reply::Text(&["There is no way out."]));
     let mut term = sandbox.open(SIZE);
-    submit(&sandbox, &mut term, "try the outside");
+    term.submit("try the outside");
     term.wait_for_text("There is no way out.");
     let requests = sandbox.model.requests();
     let result = requests.last().expect("a tool result").last();
@@ -207,7 +167,7 @@ fn a_reply_streams_into_the_transcript() {
         },
     );
     let mut term = sandbox.open(SIZE);
-    submit(&sandbox, &mut term, "say hello");
+    term.submit("say hello");
     term.wait_for_text("The first half is here,");
     term.wait_for_text("Esc to interrupt");
     assert!(!term.text().contains("second half"), "{}", term.text());
@@ -246,7 +206,7 @@ fn a_workflow_runs_only_when_allowed() {
     );
 
     let mut term = sandbox.open(SIZE);
-    submit(&sandbox, &mut term, "run it once");
+    term.submit("run it once");
     term.wait_for_text("Run workflow 'demo' (Say hi once)?");
     term.wait_for_text("› 1. Yes");
     term.shot("approval-asked");
@@ -265,7 +225,7 @@ fn a_workflow_runs_only_when_allowed() {
     assert!(!child_ran(&sandbox), "a refused workflow ran");
     term.shot("approval-denied");
 
-    submit(&sandbox, &mut term, "run it twice");
+    term.submit("run it twice");
     term.wait_for_text("› 1. Yes");
     term.send(ENTER);
     term.wait_for_text("The workflow has finished.");
@@ -289,7 +249,7 @@ fn esc_stops_the_turn() {
         },
     );
     let mut term = sandbox.open(SIZE);
-    submit(&sandbox, &mut term, "take your time");
+    term.submit("take your time");
     term.wait_for_text("Thinking about it");
     term.wait_for_text("Esc to interrupt");
     term.send(ESC);
@@ -345,7 +305,7 @@ fn fail_a_turn(sandbox: &Sandbox, term: &mut Term, status: u16, message: &str) {
             json!({"error": {"message": message, "type": "insufficient_quota"}}),
         ),
     );
-    submit(sandbox, term, "this one fails");
+    term.submit("this one fails");
     term.wait_for_text("turn stopped");
     term.wait_for_text(message);
     term.wait_footer(&["error"]);
@@ -393,9 +353,93 @@ fn model_list_opens_while_jcode_still_holds_the_session() {
     exchange(&sandbox, &mut term, "first turn", &["All is well."]);
     fail_a_turn(&sandbox, &mut term, 429, "You exceeded your current quota");
     // As many as typing /model attaches without the fix, and one more.
-    faults.refuse_attaches(3);
+    faults.refuse(Refusable::AttachSession, 3);
     model_list_opens(&mut term);
-    assert_eq!(faults.refused(), 3, "the refusals were never met");
+    assert_eq!(
+        faults.refused(Refusable::AttachSession),
+        3,
+        "the refusals were never met"
+    );
+    term.quit();
+    sandbox.model.assert_done();
+}
+
+/// How often the model was asked for `prompt` as the newest message.
+fn asked(sandbox: &Sandbox, prompt: &str) -> usize {
+    sandbox
+        .model
+        .requests()
+        .iter()
+        .filter(|request| request.last().contains(prompt))
+        .count()
+}
+
+// Breaks when: eht gives up on the tools of the next turn while jcode still
+// holds the Session, or sends that prompt twice or out of order.
+fn a_prompt_waits_while_jcode_holds_the_session() {
+    const PROMPT: &str = "the second prompt";
+    let mut sandbox = Sandbox::new();
+    let faults = sandbox.through_proxy();
+    let mut term = sandbox.open(SIZE);
+    exchange(&sandbox, &mut term, "first turn", &["All is well."]);
+    faults.refuse(Refusable::ListTools, 3);
+    sandbox.model.on(PROMPT, Reply::Text(&["Taken."]));
+    term.submit(PROMPT);
+    term.wait_for("the reply or a refusal", |screen| {
+        let text = lines(screen).join("\n");
+        text.contains("Taken.") || text.contains(BUSY)
+    });
+    assert!(!term.text().contains(BUSY), "{}", term.text());
+    term.wait_idle();
+    assert_eq!(faults.refused(Refusable::ListTools), 3, "never met");
+    assert_eq!(asked(&sandbox, PROMPT), 1);
+    let screen = term.text();
+    let first = screen.find("› first turn").expect("the first prompt");
+    assert!(first < screen.find(PROMPT).expect("the second"), "{screen}");
+    term.quit();
+    sandbox.model.assert_done();
+}
+
+// Breaks when: a Session that stays busy is not reported, its prompt is sent
+// all the same, or the draft is lost. jcode refuses `configure_tools` only
+// while a turn runs, so that refusal is not asked again at all.
+fn a_session_that_stays_busy_is_still_reported() {
+    for request in [Refusable::ConfigureTools, Refusable::ListTools] {
+        let mut sandbox = Sandbox::new();
+        let faults = sandbox.through_proxy();
+        let mut term = sandbox.open(SIZE);
+        exchange(&sandbox, &mut term, "first turn", &["All is well."]);
+        faults.refuse(request, usize::MAX);
+        term.submit("never taken");
+        term.wait_for_text("✗ internal: Session is busy");
+        term.wait_for_text("› never taken");
+        term.wait_idle();
+        assert_eq!(asked(&sandbox, "never taken"), 0);
+        if request == Refusable::ConfigureTools {
+            assert_eq!(faults.refused(request), 1, "asked again");
+        }
+        // Ctrl-C clears the draft, so that Ctrl-D quits.
+        term.send("\x03");
+        term.wait_for_text("› Message eht");
+        term.quit();
+        sandbox.model.assert_done();
+    }
+}
+
+// Breaks when: /mcp shows jcode's refusal although jcode holds the Session only
+// for a moment.
+fn mcp_opens_while_jcode_holds_the_session() {
+    let mut sandbox = Sandbox::new();
+    configure_demo_server(&sandbox);
+    let faults = sandbox.through_proxy();
+    let mut term = sandbox.open(SIZE);
+    exchange(&sandbox, &mut term, "first turn", &["Ready."]);
+    faults.refuse(Refusable::ListTools, 3);
+    open_mcp(&mut term);
+    assert_eq!(faults.refused(Refusable::ListTools), 3, "never met");
+    term.shot("mcp-held");
+    term.send(ESC);
+    term.wait_for("the list to close", |screen| list_rows(screen).is_empty());
     term.quit();
     sandbox.model.assert_done();
 }
@@ -433,16 +477,20 @@ fn continue_restores_the_conversation() {
     sandbox.model.assert_done();
 }
 
-// Breaks when: /mcp does not list a configured server, or cannot connect to it.
-fn mcp_screen_lists_and_tests_a_server() {
-    let sandbox = Sandbox::new();
+fn configure_demo_server(sandbox: &Sandbox) {
     let server = std::env::current_exe().expect("test binary");
     sandbox.write(
         "home/.jcode/mcp.json",
         &json!({"mcpServers": {"demo": {"command": server, "args": [mcp::FLAG]}}}).to_string(),
     );
+}
+
+// Breaks when: /mcp does not list a configured server, or cannot connect to it.
+fn mcp_screen_lists_and_tests_a_server() {
+    let sandbox = Sandbox::new();
+    configure_demo_server(&sandbox);
     let mut term = sandbox.open(SIZE);
-    // A turn first: on a Session without a prompt, jcode is far more often busy.
+    // A turn first, so that the Session is one with a history.
     exchange(&sandbox, &mut term, "first turn", &["Ready."]);
     open_mcp(&mut term);
     term.shot("mcp-list");
@@ -484,7 +532,7 @@ fn a_finished_background_command_wakes_the_model() {
     );
 
     let mut term = sandbox.open(SIZE);
-    submit(&sandbox, &mut term, "build in the background");
+    term.submit("build in the background");
     term.wait_for_text("The build is running.");
     term.wait_idle();
     assert!(!term.text().contains("woken by jcode"));
@@ -521,7 +569,7 @@ fn narrow_and_wide_terminals() {
     let sandbox = Sandbox::new();
     sandbox.model.on("wrap this", Reply::Text(&[REPLY]));
     let mut term = sandbox.open((46, 20));
-    submit(&sandbox, &mut term, "wrap this");
+    term.submit("wrap this");
     term.wait_for("the whole reply, wrapped", |screen| {
         unwrapped(screen).contains(REPLY)
     });

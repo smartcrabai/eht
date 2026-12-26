@@ -12,6 +12,7 @@
 
 mod advisor;
 mod fallback;
+pub(crate) mod held;
 mod history;
 mod monitor;
 mod permission;
@@ -3730,7 +3731,7 @@ impl EhtApp {
             .supports("mcp_ready")
             .then(|| await_mcp_ready(&events, &session.native_ref))
             .flatten();
-        let tools = client.list_tools(&session.native_ref)?;
+        let tools = held::list_tools(&client, &session.native_ref)?;
         Ok(mcp::Runtime {
             failed,
             tools: tools.into_iter().map(|tool| tool.name).collect(),
@@ -4031,7 +4032,7 @@ fn configure_session_tools(
         .collect::<Result<Vec<_>>>()?;
 
     let (enabled, disabled) = if plan_mode {
-        let available = client.list_tools(native_ref)?;
+        let available = held::list_tools(client, native_ref)?;
         let mut names: Vec<String> = available
             .iter()
             .filter(|tool| SDK_MINIMAL_TOOLS.contains(&tool.name.as_str()))
@@ -4060,7 +4061,7 @@ fn configure_session_tools(
             custom,
         },
     )?;
-    let effective = client.list_tools(native_ref)?;
+    let effective = held::list_tools(client, native_ref)?;
     let names: Vec<&str> = effective.iter().map(|tool| tool.name.as_str()).collect();
     if let Some(tool) = tools
         .iter()

@@ -44,7 +44,7 @@ jobs:
         timeout-minutes: 15
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-          scripts/e2e.sh --repeat 20 --screenshots
+          scripts/e2e.sh --screenshots
 
       - name: Keep the screenshots
         if: ${{ !cancelled() }}

@@ -575,12 +575,24 @@ fn narrow_and_wide_terminals() {
     });
     term.wait_footer(&["inter", "? help"]);
     term.shot("narrow");
+    let heading = |term: &Term| term.with_screen(|screen| lines(screen)[1].clone());
+    assert_eq!(
+        heading(&term),
+        format!("{} · default effort    /help commands", MODELS[0])
+    );
     term.resize(160, 40);
     term.wait_for("the reply on one wide line", |screen| {
         lines(screen).iter().any(|line| line.contains(REPLY))
     });
     term.wait_footer(&["interactive", "? help"]);
     term.shot("wide");
+    assert_eq!(
+        heading(&term),
+        format!(
+            "{} · default effort    /help commands · eht --continue resumes",
+            MODELS[0]
+        )
+    );
     term.quit();
     sandbox.model.assert_done();
 }

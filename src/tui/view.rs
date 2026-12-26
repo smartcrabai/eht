@@ -142,7 +142,6 @@ fn login_dock(
 }
 
 fn draw_heading(frame: &mut Frame<'_>, model: &Model, area: Rect) {
-    const HINT: &str = "    /help commands · eht --continue resumes";
     let session = if model.is_resumed() {
         "resumed session"
     } else {
@@ -153,17 +152,46 @@ fn draw_heading(frame: &mut Frame<'_>, model: &Model, area: Rect) {
         env!("CARGO_PKG_VERSION"),
         model.workspace_label()
     );
-    let effort = format!(" · {}", status_effort(model));
-    let fixed = unicode_width(&effort) + unicode_width(HINT);
-    let name = short_name(
+    let settings = heading_settings(
         status_model_name(model),
-        usize::from(area.width).saturating_sub(fixed),
+        &status_effort(model),
+        usize::from(area.width),
     );
     let lines = vec![
         Line::from(vec!["eht".bold(), details.into()]),
-        Line::from(format!("{name}{effort}{HINT}")).dark_gray(),
+        Line::from(settings).dark_gray(),
     ];
     frame.render_widget(Paragraph::new(lines), area);
+}
+
+/// The second line of the heading in `width` cells. The model's name matters
+/// most, then the effort, then `/help`, then how to resume: each gives way
+/// before one above it does.
+fn heading_settings(name: &str, effort: &str, width: usize) -> String {
+    const HINTS: [&str; 2] = [
+        "    /help commands · eht --continue resumes",
+        "    /help commands",
+    ];
+    let mut effort = format!(" · {effort}");
+    if unicode_width(name) + unicode_width(&effort) > width {
+        effort = short_effort(&effort);
+    }
+    // As in the footer, a long name is cut to 18 cells before the effort goes.
+    if unicode_width(name).min(18) + unicode_width(&effort) > width {
+        effort.clear();
+    }
+    let name = short_name(name, width - unicode_width(&effort));
+    let settings = format!("{name}{effort}");
+    let room = width - unicode_width(&settings);
+    let hint = HINTS.into_iter().find(|hint| unicode_width(hint) <= room);
+    settings + hint.unwrap_or_default()
+}
+
+/// Where the effort comes from, in fewer cells.
+fn short_effort(effort: &str) -> String {
+    effort
+        .replace("(config default)", "(config)")
+        .replace("(model spec)", "(spec)")
 }
 
 fn category_style(category: VisibilityCategory) -> Style {
@@ -598,10 +626,7 @@ fn status_details(model: &Model, narrow: bool) -> String {
     let mut effort = status_effort(model);
     let mut mode = model.current().and_then(|session| session.mode.as_deref());
     if narrow {
-        effort = effort
-            .replace("(config default)", "(config)")
-            .replace("(model spec)", "(spec)")
-            .into();
+        effort = short_effort(&effort).into();
         mode = mode.map(|mode| if mode == "interactive" { "inter" } else { mode });
     }
     let mut details = match model
@@ -1882,6 +1907,31 @@ mod tests {
                 assert!(rendered(&model).contains(&format!("edit src/important.rs · {state}")));
             }
         }
+    }
+
+    #[test]
+    fn a_narrow_heading_keeps_the_models_name_longest() {
+        let heading = |name, effort, width| super::heading_settings(name, effort, width);
+        let name = "a-model-with-a-long-name";
+        for (width, expected) in [
+            (
+                100,
+                "a-model-with-a-long-name · high (config default)    /help commands · eht --continue resumes",
+            ),
+            (
+                70,
+                "a-model-with-a-long-name · high (config default)    /help commands",
+            ),
+            (50, "a-model-with-a-long-name · high (config default)"),
+            (40, "a-model-with-a-long-name · high (config)"),
+            (36, "a-model-with-a-long… · high (config)"),
+            (30, "a-model-with-a-long-name"),
+            (10, "a-model-w…"),
+        ] {
+            assert_eq!(heading(name, "high (config default)", width), expected);
+        }
+        // A short name leaves room for `/help` sooner.
+        assert_eq!(heading("m-1", "high", 30), "m-1 · high    /help commands");
     }
 
     #[test]

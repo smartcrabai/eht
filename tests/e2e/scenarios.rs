@@ -490,6 +490,7 @@ fn a_prompt_waits_while_jcode_holds_the_session() {
     let screen = term.text();
     let first = screen.find("› first turn").expect("the first prompt");
     assert!(first < screen.find(PROMPT).expect("the second"), "{screen}");
+    term.shot("prompt-held");
     term.quit();
     sandbox.model.assert_done();
 }

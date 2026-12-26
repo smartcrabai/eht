@@ -7,7 +7,8 @@
 //!   namespace holds only a loopback interface. The PID namespace ends every
 //!   process a scene started when the test binary ends.
 //! - macOS: `sandbox-exec` with a profile that denies all network except
-//!   loopback and Unix sockets, and writes to the real home directory.
+//!   loopback and Unix sockets, and writes to the real home directory other than
+//!   the build directory.
 
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::os::unix::process::CommandExt;
@@ -59,7 +60,11 @@ fn sandboxed() -> Command {
 #[cfg(target_os = "macos")]
 fn sandboxed() -> Command {
     let home = std::env::var("HOME").expect("HOME");
-    let repo = env!("CARGO_MANIFEST_DIR");
+    // `<repository>/target`, unless CARGO_TARGET_DIR moves it.
+    let target = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .parent()
+        .expect("target directory")
+        .display();
     let profile = format!(
         r#"(version 1)
 (allow default)
@@ -71,7 +76,7 @@ fn sandboxed() -> Command {
 (allow network-outbound (remote ip "localhost:*"))
 (allow process-exec (literal "/bin/ps") (with no-sandbox))
 (deny file-write* (subpath "{home}"))
-(allow file-write* (subpath "{repo}"))
+(allow file-write* (subpath "{target}"))
 "#
     );
     let exe = myself();

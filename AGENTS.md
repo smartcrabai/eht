@@ -29,6 +29,10 @@ The first run downloads jcode and the fonts (`scripts/e2e-assets.sh`). Linux
 needs `unshare` with unprivileged user namespaces, macOS `sandbox-exec`.
 Without the downloads, `cargo test` says that the scenes were not run.
 
+CI runs the scenes once. While the description of a pull request holds
+`[e2e x20]`, a push to it runs them 20 times; take it out afterwards, the
+runners are shared.
+
 To add a scene, write a function in `tests/e2e/scenarios.rs`, list it in
 `scenes!`, and say above it what breaks it. Script the model with
 `sandbox.model.on(words, reply)`, wait with `Term::wait_*`, take a picture with

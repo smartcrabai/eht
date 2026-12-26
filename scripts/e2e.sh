@@ -4,12 +4,16 @@
 #
 #   scripts/e2e.sh [--repeat N] [--screenshots [DIR]] [-- test arguments]
 #
+# The pictures go to target/e2e-screenshots, which is cleared first. A DIR must
+# be new or empty: they are copied into it, and nothing of yours is removed.
 # EHT_E2E_BIN=path tests that eht instead of building one.
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 target="${CARGO_TARGET_DIR:-target}"
 repeat=1
+pictures=""
+copy_to=""
 while [ $# -gt 0 ]; do
   case "$1" in
   --repeat)
@@ -17,15 +21,17 @@ while [ $# -gt 0 ]; do
     shift 2
     ;;
   --screenshots)
-    dir="$target/e2e-screenshots"
+    pictures="$target/e2e-screenshots"
+    [[ $pictures == /* ]] || pictures="$PWD/$pictures"
     shift
     if [ $# -gt 0 ] && [[ $1 != -* ]]; then
-      dir="$1"
+      copy_to="$1"
       shift
+      if [ -e "$copy_to" ] && { [ ! -d "$copy_to" ] || [ -n "$(ls -A "$copy_to")" ]; }; then
+        echo "e2e: $copy_to is not an empty directory; give a new or empty one" >&2
+        exit 1
+      fi
     fi
-    rm -rf "$dir"
-    export EHT_E2E_SCREENSHOTS="$PWD/$dir"
-    [[ $dir == /* ]] && export EHT_E2E_SCREENSHOTS="$dir"
     ;;
   --)
     shift
@@ -44,9 +50,18 @@ if [ -z "${EHT_E2E_BIN:-}" ]; then
 fi
 export EHT_E2E=require
 
+if [ -n "$pictures" ]; then
+  rm -rf "$pictures"
+  export EHT_E2E_SCREENSHOTS="$pictures"
+fi
+# Copied here, outside the sandbox of the tests, and also when a scene failed.
+if [ -n "$copy_to" ]; then
+  trap 'if [ -d "$pictures" ]; then mkdir -p "$copy_to" && cp "$pictures"/*.png "$copy_to"/; fi' EXIT
+fi
+
 for ((run = 1; run <= repeat; run++)); do
   [ "$repeat" -eq 1 ] || echo "== run $run of $repeat"
   cargo test --locked --test e2e -- "$@"
 done
 
-[ -z "${EHT_E2E_SCREENSHOTS:-}" ] || echo "screenshots: $EHT_E2E_SCREENSHOTS"
+[ -z "${EHT_E2E_SCREENSHOTS:-}" ] || echo "screenshots: ${copy_to:-$EHT_E2E_SCREENSHOTS}"

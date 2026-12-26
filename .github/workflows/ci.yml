@@ -42,9 +42,12 @@ jobs:
       # sandbox is made of.
       - name: End-to-end tests
         timeout-minutes: 15
+        env:
+          # Evidence against flakiness, on request only (AGENTS.md).
+          E2E_REPEAT: ${{ contains(github.event.pull_request.body, '[e2e x20]') && '20' || '1' }}
         run: |
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-          scripts/e2e.sh --screenshots
+          scripts/e2e.sh --repeat "$E2E_REPEAT" --screenshots
 
       - name: Keep the screenshots
         if: ${{ !cancelled() }}

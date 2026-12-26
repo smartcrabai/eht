@@ -1,16 +1,18 @@
 //! The scenes. Each says in one line what would break it.
 
-use std::time::Instant;
-
 use libtest_mimic::Trial;
-use serde_json::json;
+use serde_json::{Value, json};
 
 use crate::model::{Gate, MODELS, Reply};
+use crate::proxy::Refusable;
 use crate::sandbox::Sandbox;
-use crate::term::{CTRL_D, DEADLINE, DOWN, ENTER, ESC, Term, lines, poll_until};
+use crate::term::{CTRL_D, DOWN, ENTER, ESC, Term, lines, poll_until};
 use crate::{guard, mcp};
 
 const SIZE: (u16, u16) = (100, 30);
+
+/// jcode's refusal, as eht shows it.
+const BUSY: &str = "Session is busy";
 
 macro_rules! scenes {
     ($($name:ident),* $(,)?) => {
@@ -25,10 +27,18 @@ scenes![
     a_folder_is_trusted_before_anything_starts,
     a_reply_streams_into_the_transcript,
     a_workflow_runs_only_when_allowed,
+    every_workflow_run_has_one_card,
+    a_workflow_card_is_single_when_its_request_comes_first,
+    a_stopped_approval_leaves_one_card_with_the_reason,
+    a_second_run_keeps_its_card_when_the_first_is_late_to_finish,
+    a_run_after_batch_keeps_one_card_when_batch_is_late_to_finish,
     esc_stops_the_turn,
     model_list_filters_and_selects,
     model_list_opens_after_a_failed_turn,
     model_list_opens_while_jcode_still_holds_the_session,
+    a_prompt_waits_while_jcode_holds_the_session,
+    a_session_that_stays_busy_is_still_reported,
+    mcp_opens_while_jcode_holds_the_session,
     continue_restores_the_conversation,
     mcp_screen_lists_and_tests_a_server,
     a_finished_background_command_wakes_the_model,
@@ -36,40 +46,10 @@ scenes![
     quitting_restores_the_terminal,
 ];
 
-/// Send a prompt and wait until the model has it.
-///
-/// A turn that is over on screen can still be open in jcode, which then refuses
-/// the tools eht sets up for the next one with "Session is busy". eht shows that
-/// and puts the draft back, so the scene does what a user would: presses Enter
-/// again. Only a new refusal with that message does this.
-fn submit(sandbox: &Sandbox, term: &mut Term, prompt: &str) {
-    const REFUSED: &str = "✗ internal: Session is busy";
-    let taken = || {
-        sandbox
-            .model
-            .requests()
-            .iter()
-            .any(|request| request.messages.iter().any(|sent| sent.contains(prompt)))
-    };
-    let mut refusals = term.text().matches(REFUSED).count();
-    term.submit(prompt);
-    poll_until("the model has the prompt", || {
-        if taken() {
-            return true;
-        }
-        let seen = term.text().matches(REFUSED).count();
-        if seen > refusals && term.text().contains(&format!("› {prompt}")) {
-            refusals = seen;
-            term.send(ENTER);
-        }
-        false
-    });
-}
-
 /// One exchange: what proves that a Session works.
 fn exchange(sandbox: &Sandbox, term: &mut Term, prompt: &'static str, reply: &'static [&str]) {
     sandbox.model.on(prompt, Reply::Text(reply));
-    submit(sandbox, term, prompt);
+    term.submit(prompt);
     term.wait_for_text(reply.last().expect("a reply").trim());
     term.wait_idle();
 }
@@ -81,31 +61,16 @@ fn open_list(term: &mut Term, command: &str) {
     term.send(ENTER);
 }
 
-/// Open `/mcp` and wait for jcode's answer about the tools.
-///
-/// jcode refuses to list tools, with "Session is busy", while anything else
-/// holds the Session: the end of a turn, or the skill list that typing `/`
-/// asks for. eht shows that refusal and has no key that asks again, so the
-/// scene does what a user would: closes the list and opens it again. Only
-/// that message does this.
+/// Open `/mcp` once: jcode's answer about the tools shows with it.
 fn open_mcp(term: &mut Term) {
-    const BUSY: &str = "Session is busy";
-    let deadline = Instant::now() + DEADLINE;
-    loop {
-        open_list(term, "/mcp");
-        term.wait_for("jcode's answer about the server", |screen| {
-            lines(screen).iter().any(|line| line.contains(BUSY))
-                || list_rows(screen)
-                    .iter()
-                    .any(|row| row.contains("demo") && row.contains("connected · 1 tool"))
-        });
-        if !term.text().contains(BUSY) {
-            return;
-        }
-        assert!(Instant::now() < deadline, "jcode stayed busy");
-        term.send(ESC);
-        term.wait_for("the list closed", |screen| list_rows(screen).is_empty());
-    }
+    open_list(term, "/mcp");
+    term.wait_for("jcode's answer about the server", |screen| {
+        lines(screen).iter().any(|line| line.contains(BUSY))
+            || list_rows(screen)
+                .iter()
+                .any(|row| row.contains("demo") && row.contains("connected · 1 tool"))
+    });
+    assert!(!term.text().contains(BUSY), "{}", term.text());
 }
 
 /// The rows of the list that is open below the transcript.
@@ -140,7 +105,7 @@ fn nothing_reaches_outside() {
         .model
         .on("probe.sh: ", Reply::Text(&["There is no way out."]));
     let mut term = sandbox.open(SIZE);
-    submit(&sandbox, &mut term, "try the outside");
+    term.submit("try the outside");
     term.wait_for_text("There is no way out.");
     let requests = sandbox.model.requests();
     let result = requests.last().expect("a tool result").last();
@@ -207,7 +172,7 @@ fn a_reply_streams_into_the_transcript() {
         },
     );
     let mut term = sandbox.open(SIZE);
-    submit(&sandbox, &mut term, "say hello");
+    term.submit("say hello");
     term.wait_for_text("The first half is here,");
     term.wait_for_text("Esc to interrupt");
     assert!(!term.text().contains("second half"), "{}", term.text());
@@ -222,7 +187,18 @@ fn a_reply_streams_into_the_transcript() {
     sandbox.model.assert_done();
 }
 
-// Breaks when: a workflow runs without approval, or a refusal or approval is lost.
+/// The states of the tool cards of `name` on the screen, one entry per card.
+fn cards(term: &Term, name: &str) -> Vec<String> {
+    let title = format!("● {name} · ");
+    term.text()
+        .lines()
+        .filter_map(|line| line.strip_prefix(&title))
+        .map(|state| state.split(' ').next().unwrap_or_default().to_string())
+        .collect()
+}
+
+// Breaks when: a workflow runs without approval, a refusal or approval is lost,
+// or one run shows as two cards.
 //
 // jcode's API bridge never sends a permission request, so its built-in tools run
 // unasked; what eht itself asks about is what is tested here.
@@ -246,10 +222,11 @@ fn a_workflow_runs_only_when_allowed() {
     );
 
     let mut term = sandbox.open(SIZE);
-    submit(&sandbox, &mut term, "run it once");
+    term.submit("run it once");
     term.wait_for_text("Run workflow 'demo' (Say hi once)?");
     term.wait_for_text("› 1. Yes");
     term.shot("approval-asked");
+    assert_eq!(cards(&term, "eht_workflow"), ["running"], "{}", term.text());
     for row in ["› 2.", "› 3.", "› 4. No"] {
         term.send(DOWN);
         term.wait_for_text(row);
@@ -265,13 +242,218 @@ fn a_workflow_runs_only_when_allowed() {
     assert!(!child_ran(&sandbox), "a refused workflow ran");
     term.shot("approval-denied");
 
-    submit(&sandbox, &mut term, "run it twice");
+    assert_eq!(cards(&term, "eht_workflow"), ["done"], "{}", term.text());
+
+    term.submit("run it twice");
     term.wait_for_text("› 1. Yes");
+    assert_eq!(
+        cards(&term, "eht_workflow"),
+        ["done", "running"],
+        "{}",
+        term.text()
+    );
     term.send(ENTER);
     term.wait_for_text("The workflow has finished.");
     term.wait_idle();
     assert!(child_ran(&sandbox), "an allowed workflow did not run");
     term.shot("approval-allowed");
+    assert_eq!(
+        cards(&term, "eht_workflow"),
+        ["done", "done"],
+        "{}",
+        term.text()
+    );
+    term.quit();
+    sandbox.model.assert_done();
+}
+
+// Breaks when: two runs of one turn share a card, or a run that `batch` makes,
+// for which jcode sends no card of its own, shows none.
+fn every_workflow_run_has_one_card() {
+    three_workflow_runs(&Sandbox::new(), "workflow-cards");
+}
+
+// Breaks when: a run shows two cards because jcode asks for it before its
+// events about the call, which jcode can do at any time.
+fn a_workflow_card_is_single_when_its_request_comes_first() {
+    let mut sandbox = Sandbox::new();
+    let faults = sandbox.through_proxy();
+    faults.overtake_tool_events();
+    three_workflow_runs(&sandbox, "workflow-cards-overtaken");
+    assert_eq!(faults.overtaken(), 3, "never met");
+}
+
+// Breaks when: the one card of a run that was stopped while eht asked about it
+// does not say what eht answered jcode.
+fn a_stopped_approval_leaves_one_card_with_the_reason() {
+    const SCRIPT: &str = "export const meta = {\"name\": \"demo\", \"description\": \"Wait\"};\n\
+                          return 1;";
+    let sandbox = Sandbox::new();
+    sandbox.model.on(
+        "run it",
+        Reply::Tool("eht_workflow", json!({"script": SCRIPT})),
+    );
+    let mut term = sandbox.open(SIZE);
+    term.submit("run it");
+    term.wait_for_text("› 1. Yes");
+    // To the message box, where Esc stops the turn.
+    term.send("\t");
+    term.wait_for_text("› Message eht");
+    term.send(ESC);
+    term.wait_for_text("nterrupted");
+    term.wait_idle();
+    term.shot("approval-stopped");
+    assert_eq!(cards(&term, "eht_workflow"), ["failed"], "{}", term.text());
+    assert!(
+        term.text().contains("eht_question: cancelled"),
+        "{}",
+        term.text()
+    );
+    term.quit();
+    // No `assert_done`: whether jcode still sends the model the cancelled
+    // result before the stop reaches its turn depends on timing.
+}
+
+/// The arguments of a workflow that only returns `result`.
+fn returning(result: &str) -> Value {
+    json!({"script": format!(
+        "export const meta = {{\"name\": \"demo\", \"description\": \"Return\"}};\n\
+         return '{result}';"
+    )})
+}
+
+/// Allow the workflow that eht asks about, and wait for the question to close.
+fn allow(term: &mut Term) {
+    term.wait_for_text("› 1. Yes");
+    term.send(ENTER);
+    term.wait_for("the answered question to close", |screen| {
+        !lines(screen).iter().any(|line| line.contains("› 1. Yes"))
+    });
+}
+
+// Breaks when: the request for a second run arrives before jcode's `ToolDone`
+// of the first, and eht reports the second on the first one's card.
+fn a_second_run_keeps_its_card_when_the_first_is_late_to_finish() {
+    let mut sandbox = Sandbox::new();
+    let faults = sandbox.through_proxy();
+    faults.delay_first_tool_done();
+    sandbox.model.on(
+        "run both",
+        Reply::Tools(vec![
+            ("eht_workflow", returning("alpha")),
+            ("eht_workflow", returning("beta")),
+        ]),
+    );
+    let mut term = sandbox.open(SIZE);
+    term.submit("run both");
+    allow(&mut term);
+    // Stop the turn at the second question: only eht knows why that run failed.
+    term.wait_for_text("› 1. Yes");
+    term.send("\t");
+    term.wait_for_text("› Message eht");
+    term.send(ESC);
+    term.wait_for_text("nterrupted");
+    term.wait_idle();
+    term.shot("second-run-late-done");
+    assert_eq!(faults.delayed(), 1, "never met");
+    assert_eq!(
+        cards(&term, "eht_workflow"),
+        ["done", "failed"],
+        "{}",
+        term.text()
+    );
+    assert!(
+        term.text().contains("eht_question: cancelled"),
+        "{}",
+        term.text()
+    );
+    term.quit();
+    // No `assert_done`: see the scene about one stopped approval.
+}
+
+// Breaks when: the request for a run arrives before jcode's `ToolDone` of a
+// `batch` before it, and eht takes the run for one that `batch` makes.
+fn a_run_after_batch_keeps_one_card_when_batch_is_late_to_finish() {
+    let mut sandbox = Sandbox::new();
+    let faults = sandbox.through_proxy();
+    faults.delay_first_tool_done();
+    sandbox.model.on(
+        "run both",
+        Reply::Tools(vec![
+            (
+                "batch",
+                json!({"tool_calls": [
+                    {"tool": "eht_workflow", "parameters": returning("alpha")},
+                ]}),
+            ),
+            ("eht_workflow", returning("beta")),
+        ]),
+    );
+    sandbox.model.on("beta", Reply::Text(&["Both have run."]));
+    let mut term = sandbox.open((SIZE.0, 50));
+    term.submit("run both");
+    allow(&mut term);
+    allow(&mut term);
+    term.wait_for_text("Both have run.");
+    term.wait_idle();
+    term.shot("run-after-batch");
+    assert_eq!(faults.delayed(), 1, "never met");
+    assert_eq!(
+        cards(&term, "eht_workflow"),
+        ["done", "done"],
+        "{}",
+        term.text()
+    );
+    term.quit();
+    sandbox.model.assert_done();
+}
+
+/// Two runs that the model asks for one after the other, and a third by `batch`.
+fn three_workflow_runs(sandbox: &Sandbox, shot: &str) {
+    let script = |result: &str| {
+        format!(
+            "export const meta = {{\"name\": \"demo\", \"description\": \"Return\"}};\n\
+             return '{result}';"
+        )
+    };
+    let call = |result| Reply::Tool("eht_workflow", json!({"script": script(result)}));
+    sandbox.model.on("run three of them", call("alpha-result"));
+    sandbox.model.on("alpha-result", call("beta-result"));
+    sandbox.model.on(
+        "beta-result",
+        Reply::Tool(
+            "batch",
+            json!({"tool_calls": [
+                {"tool": "eht_workflow", "parameters": {"script": script("gamma-result")}},
+            ]}),
+        ),
+    );
+    sandbox
+        .model
+        .on("gamma-result", Reply::Text(&["All three have run."]));
+
+    let mut term = sandbox.open((SIZE.0, 50));
+    term.submit("run three of them");
+    for running in [1, 2, 3] {
+        term.wait_for_text("› 1. Yes");
+        let states = cards(&term, "eht_workflow");
+        assert_eq!(states.len(), running, "{}", term.text());
+        assert_eq!(states.last().unwrap(), "running", "{}", term.text());
+        term.send(ENTER);
+        term.wait_for("the answered question to close", |screen| {
+            !lines(screen).iter().any(|line| line.contains("› 1. Yes"))
+        });
+    }
+    term.wait_for_text("All three have run.");
+    term.wait_idle();
+    term.shot(shot);
+    assert_eq!(
+        cards(&term, "eht_workflow"),
+        ["done", "done", "done"],
+        "{}",
+        term.text()
+    );
+    assert_eq!(cards(&term, "batch"), ["done"], "{}", term.text());
     term.quit();
     sandbox.model.assert_done();
 }
@@ -289,7 +471,7 @@ fn esc_stops_the_turn() {
         },
     );
     let mut term = sandbox.open(SIZE);
-    submit(&sandbox, &mut term, "take your time");
+    term.submit("take your time");
     term.wait_for_text("Thinking about it");
     term.wait_for_text("Esc to interrupt");
     term.send(ESC);
@@ -345,7 +527,7 @@ fn fail_a_turn(sandbox: &Sandbox, term: &mut Term, status: u16, message: &str) {
             json!({"error": {"message": message, "type": "insufficient_quota"}}),
         ),
     );
-    submit(sandbox, term, "this one fails");
+    term.submit("this one fails");
     term.wait_for_text("turn stopped");
     term.wait_for_text(message);
     term.wait_footer(&["error"]);
@@ -393,9 +575,96 @@ fn model_list_opens_while_jcode_still_holds_the_session() {
     exchange(&sandbox, &mut term, "first turn", &["All is well."]);
     fail_a_turn(&sandbox, &mut term, 429, "You exceeded your current quota");
     // As many as typing /model attaches without the fix, and one more.
-    faults.refuse_attaches(3);
+    faults.refuse(Refusable::AttachSession, 3);
     model_list_opens(&mut term);
-    assert_eq!(faults.refused(), 3, "the refusals were never met");
+    assert_eq!(
+        faults.refused(Refusable::AttachSession),
+        3,
+        "the refusals were never met"
+    );
+    term.quit();
+    sandbox.model.assert_done();
+}
+
+/// How often the model was asked for `prompt` as the newest message.
+fn asked(sandbox: &Sandbox, prompt: &str) -> usize {
+    sandbox
+        .model
+        .requests()
+        .iter()
+        .filter(|request| request.last().contains(prompt))
+        .count()
+}
+
+// Breaks when: eht gives up on the tools of the next turn while jcode still
+// holds the Session, or sends that prompt twice or out of order.
+fn a_prompt_waits_while_jcode_holds_the_session() {
+    const PROMPT: &str = "the second prompt";
+    let mut sandbox = Sandbox::new();
+    let faults = sandbox.through_proxy();
+    let mut term = sandbox.open(SIZE);
+    exchange(&sandbox, &mut term, "first turn", &["All is well."]);
+    faults.refuse(Refusable::ListTools, 3);
+    sandbox.model.on(PROMPT, Reply::Text(&["Taken."]));
+    term.submit(PROMPT);
+    term.wait_for("the reply or a refusal", |screen| {
+        let text = lines(screen).join("\n");
+        text.contains("Taken.") || text.contains(BUSY)
+    });
+    assert!(!term.text().contains(BUSY), "{}", term.text());
+    term.wait_idle();
+    assert_eq!(faults.refused(Refusable::ListTools), 3, "never met");
+    assert_eq!(asked(&sandbox, PROMPT), 1);
+    let screen = term.text();
+    let first = screen.find("› first turn").expect("the first prompt");
+    assert!(first < screen.find(PROMPT).expect("the second"), "{screen}");
+    term.shot("prompt-held");
+    term.quit();
+    sandbox.model.assert_done();
+}
+
+// Breaks when: a Session that stays busy is not reported, its prompt is sent
+// all the same, or the draft is lost. jcode refuses `configure_tools` only
+// while a turn runs, so that refusal is not asked again at all.
+fn a_session_that_stays_busy_is_still_reported() {
+    for request in [Refusable::ConfigureTools, Refusable::ListTools] {
+        let mut sandbox = Sandbox::new();
+        let faults = sandbox.through_proxy();
+        let mut term = sandbox.open(SIZE);
+        exchange(&sandbox, &mut term, "first turn", &["All is well."]);
+        faults.refuse(request, usize::MAX);
+        term.submit("never taken");
+        term.wait_for_text("✗ internal: Session is busy");
+        term.wait_for_text("› never taken");
+        term.wait_idle();
+        assert_eq!(asked(&sandbox, "never taken"), 0);
+        if request == Refusable::ConfigureTools {
+            assert_eq!(faults.refused(request), 1, "asked again");
+        }
+        // Ctrl-C clears the draft, so that Ctrl-D quits.
+        term.send("\x03");
+        term.wait_for_text("› Message eht");
+        term.quit();
+        sandbox.model.assert_done();
+    }
+}
+
+// Breaks when: /mcp shows jcode's refusal although jcode holds the Session only
+// for a moment.
+fn mcp_opens_while_jcode_holds_the_session() {
+    let mut sandbox = Sandbox::new();
+    configure_demo_server(&sandbox);
+    let faults = sandbox.through_proxy();
+    let mut term = sandbox.open(SIZE);
+    exchange(&sandbox, &mut term, "first turn", &["Ready."]);
+    faults.refuse(Refusable::AttachBusySession, 3);
+    faults.refuse(Refusable::ListTools, 3);
+    open_mcp(&mut term);
+    assert_eq!(faults.refused(Refusable::AttachBusySession), 3, "never met");
+    assert_eq!(faults.refused(Refusable::ListTools), 3, "never met");
+    term.shot("mcp-held");
+    term.send(ESC);
+    term.wait_for("the list to close", |screen| list_rows(screen).is_empty());
     term.quit();
     sandbox.model.assert_done();
 }
@@ -433,16 +702,20 @@ fn continue_restores_the_conversation() {
     sandbox.model.assert_done();
 }
 
-// Breaks when: /mcp does not list a configured server, or cannot connect to it.
-fn mcp_screen_lists_and_tests_a_server() {
-    let sandbox = Sandbox::new();
+fn configure_demo_server(sandbox: &Sandbox) {
     let server = std::env::current_exe().expect("test binary");
     sandbox.write(
         "home/.jcode/mcp.json",
         &json!({"mcpServers": {"demo": {"command": server, "args": [mcp::FLAG]}}}).to_string(),
     );
+}
+
+// Breaks when: /mcp does not list a configured server, or cannot connect to it.
+fn mcp_screen_lists_and_tests_a_server() {
+    let sandbox = Sandbox::new();
+    configure_demo_server(&sandbox);
     let mut term = sandbox.open(SIZE);
-    // A turn first: on a Session without a prompt, jcode is far more often busy.
+    // A turn first, so that the Session is one with a history.
     exchange(&sandbox, &mut term, "first turn", &["Ready."]);
     open_mcp(&mut term);
     term.shot("mcp-list");
@@ -484,7 +757,7 @@ fn a_finished_background_command_wakes_the_model() {
     );
 
     let mut term = sandbox.open(SIZE);
-    submit(&sandbox, &mut term, "build in the background");
+    term.submit("build in the background");
     term.wait_for_text("The build is running.");
     term.wait_idle();
     assert!(!term.text().contains("woken by jcode"));
@@ -521,18 +794,30 @@ fn narrow_and_wide_terminals() {
     let sandbox = Sandbox::new();
     sandbox.model.on("wrap this", Reply::Text(&[REPLY]));
     let mut term = sandbox.open((46, 20));
-    submit(&sandbox, &mut term, "wrap this");
+    term.submit("wrap this");
     term.wait_for("the whole reply, wrapped", |screen| {
         unwrapped(screen).contains(REPLY)
     });
     term.wait_footer(&["inter", "? help"]);
     term.shot("narrow");
+    let heading = |term: &Term| term.with_screen(|screen| lines(screen)[1].clone());
+    assert_eq!(
+        heading(&term),
+        format!("{} · default effort    /help commands", MODELS[0])
+    );
     term.resize(160, 40);
     term.wait_for("the reply on one wide line", |screen| {
         lines(screen).iter().any(|line| line.contains(REPLY))
     });
     term.wait_footer(&["interactive", "? help"]);
     term.shot("wide");
+    assert_eq!(
+        heading(&term),
+        format!(
+            "{} · default effort    /help commands · eht --continue resumes",
+            MODELS[0]
+        )
+    );
     term.quit();
     sandbox.model.assert_done();
 }

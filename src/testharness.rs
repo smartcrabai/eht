@@ -884,6 +884,13 @@ impl FakeHarness {
                                         let script = "export const meta = {\"name\":\"t\"}\nconst r = await agent('child task inside workflow');\nreturn r;";
                                         let tool_input = json!({"script": script});
                                         for event in [
+                                            // jcode announces the model's call
+                                            // before it asks for it to be run.
+                                            ApiEvent::ToolStart {
+                                                session_id: session_id.clone(),
+                                                call_id: "toolu-wf-1".to_string(),
+                                                name: "eht_workflow".to_string(),
+                                            },
                                             ApiEvent::ToolCall {
                                                 session_id: session_id.clone(),
                                                 call_id: "wf-call-1".to_string(),

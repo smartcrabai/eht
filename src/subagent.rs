@@ -301,7 +301,7 @@ fn block_tools(client: &JcodeClient, child_ref: &str, of_loop: bool) -> Result<(
             },
         )
         .map_err(failed)?;
-    let listed = client.list_tools(child_ref).map_err(failed)?;
+    let listed = crate::app::held::list_tools(client, child_ref).map_err(failed)?;
     match listed.iter().find(|t| blocked.contains(&t.name.as_str())) {
         Some(tool) => Err(format!(
             "the jcode harness left the blocked tool {} enabled",

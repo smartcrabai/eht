@@ -12,6 +12,7 @@
 
 mod advisor;
 mod fallback;
+pub(crate) mod held;
 mod history;
 mod monitor;
 mod permission;
@@ -67,6 +68,11 @@ const CANCEL_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 /// How long quitting waits for the daemon to be asked to stop the turns.
 const QUIT_CANCEL_TIMEOUT: Duration = Duration::from_secs(2);
 const QUESTION_CONTINUATION_TIMEOUT: Duration = Duration::from_secs(110);
+
+/// How long a custom tool waits for jcode's events about its call, which the
+/// request to run it can overtake. They are already on their way, so the limit
+/// is met only when jcode sends none.
+const CARD_WAIT: Duration = Duration::from_secs(1);
 
 /// Name of the workflow tool.
 const EHT_WORKFLOW_TOOL: &str = "eht_workflow";
@@ -2382,9 +2388,12 @@ impl Inner {
         input: Value,
         hooks: &config::HooksConfig,
         cwd: &std::path::Path,
+        // The card jcode's events gave this call, which eht's result then
+        // updates. Without one eht's card goes under the request's own id.
+        card: Option<String>,
     ) -> Result<()> {
         let started_at = Instant::now();
-        let mut block = ToolBlock::new(call_id.into(), name.into());
+        let mut block = ToolBlock::new(card.unwrap_or_else(|| call_id.into()), name.into());
         block.set_custom_input(&input);
         self.emit_tool(expected_session, &block);
         let span = tracing::info_span!(
@@ -2500,6 +2509,8 @@ impl Inner {
         let mut settled = false;
         let mut emitted_user_output = false;
         let mut accumulator = TurnAccumulator::default();
+        // Custom tool calls to run, with the time jcode asked.
+        let mut calls: VecDeque<(String, String, String, Value, Instant)> = VecDeque::new();
         while let Some(events) = feed.as_ref() {
             if !self.is_current_turn(session_id, turn) {
                 break;
@@ -2512,6 +2523,40 @@ impl Inner {
                     "jcode did not stop the Session before the cancellation deadline",
                 );
                 break;
+            }
+            // A call runs once it is known whether jcode shows it: eht reads
+            // no events while the tool runs, which can wait for the person.
+            if let Some((_, _, name, _, asked)) = calls.front()
+                && let Some(card) = accumulator
+                    .claim_custom_call(name)
+                    .or_else(|| (Instant::elapsed(asked) >= CARD_WAIT).then_some(None))
+                && let Some((tool_session, call_id, name, input, _)) = calls.pop_front()
+            {
+                if let Err(error) = self.execute_custom_tool(
+                    client,
+                    native_ref,
+                    tools,
+                    &tool_session,
+                    &call_id,
+                    &name,
+                    input,
+                    &config.hooks,
+                    hook_cwd,
+                    card,
+                ) {
+                    if control.is_cancelled() {
+                        tracing::debug!(%error, "ignoring custom tool failure during cancellation");
+                        continue;
+                    }
+                    settled = self.fail_turn(
+                        session_id,
+                        turn,
+                        native_ref,
+                        &format!("could not return the custom tool result: {error}"),
+                    );
+                    break;
+                }
+                continue;
             }
             let event = early_events
                 .pop_front()
@@ -2586,31 +2631,7 @@ impl Inner {
                     call_id,
                     name,
                     input,
-                } => {
-                    if let Err(error) = self.execute_custom_tool(
-                        client,
-                        native_ref,
-                        tools,
-                        &tool_session,
-                        &call_id,
-                        &name,
-                        input,
-                        &config.hooks,
-                        hook_cwd,
-                    ) {
-                        if control.is_cancelled() {
-                            tracing::debug!(%error, "ignoring custom tool failure during cancellation");
-                            continue;
-                        }
-                        settled = self.fail_turn(
-                            session_id,
-                            turn,
-                            native_ref,
-                            &format!("could not return the custom tool result: {error}"),
-                        );
-                        break;
-                    }
-                }
+                } => calls.push_back((tool_session, call_id, name, input, Instant::now())),
                 StreamChunk::Tool(tool) => self.emit_tool(native_ref, &tool),
                 StreamChunk::Usage(usage) => self
                     .sink
@@ -3730,7 +3751,7 @@ impl EhtApp {
             .supports("mcp_ready")
             .then(|| await_mcp_ready(&events, &session.native_ref))
             .flatten();
-        let tools = client.list_tools(&session.native_ref)?;
+        let tools = held::list_tools(&client, &session.native_ref)?;
         Ok(mcp::Runtime {
             failed,
             tools: tools.into_iter().map(|tool| tool.name).collect(),
@@ -4031,7 +4052,7 @@ fn configure_session_tools(
         .collect::<Result<Vec<_>>>()?;
 
     let (enabled, disabled) = if plan_mode {
-        let available = client.list_tools(native_ref)?;
+        let available = held::list_tools(client, native_ref)?;
         let mut names: Vec<String> = available
             .iter()
             .filter(|tool| SDK_MINIMAL_TOOLS.contains(&tool.name.as_str()))
@@ -4060,7 +4081,7 @@ fn configure_session_tools(
             custom,
         },
     )?;
-    let effective = client.list_tools(native_ref)?;
+    let effective = held::list_tools(client, native_ref)?;
     let names: Vec<&str> = effective.iter().map(|tool| tool.name.as_str()).collect();
     if let Some(tool) = tools
         .iter()
@@ -4145,12 +4166,23 @@ fn put_effort(
 }
 
 /// Run `attach` until jcode has freed the runtime of the connection before.
+///
+/// jcode 1.11.7 refuses in two ways until then. The second comes when it cannot
+/// lock the Session's agent to read its working directory, and says so although
+/// the Session is there. A Session that cannot be loaded is refused in other
+/// words, which are not asked again.
 fn after_release(mut attach: impl FnMut() -> Result<()>) -> Result<()> {
+    const NOT_YET: [&str; 2] = [
+        "still has a runtime owner",
+        "or session has no working directory",
+    ];
     let deadline = Instant::now() + ATTACH_LINGER;
     loop {
         match attach() {
             Err(error)
-                if format!("{error:#}").contains("still has a runtime owner")
+                if NOT_YET
+                    .iter()
+                    .any(|refusal| format!("{error:#}").contains(refusal))
                     && Instant::now() < deadline =>
             {
                 std::thread::sleep(Duration::from_millis(50));

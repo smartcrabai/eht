@@ -36,10 +36,40 @@ scenes![
     quitting_restores_the_terminal,
 ];
 
+/// Send a prompt and wait until the model has it.
+///
+/// A turn that is over on screen can still be open in jcode, which then refuses
+/// the tools eht sets up for the next one with "Session is busy". eht shows that
+/// and puts the draft back, so the scene does what a user would: presses Enter
+/// again. Only a new refusal with that message does this.
+fn submit(sandbox: &Sandbox, term: &mut Term, prompt: &str) {
+    const REFUSED: &str = "✗ internal: Session is busy";
+    let taken = || {
+        sandbox
+            .model
+            .requests()
+            .iter()
+            .any(|request| request.messages.iter().any(|sent| sent.contains(prompt)))
+    };
+    let mut refusals = term.text().matches(REFUSED).count();
+    term.submit(prompt);
+    poll_until("the model has the prompt", || {
+        if taken() {
+            return true;
+        }
+        let seen = term.text().matches(REFUSED).count();
+        if seen > refusals && term.text().contains(&format!("› {prompt}")) {
+            refusals = seen;
+            term.send(ENTER);
+        }
+        false
+    });
+}
+
 /// One exchange: what proves that a Session works.
 fn exchange(sandbox: &Sandbox, term: &mut Term, prompt: &'static str, reply: &'static [&str]) {
     sandbox.model.on(prompt, Reply::Text(reply));
-    term.submit(prompt);
+    submit(sandbox, term, prompt);
     term.wait_for_text(reply.last().expect("a reply").trim());
     term.wait_idle();
 }
@@ -110,7 +140,7 @@ fn nothing_reaches_outside() {
         .model
         .on("probe.sh: ", Reply::Text(&["There is no way out."]));
     let mut term = sandbox.open(SIZE);
-    term.submit("try the outside");
+    submit(&sandbox, &mut term, "try the outside");
     term.wait_for_text("There is no way out.");
     let requests = sandbox.model.requests();
     let result = requests.last().expect("a tool result").last();
@@ -177,7 +207,7 @@ fn a_reply_streams_into_the_transcript() {
         },
     );
     let mut term = sandbox.open(SIZE);
-    term.submit("say hello");
+    submit(&sandbox, &mut term, "say hello");
     term.wait_for_text("The first half is here,");
     term.wait_for_text("Esc to interrupt");
     assert!(!term.text().contains("second half"), "{}", term.text());
@@ -216,7 +246,7 @@ fn a_workflow_runs_only_when_allowed() {
     );
 
     let mut term = sandbox.open(SIZE);
-    term.submit("run it once");
+    submit(&sandbox, &mut term, "run it once");
     term.wait_for_text("Run workflow 'demo' (Say hi once)?");
     term.wait_for_text("› 1. Yes");
     term.shot("approval-asked");
@@ -235,7 +265,7 @@ fn a_workflow_runs_only_when_allowed() {
     assert!(!child_ran(&sandbox), "a refused workflow ran");
     term.shot("approval-denied");
 
-    term.submit("run it twice");
+    submit(&sandbox, &mut term, "run it twice");
     term.wait_for_text("› 1. Yes");
     term.send(ENTER);
     term.wait_for_text("The workflow has finished.");
@@ -259,7 +289,7 @@ fn esc_stops_the_turn() {
         },
     );
     let mut term = sandbox.open(SIZE);
-    term.submit("take your time");
+    submit(&sandbox, &mut term, "take your time");
     term.wait_for_text("Thinking about it");
     term.wait_for_text("Esc to interrupt");
     term.send(ESC);
@@ -315,7 +345,7 @@ fn fail_a_turn(sandbox: &Sandbox, term: &mut Term, status: u16, message: &str) {
             json!({"error": {"message": message, "type": "insufficient_quota"}}),
         ),
     );
-    term.submit("this one fails");
+    submit(sandbox, term, "this one fails");
     term.wait_for_text("turn stopped");
     term.wait_for_text(message);
     term.wait_footer(&["error"]);
@@ -454,7 +484,7 @@ fn a_finished_background_command_wakes_the_model() {
     );
 
     let mut term = sandbox.open(SIZE);
-    term.submit("build in the background");
+    submit(&sandbox, &mut term, "build in the background");
     term.wait_for_text("The build is running.");
     term.wait_idle();
     assert!(!term.text().contains("woken by jcode"));
@@ -491,7 +521,7 @@ fn narrow_and_wide_terminals() {
     let sandbox = Sandbox::new();
     sandbox.model.on("wrap this", Reply::Text(&[REPLY]));
     let mut term = sandbox.open((46, 20));
-    term.submit("wrap this");
+    submit(&sandbox, &mut term, "wrap this");
     term.wait_for("the whole reply, wrapped", |screen| {
         unwrapped(screen).contains(REPLY)
     });

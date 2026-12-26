@@ -749,6 +749,7 @@ cargo run -- [workspace]
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+scripts/e2e.sh   # end-to-end, without network (AGENTS.md)
 ```
 
 `tests/formal/workflow.qnt`, `tests/formal/tui_session.qnt`,

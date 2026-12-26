@@ -109,6 +109,20 @@ libc = "0.2"
 [dev-dependencies]
 quint-connect = "0.1.2"
 
+# The end-to-end tests (tests/e2e, AGENTS.md).
+[target.'cfg(unix)'.dev-dependencies]
+libtest-mimic = "0.8"
+png = "0.18"
+portable-pty = "0.9"
+swash = "0.2"
+vt100 = "0.18"
+
+# It runs itself inside a network sandbox before any test, so it has its own main.
+[[test]]
+name = "e2e"
+path = "tests/e2e/main.rs"
+harness = false
+
 [profile.release]
 codegen-units = 1
 lto = true

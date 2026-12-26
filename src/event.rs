@@ -369,6 +369,23 @@ impl TurnAccumulator {
         }
     }
 
+    /// How jcode's events so far show the call of the custom tool `name` that
+    /// it asks `eht` to run: `Some(true)` with a card of its own, `Some(false)`
+    /// with none, and `None` when they do not show the call yet.
+    ///
+    /// Those events carry the model's call id, not the one of the request to
+    /// run the tool, and jcode can send the request ahead of them. jcode runs
+    /// the model's calls one at a time in their order, so the one it runs is
+    /// the oldest unfinished one. `batch` sends no events about the calls it
+    /// makes.
+    pub(crate) fn custom_call_card(&self, name: &str) -> Option<bool> {
+        let running = self.tools.values().min_by_key(|tool| tool.started)?;
+        match running.name.as_str() {
+            "batch" => Some(false),
+            running => (running == name).then_some(true),
+        }
+    }
+
     fn tool(&mut self, call_id: String, name: String) -> &mut ToolBlock {
         let tool = self
             .tools

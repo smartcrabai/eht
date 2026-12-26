@@ -27,6 +27,8 @@ scenes![
     a_folder_is_trusted_before_anything_starts,
     a_reply_streams_into_the_transcript,
     a_workflow_runs_only_when_allowed,
+    every_workflow_run_has_one_card,
+    a_workflow_card_is_single_when_its_request_comes_first,
     esc_stops_the_turn,
     model_list_filters_and_selects,
     model_list_opens_after_a_failed_turn,
@@ -182,7 +184,18 @@ fn a_reply_streams_into_the_transcript() {
     sandbox.model.assert_done();
 }
 
-// Breaks when: a workflow runs without approval, or a refusal or approval is lost.
+/// The states of the tool cards of `name` on the screen, one entry per card.
+fn cards(term: &Term, name: &str) -> Vec<String> {
+    let title = format!("● {name} · ");
+    term.text()
+        .lines()
+        .filter_map(|line| line.strip_prefix(&title))
+        .map(|state| state.split(' ').next().unwrap_or_default().to_string())
+        .collect()
+}
+
+// Breaks when: a workflow runs without approval, a refusal or approval is lost,
+// or one run shows as two cards.
 //
 // jcode's API bridge never sends a permission request, so its built-in tools run
 // unasked; what eht itself asks about is what is tested here.
@@ -210,6 +223,7 @@ fn a_workflow_runs_only_when_allowed() {
     term.wait_for_text("Run workflow 'demo' (Say hi once)?");
     term.wait_for_text("› 1. Yes");
     term.shot("approval-asked");
+    assert_eq!(cards(&term, "eht_workflow"), ["running"], "{}", term.text());
     for row in ["› 2.", "› 3.", "› 4. No"] {
         term.send(DOWN);
         term.wait_for_text(row);
@@ -225,13 +239,93 @@ fn a_workflow_runs_only_when_allowed() {
     assert!(!child_ran(&sandbox), "a refused workflow ran");
     term.shot("approval-denied");
 
+    assert_eq!(cards(&term, "eht_workflow"), ["done"], "{}", term.text());
+
     term.submit("run it twice");
     term.wait_for_text("› 1. Yes");
+    assert_eq!(
+        cards(&term, "eht_workflow"),
+        ["done", "running"],
+        "{}",
+        term.text()
+    );
     term.send(ENTER);
     term.wait_for_text("The workflow has finished.");
     term.wait_idle();
     assert!(child_ran(&sandbox), "an allowed workflow did not run");
     term.shot("approval-allowed");
+    assert_eq!(
+        cards(&term, "eht_workflow"),
+        ["done", "done"],
+        "{}",
+        term.text()
+    );
+    term.quit();
+    sandbox.model.assert_done();
+}
+
+// Breaks when: two runs of one turn share a card, or a run that `batch` makes,
+// for which jcode sends no card of its own, shows none.
+fn every_workflow_run_has_one_card() {
+    three_workflow_runs(&Sandbox::new(), "workflow-cards");
+}
+
+// Breaks when: a run shows two cards because jcode asks for it before its
+// events about the call, which jcode can do at any time.
+fn a_workflow_card_is_single_when_its_request_comes_first() {
+    let mut sandbox = Sandbox::new();
+    let faults = sandbox.through_proxy();
+    faults.overtake_tool_events();
+    three_workflow_runs(&sandbox, "workflow-cards-overtaken");
+    assert_eq!(faults.overtaken(), 3, "never met");
+}
+
+/// Two runs that the model asks for one after the other, and a third by `batch`.
+fn three_workflow_runs(sandbox: &Sandbox, shot: &str) {
+    let script = |result: &str| {
+        format!(
+            "export const meta = {{\"name\": \"demo\", \"description\": \"Return\"}};\n\
+             return '{result}';"
+        )
+    };
+    let call = |result| Reply::Tool("eht_workflow", json!({"script": script(result)}));
+    sandbox.model.on("run three of them", call("alpha-result"));
+    sandbox.model.on("alpha-result", call("beta-result"));
+    sandbox.model.on(
+        "beta-result",
+        Reply::Tool(
+            "batch",
+            json!({"tool_calls": [
+                {"tool": "eht_workflow", "parameters": {"script": script("gamma-result")}},
+            ]}),
+        ),
+    );
+    sandbox
+        .model
+        .on("gamma-result", Reply::Text(&["All three have run."]));
+
+    let mut term = sandbox.open((SIZE.0, 50));
+    term.submit("run three of them");
+    for running in [1, 2, 3] {
+        term.wait_for_text("› 1. Yes");
+        let states = cards(&term, "eht_workflow");
+        assert_eq!(states.len(), running, "{}", term.text());
+        assert_eq!(states.last().unwrap(), "running", "{}", term.text());
+        term.send(ENTER);
+        term.wait_for("the answered question to close", |screen| {
+            !lines(screen).iter().any(|line| line.contains("› 1. Yes"))
+        });
+    }
+    term.wait_for_text("All three have run.");
+    term.wait_idle();
+    term.shot(shot);
+    assert_eq!(
+        cards(&term, "eht_workflow"),
+        ["done", "done", "done"],
+        "{}",
+        term.text()
+    );
+    assert_eq!(cards(&term, "batch"), ["done"], "{}", term.text());
     term.quit();
     sandbox.model.assert_done();
 }

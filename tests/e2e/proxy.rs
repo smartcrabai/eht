@@ -1,5 +1,6 @@
 //! A pass-through between `eht` and the real `jcode api-bridge` that can make
-//! jcode late in freeing a Session.
+//! jcode late in freeing a Session, or send a request to run a tool ahead of
+//! the events about the call.
 //!
 //! jcode frees a Session only a moment after `eht` is done with it: the runtime
 //! of a failed turn once its connection closed (it refuses an attach that comes
@@ -8,11 +9,16 @@
 //! `configure_tools` with "Session is busy"). Against a real daemon those
 //! moments are too short to hit on purpose, so the scenes about them inject the
 //! refusal here, with jcode's own words. Every other frame is jcode's.
+//!
+//! jcode relays a turn's events through a task of their own, and sends a request
+//! to run a custom tool directly, so either can arrive first. The scene about
+//! that holds the events back until the request has passed.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use jcode_sdk::api::{ApiEvent, ApiRequest, ClientFrame, ErrorCode, ServerFrame};
@@ -33,11 +39,15 @@ struct Counts {
 }
 
 #[derive(Clone, Default)]
-pub struct Faults(Arc<Mutex<HashMap<Refusable, Counts>>>);
+pub struct Faults {
+    refusals: Arc<Mutex<HashMap<Refusable, Counts>>>,
+    overtake: Arc<AtomicBool>,
+    overtaken: Arc<AtomicUsize>,
+}
 
 impl Faults {
     fn counts(&self) -> MutexGuard<'_, HashMap<Refusable, Counts>> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.refusals.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Refuse the next `count` requests of this kind.
@@ -49,6 +59,17 @@ impl Faults {
         self.counts()
             .get(&request)
             .map_or(0, |counts| counts.refused)
+    }
+
+    /// Let every request to run a tool arrive before jcode's events about the
+    /// call, as jcode, which sends the two by separate tasks, can do.
+    pub fn overtake_tool_events(&self) {
+        self.overtake.store(true, Ordering::SeqCst);
+    }
+
+    /// Requests that arrived before events about their call.
+    pub fn overtaken(&self) -> usize {
+        self.overtaken.load(Ordering::SeqCst)
     }
 
     fn take(&self, request: Refusable) -> bool {
@@ -110,6 +131,7 @@ fn forward(client: UnixStream, server: UnixStream, faults: Faults) {
     else {
         return;
     };
+    let overtaking = faults.clone();
     // Both directions write to the client: one frame at a time.
     let client_writer = Arc::new(Mutex::new(client_writer));
     let replies = Arc::clone(&client_writer);
@@ -138,7 +160,28 @@ fn forward(client: UnixStream, server: UnixStream, faults: Faults) {
     std::thread::spawn(move || {
         let mut reader = BufReader::new(server);
         let mut line = String::new();
+        // Events about a call, kept back until its request has passed.
+        let mut held = String::new();
         while reader.read_line(&mut line).is_ok_and(|read| read > 0) {
+            if overtaking.overtake.load(Ordering::SeqCst) {
+                match serde_json::from_str::<ServerFrame>(&line).map(|frame| frame.event) {
+                    Ok(
+                        ApiEvent::ToolStart { .. }
+                        | ApiEvent::ToolInputDelta { .. }
+                        | ApiEvent::ToolExec { .. },
+                    ) => {
+                        held.push_str(&line);
+                        line.clear();
+                        continue;
+                    }
+                    Ok(ApiEvent::ToolCall { .. }) if !held.is_empty() => {
+                        overtaking.overtaken.fetch_add(1, Ordering::SeqCst);
+                        line.push_str(&held);
+                        held.clear();
+                    }
+                    _ => {}
+                }
+            }
             let mut out = client_writer.lock().unwrap_or_else(PoisonError::into_inner);
             if out.write_all(line.as_bytes()).is_err() {
                 break;

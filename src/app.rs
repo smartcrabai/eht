@@ -70,6 +70,10 @@ const QUIT_CANCEL_TIMEOUT: Duration = Duration::from_secs(2);
 const QUESTION_CONTINUATION_TIMEOUT: Duration = Duration::from_secs(110);
 
 /// Name of the workflow tool.
+/// How long a custom tool waits for jcode's events about its call, which the
+/// request to run it can overtake. They are already on their way, so the limit
+/// is met only when jcode sends none.
+const CARD_WAIT: Duration = Duration::from_secs(1);
 const EHT_WORKFLOW_TOOL: &str = "eht_workflow";
 
 /// How long `/mcp` waits for jcode to settle its MCP servers.
@@ -2383,11 +2387,15 @@ impl Inner {
         input: Value,
         hooks: &config::HooksConfig,
         cwd: &std::path::Path,
+        // jcode's events already show this call, so eht adds no card.
+        shown: bool,
     ) -> Result<()> {
         let started_at = Instant::now();
         let mut block = ToolBlock::new(call_id.into(), name.into());
         block.set_custom_input(&input);
-        self.emit_tool(expected_session, &block);
+        if !shown {
+            self.emit_tool(expected_session, &block);
+        }
         let span = tracing::info_span!(
             "jcode.sdk.tool_call",
             session_ref = %session_id,
@@ -2466,7 +2474,9 @@ impl Inner {
         };
         block.append_output(&output);
         block.finish(error.as_deref());
-        self.emit_tool(expected_session, &block);
+        if !shown {
+            self.emit_tool(expected_session, &block);
+        }
         client.submit_tool_result(session_id, call_id, &output, error)?;
         Ok(())
     }
@@ -2501,6 +2511,8 @@ impl Inner {
         let mut settled = false;
         let mut emitted_user_output = false;
         let mut accumulator = TurnAccumulator::default();
+        // Custom tool calls to run, with the time jcode asked.
+        let mut calls: VecDeque<(String, String, String, Value, Instant)> = VecDeque::new();
         while let Some(events) = feed.as_ref() {
             if !self.is_current_turn(session_id, turn) {
                 break;
@@ -2513,6 +2525,40 @@ impl Inner {
                     "jcode did not stop the Session before the cancellation deadline",
                 );
                 break;
+            }
+            // A call runs once it is known whether jcode shows it: eht reads
+            // no events while the tool runs, which can wait for the person.
+            if let Some((_, _, name, _, asked)) = calls.front()
+                && let Some(shown) = accumulator
+                    .custom_call_card(name)
+                    .or_else(|| (Instant::elapsed(asked) >= CARD_WAIT).then_some(false))
+                && let Some((tool_session, call_id, name, input, _)) = calls.pop_front()
+            {
+                if let Err(error) = self.execute_custom_tool(
+                    client,
+                    native_ref,
+                    tools,
+                    &tool_session,
+                    &call_id,
+                    &name,
+                    input,
+                    &config.hooks,
+                    hook_cwd,
+                    shown,
+                ) {
+                    if control.is_cancelled() {
+                        tracing::debug!(%error, "ignoring custom tool failure during cancellation");
+                        continue;
+                    }
+                    settled = self.fail_turn(
+                        session_id,
+                        turn,
+                        native_ref,
+                        &format!("could not return the custom tool result: {error}"),
+                    );
+                    break;
+                }
+                continue;
             }
             let event = early_events
                 .pop_front()
@@ -2587,31 +2633,7 @@ impl Inner {
                     call_id,
                     name,
                     input,
-                } => {
-                    if let Err(error) = self.execute_custom_tool(
-                        client,
-                        native_ref,
-                        tools,
-                        &tool_session,
-                        &call_id,
-                        &name,
-                        input,
-                        &config.hooks,
-                        hook_cwd,
-                    ) {
-                        if control.is_cancelled() {
-                            tracing::debug!(%error, "ignoring custom tool failure during cancellation");
-                            continue;
-                        }
-                        settled = self.fail_turn(
-                            session_id,
-                            turn,
-                            native_ref,
-                            &format!("could not return the custom tool result: {error}"),
-                        );
-                        break;
-                    }
-                }
+                } => calls.push_back((tool_session, call_id, name, input, Instant::now())),
                 StreamChunk::Tool(tool) => self.emit_tool(native_ref, &tool),
                 StreamChunk::Usage(usage) => self
                     .sink

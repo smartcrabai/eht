@@ -69,11 +69,12 @@ const CANCEL_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
 const QUIT_CANCEL_TIMEOUT: Duration = Duration::from_secs(2);
 const QUESTION_CONTINUATION_TIMEOUT: Duration = Duration::from_secs(110);
 
-/// Name of the workflow tool.
 /// How long a custom tool waits for jcode's events about its call, which the
 /// request to run it can overtake. They are already on their way, so the limit
 /// is met only when jcode sends none.
 const CARD_WAIT: Duration = Duration::from_secs(1);
+
+/// Name of the workflow tool.
 const EHT_WORKFLOW_TOOL: &str = "eht_workflow";
 
 /// How long `/mcp` waits for jcode to settle its MCP servers.

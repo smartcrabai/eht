@@ -1,11 +1,13 @@
 //! The scenes. Each says in one line what would break it.
 
+use std::time::Instant;
+
 use libtest_mimic::Trial;
 use serde_json::json;
 
 use crate::model::{Gate, MODELS, Reply};
 use crate::sandbox::Sandbox;
-use crate::term::{CTRL_D, DOWN, ENTER, ESC, Term, lines, poll_until};
+use crate::term::{CTRL_D, DEADLINE, DOWN, ENTER, ESC, Term, lines, poll_until};
 use crate::{guard, mcp};
 
 const SIZE: (u16, u16) = (100, 30);
@@ -47,6 +49,33 @@ fn open_list(term: &mut Term, command: &str) {
     term.send(command);
     term.wait_for_text(&format!("› {command}"));
     term.send(ENTER);
+}
+
+/// Open `/mcp` and wait for jcode's answer about the tools.
+///
+/// jcode refuses to list tools, with "Session is busy", while anything else
+/// holds the Session: the end of a turn, or the skill list that typing `/`
+/// asks for. eht shows that refusal and has no key that asks again, so the
+/// scene does what a user would: closes the list and opens it again. Only
+/// that message does this.
+fn open_mcp(term: &mut Term) {
+    const BUSY: &str = "Session is busy";
+    let deadline = Instant::now() + DEADLINE;
+    loop {
+        open_list(term, "/mcp");
+        term.wait_for("jcode's answer about the server", |screen| {
+            lines(screen).iter().any(|line| line.contains(BUSY))
+                || list_rows(screen)
+                    .iter()
+                    .any(|row| row.contains("demo") && row.contains("connected · 1 tool"))
+        });
+        if !term.text().contains(BUSY) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "jcode stayed busy");
+        term.send(ESC);
+        term.wait_for("the list closed", |screen| list_rows(screen).is_empty());
+    }
 }
 
 /// The rows of the list that is open below the transcript.
@@ -383,15 +412,9 @@ fn mcp_screen_lists_and_tests_a_server() {
         &json!({"mcpServers": {"demo": {"command": server, "args": [mcp::FLAG]}}}).to_string(),
     );
     let mut term = sandbox.open(SIZE);
-    // A turn first: right after startup jcode can answer `/mcp` with "Session
-    // is busy" while it is still connecting the server.
+    // A turn first: on a Session without a prompt, jcode is far more often busy.
     exchange(&sandbox, &mut term, "first turn", &["Ready."]);
-    open_list(&mut term, "/mcp");
-    term.wait_for("the server, connected", |screen| {
-        list_rows(screen)
-            .iter()
-            .any(|row| row.contains("demo") && row.contains("connected · 1 tool"))
-    });
+    open_mcp(&mut term);
     term.shot("mcp-list");
     term.send(ENTER);
     term.wait_for_text("test · connect once and list its tools");

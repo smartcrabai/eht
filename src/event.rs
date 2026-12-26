@@ -369,20 +369,25 @@ impl TurnAccumulator {
         }
     }
 
-    /// How jcode's events so far show the call of the custom tool `name` that
-    /// it asks `eht` to run: `Some(true)` with a card of its own, `Some(false)`
-    /// with none, and `None` when they do not show the call yet.
+    /// The card that jcode's events so far give the call of the custom tool
+    /// `name` that it asks `eht` to run: `Some(Some(id))` for a card under that
+    /// id, `Some(None)` when they give it none, and `None` when they do not
+    /// show the call yet.
     ///
     /// Those events carry the model's call id, not the one of the request to
     /// run the tool, and jcode can send the request ahead of them. jcode runs
     /// the model's calls one at a time in their order, so the one it runs is
     /// the oldest unfinished one. `batch` sends no events about the calls it
     /// makes.
-    pub(crate) fn custom_call_card(&self, name: &str) -> Option<bool> {
+    #[expect(
+        clippy::option_option,
+        reason = "not shown yet and shown without a card are different answers"
+    )]
+    pub(crate) fn custom_call_card(&self, name: &str) -> Option<Option<String>> {
         let running = self.tools.values().min_by_key(|tool| tool.started)?;
         match running.name.as_str() {
-            "batch" => Some(false),
-            running => (running == name).then_some(true),
+            "batch" => Some(None),
+            running_name => (running_name == name).then(|| Some(running.call_id.clone())),
         }
     }
 

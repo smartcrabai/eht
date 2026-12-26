@@ -2387,15 +2387,14 @@ impl Inner {
         input: Value,
         hooks: &config::HooksConfig,
         cwd: &std::path::Path,
-        // jcode's events already show this call, so eht adds no card.
-        shown: bool,
+        // The card jcode's events gave this call, which eht's result then
+        // updates. Without one eht's card goes under the request's own id.
+        card: Option<String>,
     ) -> Result<()> {
         let started_at = Instant::now();
-        let mut block = ToolBlock::new(call_id.into(), name.into());
+        let mut block = ToolBlock::new(card.unwrap_or_else(|| call_id.into()), name.into());
         block.set_custom_input(&input);
-        if !shown {
-            self.emit_tool(expected_session, &block);
-        }
+        self.emit_tool(expected_session, &block);
         let span = tracing::info_span!(
             "jcode.sdk.tool_call",
             session_ref = %session_id,
@@ -2474,9 +2473,7 @@ impl Inner {
         };
         block.append_output(&output);
         block.finish(error.as_deref());
-        if !shown {
-            self.emit_tool(expected_session, &block);
-        }
+        self.emit_tool(expected_session, &block);
         client.submit_tool_result(session_id, call_id, &output, error)?;
         Ok(())
     }
@@ -2529,9 +2526,9 @@ impl Inner {
             // A call runs once it is known whether jcode shows it: eht reads
             // no events while the tool runs, which can wait for the person.
             if let Some((_, _, name, _, asked)) = calls.front()
-                && let Some(shown) = accumulator
+                && let Some(card) = accumulator
                     .custom_call_card(name)
-                    .or_else(|| (Instant::elapsed(asked) >= CARD_WAIT).then_some(false))
+                    .or_else(|| (Instant::elapsed(asked) >= CARD_WAIT).then_some(None))
                 && let Some((tool_session, call_id, name, input, _)) = calls.pop_front()
             {
                 if let Err(error) = self.execute_custom_tool(
@@ -2544,7 +2541,7 @@ impl Inner {
                     input,
                     &config.hooks,
                     hook_cwd,
-                    shown,
+                    card,
                 ) {
                     if control.is_cancelled() {
                         tracing::debug!(%error, "ignoring custom tool failure during cancellation");

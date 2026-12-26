@@ -29,6 +29,7 @@ scenes![
     a_workflow_runs_only_when_allowed,
     every_workflow_run_has_one_card,
     a_workflow_card_is_single_when_its_request_comes_first,
+    a_stopped_approval_leaves_one_card_with_the_reason,
     esc_stops_the_turn,
     model_list_filters_and_selects,
     model_list_opens_after_a_failed_turn,
@@ -278,6 +279,37 @@ fn a_workflow_card_is_single_when_its_request_comes_first() {
     faults.overtake_tool_events();
     three_workflow_runs(&sandbox, "workflow-cards-overtaken");
     assert_eq!(faults.overtaken(), 3, "never met");
+}
+
+// Breaks when: the one card of a run that was stopped while eht asked about it
+// does not say what eht answered jcode.
+fn a_stopped_approval_leaves_one_card_with_the_reason() {
+    const SCRIPT: &str = "export const meta = {\"name\": \"demo\", \"description\": \"Wait\"};\n\
+                          return 1;";
+    let sandbox = Sandbox::new();
+    sandbox.model.on(
+        "run it",
+        Reply::Tool("eht_workflow", json!({"script": SCRIPT})),
+    );
+    let mut term = sandbox.open(SIZE);
+    term.submit("run it");
+    term.wait_for_text("› 1. Yes");
+    // To the message box, where Esc stops the turn.
+    term.send("\t");
+    term.wait_for_text("› Message eht");
+    term.send(ESC);
+    term.wait_for_text("nterrupted");
+    term.wait_idle();
+    term.shot("approval-stopped");
+    assert_eq!(cards(&term, "eht_workflow"), ["failed"], "{}", term.text());
+    assert!(
+        term.text().contains("eht_question: cancelled"),
+        "{}",
+        term.text()
+    );
+    term.quit();
+    // No `assert_done`: whether jcode still sends the model the cancelled
+    // result before the stop reaches its turn depends on timing.
 }
 
 /// Two runs that the model asks for one after the other, and a third by `batch`.

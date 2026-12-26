@@ -37,6 +37,26 @@ jobs:
       - name: Test
         run: cargo test --workspace --locked
 
+      # The shipped eht, a pinned jcode and a fake model, without network
+      # (AGENTS.md). Ubuntu 24.04 and later restrict the user namespaces that the
+      # sandbox is made of.
+      - name: End-to-end tests
+        timeout-minutes: 15
+        env:
+          # Evidence against flakiness, on request only (AGENTS.md).
+          E2E_REPEAT: ${{ contains(github.event.pull_request.body, '[e2e x20]') && '20' || '1' }}
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          scripts/e2e.sh --repeat "$E2E_REPEAT" --screenshots
+
+      - name: Keep the screenshots
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: e2e-screenshots
+          path: target/e2e-screenshots
+          if-no-files-found: ignore
+
       - name: Setup Node
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:

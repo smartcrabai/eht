@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.6.2 - 2026-12-27
+
+- Right after a turn ended, opening `/mcp` or sending the next prompt could fail with `Session is busy`, or `/mcp` with `unknown_session`. jcode keeps the Session's lock for work of its own (provider prewarm, model catalog) for a moment after the turn, and `list_tools` does not wait for it. eht now asks again for up to 2 seconds, and treats the `unknown_session` wording of the same cause as worth waiting for. A turn that is really running is never hidden or repeated: nothing that starts a turn or sends a message is retried, so a prompt cannot run twice or overtake another, and a Session that stays busy is still reported with your draft kept.
+- The second line of the heading lost the model's name in a narrow terminal. The line now gives up its hints, then the effort, before the name.
+- Every call of an eht tool such as `eht_workflow` drew two cards for one run, and a fast second run could lose its result into the first one's card. jcode shows the model's call under one id and asks eht to run it under another. eht now reports under the id on screen, counting how many requests each shown call can have caused, so two runs still show two cards.
+
 ## 0.6.1 - 2026-12-26
 
 - After a turn failed (rate limit, lost connection and the like), `/model`, `/mcp` or resuming the Session could end with `no reply to attach_session within 30s` or `still has a runtime owner`. jcode frees a failed Session only a moment after eht's connection to it closed, and eht attached again within that moment. eht now keeps a connection for 2 seconds for the next request, and waits when jcode says the Session is still held. The defect was found in 0.6.0 and is older: 0.5.0 has it too.

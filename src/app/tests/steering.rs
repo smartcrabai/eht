@@ -272,11 +272,34 @@ fn an_input_injected_while_escape_takes_it_back_is_delivered() {
 
 #[test]
 fn an_input_sent_as_the_turn_ends_starts_a_turn_that_is_followed() {
-    let mut screen = Screen::holding(FakeHarness::start());
+    let fake = FakeHarness::start();
+    let sink = Arc::new(Recorder::default());
+    let app = Arc::new(EhtApp::new_for_tests_with_client(
+        Arc::clone(&sink) as Arc<dyn EventSink>,
+        fake.client(),
+    ));
+    let mut screen = Screen::on(app, sink, fake);
+    let session = screen.model.current().unwrap();
+    screen.app.select_output(1, Some(&session.id));
+    screen.enter("hold");
+    screen.until(|screen| screen.rows().contains("waiting"));
+
     lock(&screen.fake.state).race = Some(Race::FinishBeforeInterrupt);
     screen.enter("one");
     screen.until(|screen| screen.idle() && screen.rows().contains("late reply"));
     screen.assert_settled(&["hold", "one"], "");
+
+    let replies = screen.sink.payloads("output.commit");
+    assert_eq!(
+        replies
+            .iter()
+            .map(|reply| reply["text"].as_str())
+            .collect::<Vec<_>>(),
+        [Some("waiting"), Some("late reply")]
+    );
+    assert_eq!(replies[0]["turn"], replies[1]["turn"]);
+    assert_eq!(replies[0]["part"], 0);
+    assert_eq!(replies[1]["part"], 1);
 }
 
 #[test]

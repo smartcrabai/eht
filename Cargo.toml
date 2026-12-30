@@ -102,6 +102,7 @@ uuid = { version = "1.23.3", features = ["v4"] }
 jcode-fallback = { git = "https://github.com/smartcrabai/jcode-fallback", tag = "v0.1.0" }
 jcode-sdk = { git = "https://github.com/1jehuang/jcode", tag = "v1.10.1" }
 toml = { version = "1.2.3", default-features = false, features = ["parse", "serde"] }
+pulldown-cmark = { version = "0.13.6", default-features = false }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -132,5 +132,13 @@ question as the TUI dock; `tool.question.answered` removes the question, and
 the terminal with the TUI, an accepted UX cost. The dock remains the fallback.
 Cards render as transcript text either way.
 
+On a Rex terminal with a local `terminal-browser`, the first visible completed
+response opens one separate right-hand preview without moving input focus.
+The preview shows completed responses only and updates in place. A pending
+question holds updates; switching sessions or hiding output clears the page.
+Closing the preview or losing its connection disables it until EHT restarts.
+The terminal transcript and `/browse` are unchanged. The preview has no
+answer route and does not run HTML supplied by the model.
+
 Releases ship the `eht` binary as a tarball; the signed `.dmg`, AppImage, and
 deb bundles end with the GUI.

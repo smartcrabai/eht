@@ -11,6 +11,7 @@ mod files;
 #[cfg(all(test, unix))]
 mod login_tests;
 pub mod model;
+mod output;
 pub mod view;
 
 use std::io::{self, BufRead as _, Write};
@@ -230,10 +231,9 @@ fn event_loop(
         .checked_sub(std::time::Duration::from_secs(1))
         .unwrap_or_else(std::time::Instant::now);
     let mut last_spinner_frame = Instant::now();
+    let mut output = output::Output::new();
     while !model.quit {
-        while let Ok((name, payload)) = rx.try_recv() {
-            dirty |= apply_frame(model, &name, &payload);
-        }
+        dirty |= drain_frames(app, model, &mut output, rx);
         while let Some(event) = auth.try_recv() {
             if let Some(action) = model.on_auth(event) {
                 route(app, tx, auth, action);
@@ -297,6 +297,7 @@ fn event_loop(
             }
             wait = Duration::ZERO;
             let (action, changed) = handle_event(model, event::read()?);
+            output.sync_selection(app, model);
             match action {
                 Some(Action::Mcp(McpAction::Login { workspace, name })) => {
                     login_to_mcp_server(terminal, app, model, &workspace, &name)?;
@@ -356,19 +357,42 @@ fn handle_event(model: &mut Model, event: Event) -> (Option<Action>, bool) {
     (None, changed)
 }
 
-fn apply_frame(model: &mut Model, name: &str, payload: &Value) -> bool {
-    if name == "tool.question" {
-        let is_new = payload
-            .get("requestId")
-            .and_then(Value::as_str)
-            .is_some_and(|id| !model.questions.iter().any(|q| q.request_id == id));
-        if is_new
-            && browser_available()
-            && let Some(url) = payload.get("browserUrl").and_then(Value::as_str)
-        {
-            spawn_browser(url);
+fn drain_frames(
+    app: &EhtApp,
+    model: &mut Model,
+    output: &mut output::Output,
+    rx: &Receiver<Frame>,
+) -> bool {
+    let mut dirty = false;
+    while let Ok((name, payload)) = rx.try_recv() {
+        if name == "output.commit" {
+            output.commit(model, payload);
+            continue;
         }
+        if !output.managed_questions() && name == "tool.question" {
+            open_legacy_question(model, &payload);
+        }
+        dirty |= apply_frame(model, &name, &payload);
+        output.sync_selection(app, model);
     }
+    if let Some(notice) = output.tick(app, model) {
+        model.notice = Some(notice.into());
+        dirty = true;
+    }
+    dirty
+}
+
+fn open_legacy_question(model: &Model, payload: &Value) {
+    let is_new = payload
+        .get("requestId")
+        .and_then(Value::as_str)
+        .is_some_and(|id| !model.questions.iter().any(|q| q.request_id == id));
+    if is_new && let Some(url) = payload.get("browserUrl").and_then(Value::as_str) {
+        spawn_browser(url);
+    }
+}
+
+fn apply_frame(model: &mut Model, name: &str, payload: &Value) -> bool {
     let revision = model.revision;
     match name {
         "tui.diagnostic" => {

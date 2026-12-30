@@ -20,7 +20,7 @@ use jcode_sdk::JcodeClient;
 use jcode_sdk::api::ApiEvent;
 use serde_json::json;
 
-use super::{ActiveRun, Inner, RunControl, build_tools, lock};
+use super::{ActiveRun, Inner, PumpMode, RunControl, build_tools, lock};
 use crate::config::{Config, DefaultMode};
 use crate::types::SessionStatus;
 
@@ -367,7 +367,10 @@ impl Inner {
             }
         };
         let turn = self.turn_seq.fetch_add(1, Ordering::Relaxed) + 1;
-        let control = Arc::new(RunControl::default());
+        let control = Arc::new(RunControl {
+            output_generation: self.output_generation(session_id),
+            ..RunControl::default()
+        });
         control.planning.store(planned, Ordering::Relaxed);
         control.install(client.clone(), native_ref.clone());
         control.adopt();
@@ -409,7 +412,7 @@ impl Inner {
             &config,
             &session.workspace.path,
             None,
-            false,
+            PumpMode::RetireRun,
         );
         self.after_pump(session_id, control.of_loop);
         // Lets go of the waiting lock, unless the Session stays attached, before

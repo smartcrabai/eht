@@ -269,6 +269,24 @@ impl QuestionAnswer {
     }
 }
 
+#[derive(Clone, Copy)]
+enum PumpMode {
+    RetireRun,
+    AdoptedDaemon { stopped: bool },
+}
+impl PumpMode {
+    const fn can_publish(self) -> bool {
+        !matches!(self, Self::AdoptedDaemon { stopped: true })
+    }
+
+    const fn following(self) -> Self {
+        match self {
+            Self::RetireRun => self,
+            Self::AdoptedDaemon { .. } => Self::AdoptedDaemon { stopped: false },
+        }
+    }
+}
+
 /// Cancellation state for one SDK-driven turn.
 #[derive(Default)]
 struct RunControl {
@@ -282,6 +300,10 @@ struct RunControl {
     of_loop: bool,
     /// The monitor whose notification the prompt is.
     monitor: Option<String>,
+    /// The selected view at the start of this turn, never a later selection.
+    output_generation: Option<u64>,
+    /// An adopted daemon turn can finish before the input that owns this run.
+    output_part: AtomicU64,
     /// A turn that may not write: Plan Mode or `PlanGoal` planning.
     planning: AtomicBool,
     /// Set for a turn that jcode started.
@@ -619,6 +641,7 @@ struct Inner {
     /// The advisor failure each Session was last told about.
     advisor_failures: advisor::Failures,
     visibility: Mutex<VisibilitySettings>,
+    output_selection: Mutex<(u64, Option<String>)>,
     turn_seq: AtomicU64,
     /// Set by `shutdown`, under the `runs` lock: no turn starts after it.
     closing: AtomicBool,
@@ -1081,6 +1104,7 @@ impl Inner {
         let control = Arc::new(RunControl {
             of_loop,
             monitor,
+            output_generation: self.output_generation(session_id),
             ..RunControl::default()
         });
         let started_at = Instant::now();
@@ -2480,7 +2504,7 @@ impl Inner {
     }
 
     /// Consumes one session's SDK event stream on the turn's worker thread.
-    /// With `of_daemon`, only the turn the daemon started is consumed: the run
+    /// In `AdoptedDaemon` mode, only the turn the daemon started is consumed: the run
     /// stays for the message that follows. Else the run ends with the turn, and
     /// `feed` is kept to listen on when it ended well.
     #[expect(
@@ -2504,8 +2528,9 @@ impl Inner {
         config: &Config,
         hook_cwd: &std::path::Path,
         mut fallback: Option<Fallback>,
-        of_daemon: bool,
+        mut mode: PumpMode,
     ) {
+        let of_daemon = matches!(mode, PumpMode::AdoptedDaemon { .. });
         let mut settled = false;
         let mut emitted_user_output = false;
         let mut accumulator = TurnAccumulator::default();
@@ -2608,6 +2633,13 @@ impl Inner {
                 }
                 None => continue,
             };
+            let unsuccessful = matches!(
+                &event,
+                ApiEvent::TurnDone {
+                    success: Some(false),
+                    ..
+                }
+            );
             let Some(chunk) = accumulator.push(event) else {
                 continue;
             };
@@ -2671,40 +2703,68 @@ impl Inner {
                     if let Some(fallback) = &mut fallback {
                         fallback.answered(step.as_deref());
                     }
-                    if follows || step.is_some() {
-                        // The accumulator is terminal after Done; the next
-                        // step's events start a fresh one.
-                        accumulator = TurnAccumulator::default();
-                        early_events = ended.events;
-                        emitted_user_output = false;
-                        self.open_steering(session_id, control);
-                        continue;
-                    }
-                    if of_daemon {
-                        settled = true;
+                    // A late user input starts a distinct turn; a skill nudge is internal.
+                    let output = if step.is_none()
+                        && !unsuccessful
+                        && control.output_generation.is_some()
+                        && !control.is_cancelled()
+                        && mode.can_publish()
+                    {
+                        accumulator.take_output()
+                    } else {
+                        None
+                    };
+                    if follows || of_daemon {
+                        if let Some(output) = output {
+                            let runs = lock(&self.runs);
+                            if runs.get(session_id).is_some_and(|run| run.turn == turn) {
+                                self.commit_output(
+                                    session_id,
+                                    native_ref,
+                                    turn,
+                                    control,
+                                    Some(output),
+                                );
+                            }
+                        }
+                        if !follows {
+                            settled = true;
+                            break;
+                        }
+                    } else if step.is_none() {
+                        // What was read while settling belongs to the next turn.
+                        let mut rest = ended.events;
+                        let retired =
+                            self.retire_run(session_id, turn, SessionStatus::Idle, || {
+                                self.commit_output(session_id, native_ref, turn, control, output);
+                                self.end_skill_run(session_id);
+                                if let Some(mut feed) = feed.take() {
+                                    feed.backlog.append(&mut rest);
+                                    self.attach_idle(
+                                        session_id, control, client, native_ref, config, feed,
+                                    );
+                                }
+                            });
+                        match Self::retired(retired) {
+                            Ok(done) => settled = done,
+                            Err(error) => {
+                                tracing::error!(%error, "could not persist the terminal Session status");
+                                self.emit_stream_error(
+                                    native_ref,
+                                    format!(
+                                        "could not persist the terminal Session status: {error}"
+                                    ),
+                                );
+                                settled = true;
+                            }
+                        }
                         break;
                     }
-                    // What was read while settling belongs to the next turn.
-                    let mut rest = ended.events;
-                    let retired = self.retire_run(session_id, turn, SessionStatus::Idle, || {
-                        self.end_skill_run(session_id);
-                        if let Some(mut feed) = feed.take() {
-                            feed.backlog.append(&mut rest);
-                            self.attach_idle(session_id, control, client, native_ref, config, feed);
-                        }
-                    });
-                    match Self::retired(retired) {
-                        Ok(done) => settled = done,
-                        Err(error) => {
-                            tracing::error!(%error, "could not persist the terminal Session status");
-                            self.emit_stream_error(
-                                native_ref,
-                                format!("could not persist the terminal Session status: {error}"),
-                            );
-                            settled = true;
-                        }
-                    }
-                    break;
+                    mode = mode.following();
+                    accumulator = TurnAccumulator::default();
+                    early_events = ended.events;
+                    emitted_user_output = false;
+                    self.open_steering(session_id, control);
                 }
                 StreamChunk::Error(message) => {
                     let mut status = if control.is_cancelled() {
@@ -2756,6 +2816,7 @@ impl Inner {
                         self.emit_stream_error(native_ref, message);
                     }
                     if follows {
+                        mode = mode.following();
                         accumulator = TurnAccumulator::default();
                         early_events = ended.events;
                         emitted_user_output = false;
@@ -2820,6 +2881,35 @@ impl Inner {
         }
         // Kept until now: it holds waiting inputs back for the run's turn.
         lock(&self.plan_approvals).remove(session_id);
+    }
+
+    fn output_generation(&self, session_id: &str) -> Option<u64> {
+        let selection = lock(&self.output_selection);
+        (selection.1.as_deref() == Some(session_id)).then_some(selection.0)
+    }
+
+    fn commit_output(
+        &self,
+        session_id: &str,
+        native_ref: &str,
+        turn: u64,
+        control: &RunControl,
+        text: Option<String>,
+    ) {
+        if let (Some(generation), Some(text)) = (control.output_generation, text)
+            && !control.is_cancelled()
+            && self.output_generation(session_id) == Some(generation)
+        {
+            let part = control.output_part.fetch_add(1, Ordering::Relaxed);
+            let mut payload = json!({
+                "sessionRef": native_ref,
+                "generation": generation,
+                "turn": turn,
+                "part": part,
+            });
+            payload["text"] = Value::String(text);
+            self.sink.emit("output.commit", payload);
+        }
     }
 
     fn emit_tool(&self, session_ref: &str, tool: &ToolBlock) {
@@ -3878,6 +3968,20 @@ impl EhtApp {
         !(turn || plan || restoring || skill_run || waiting)
     }
 
+    pub(crate) fn select_output(&self, generation: u64, session_id: Option<&str>) {
+        *lock(&self.inner.output_selection) = (generation, session_id.map(str::to_owned));
+    }
+
+    pub(crate) fn output_question_pending(&self, request_id: Option<&str>) -> bool {
+        let pending = lock(&self.inner.pending);
+        let unanswered = |question: &PendingQuestion| !question.answer.is_answered();
+        if let Some(id) = request_id {
+            pending.get(id).is_some_and(unanswered)
+        } else {
+            pending.values().any(unanswered)
+        }
+    }
+
     /// Current Visibility Mode per output category (CONTEXT.md).
     #[must_use]
     pub fn visibility(&self) -> VisibilitySettings {
@@ -3953,6 +4057,7 @@ impl Inner {
             switching: Mutex::new(()),
             plan_approvals: Mutex::new(HashMap::new()),
             visibility: Mutex::new(VisibilitySettings::default()),
+            output_selection: Mutex::default(),
             turn_seq: AtomicU64::new(0),
             closing: AtomicBool::new(false),
         }
@@ -4442,7 +4547,7 @@ fn drive_turn(
         config,
         &session.workspace.path,
         fallback,
-        false,
+        PumpMode::RetireRun,
     );
     inner.after_pump(session_id, control.of_loop);
     Ok(())
@@ -4484,7 +4589,7 @@ impl DaemonTurn<'_> {
             self.config,
             self.workspace,
             None,
-            true,
+            PumpMode::AdoptedDaemon { stopped: stop },
         );
         self.control.release();
         Ok(self.inner.is_current_turn(self.session_id, self.turn))
@@ -4886,6 +4991,64 @@ mod tests {
             sink,
             workspace,
         }
+    }
+
+    #[test]
+    fn output_pane_observes_questions_before_the_dock_frame() {
+        let h = harness();
+        let answer: Arc<QuestionAnswer> = Arc::default();
+        lock(&h.app.inner.pending).insert(
+            "q".into(),
+            PendingQuestion {
+                request_id: "q".into(),
+                session_id: "s".into(),
+                session_ref: "native-s".into(),
+                image_png: None,
+                question: "Continue?".into(),
+                options: None,
+                answer: Arc::clone(&answer),
+                permission: None,
+                approval: None,
+            },
+        );
+        assert_eq!(h.sink.payloads("tool.question"), Vec::<Value>::new());
+        assert!(h.app.output_question_pending(None));
+        assert!(h.app.output_question_pending(Some("q")));
+        assert!(!h.app.output_question_pending(Some("different request")));
+        assert!(answer.complete(Ok("yes".into())));
+        assert!(!h.app.output_question_pending(None));
+        assert!(!h.app.output_question_pending(Some("q")));
+    }
+
+    #[test]
+    fn output_pane_only_suppresses_the_first_turn_of_a_stopped_daemon() {
+        let stopped = PumpMode::AdoptedDaemon { stopped: true };
+        assert!(!stopped.can_publish());
+        assert!(stopped.following().can_publish());
+        assert!(matches!(
+            stopped.following(),
+            PumpMode::AdoptedDaemon { .. }
+        ));
+    }
+
+    #[test]
+    fn output_pane_orders_adopted_daemon_and_submitted_replies_in_one_run() {
+        let h = harness();
+        h.app.select_output(4, Some("s"));
+        let control = RunControl {
+            output_generation: Some(4),
+            ..RunControl::default()
+        };
+        let commit = |text| h.app.inner.commit_output("s", "native", 11, &control, text);
+        commit(Some("daemon".into()));
+        commit(None);
+        commit(Some("submitted".into()));
+        let replies = h.sink.payloads("output.commit");
+        assert_eq!(replies[0]["text"], "daemon");
+        assert_eq!(replies[1]["text"], "submitted");
+        assert_eq!(replies[0]["turn"], replies[1]["turn"]);
+        assert_eq!(replies[0]["part"], 0);
+        assert_eq!(replies[1]["part"], 1);
     }
 
     /// Blocks until `cond` holds, so the tests never sleep a fixed duration.

@@ -247,6 +247,15 @@ pub struct TurnAccumulator {
 }
 
 impl TurnAccumulator {
+    /// Take the final non-blank assistant message after a successful `Done`.
+    pub(crate) fn take_output(&mut self) -> Option<String> {
+        self.messages
+            .iter_mut()
+            .rev()
+            .find(|(_, text)| !text.trim().is_empty())
+            .map(|(_, text)| std::mem::take(text))
+    }
+
     /// Apply an SDK event and return its UI-facing contribution, if any.
     #[expect(
         clippy::too_many_lines,
@@ -536,6 +545,60 @@ mod tests {
         custom.set_custom_input(&serde_json::json!({"task": "review the plan"}));
         custom.finish(None);
         assert_eq!(custom.display_argument, "review the plan");
+    }
+
+    #[test]
+    fn output_pane_uses_the_last_nonblank_message_after_replacements() {
+        let mut turn = TurnAccumulator::default();
+        for (id, text) in [("a", "first"), ("b", "draft"), ("c", "discard")] {
+            turn.push(ApiEvent::TextDelta {
+                session_id: "s".into(),
+                message_id: Some(id.into()),
+                text: text.into(),
+            });
+        }
+        for (id, text) in [("b", "final"), ("c", ""), ("d", " \n")] {
+            turn.push(ApiEvent::TextReplace {
+                session_id: "s".into(),
+                message_id: Some(id.into()),
+                text: text.into(),
+            });
+        }
+        assert_eq!(
+            turn.push(ApiEvent::TurnDone {
+                session_id: "s".into(),
+                success: None,
+                stop_reason: None,
+                pending_soft_interrupts: None,
+            }),
+            Some(StreamChunk::Done("firstfinal \n".into()))
+        );
+        assert_eq!(turn.take_output().as_deref(), Some("final"));
+    }
+
+    #[test]
+    fn output_pane_has_no_reply_after_the_only_text_is_replaced_with_empty() {
+        let mut turn = TurnAccumulator::default();
+        turn.push(ApiEvent::TextDelta {
+            session_id: "s".into(),
+            message_id: Some("m".into()),
+            text: "draft".into(),
+        });
+        turn.push(ApiEvent::TextReplace {
+            session_id: "s".into(),
+            message_id: Some("m".into()),
+            text: String::new(),
+        });
+        assert_eq!(
+            turn.push(ApiEvent::TurnDone {
+                session_id: "s".into(),
+                success: Some(true),
+                stop_reason: None,
+                pending_soft_interrupts: None,
+            }),
+            Some(StreamChunk::Done(String::new()))
+        );
+        assert_eq!(turn.take_output(), None);
     }
 
     #[test]

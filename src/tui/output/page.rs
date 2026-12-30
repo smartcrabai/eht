@@ -539,8 +539,8 @@ mod output_pane_tests {
     #[test]
     fn placement_and_subscription_must_arrive_before_expiry_not_before_ui_tick() {
         let (tx, rx) = std::sync::mpsc::channel();
-        let deadline = Instant::now() + OPEN_LIMIT;
-        let before = deadline - Duration::from_millis(1);
+        let before = Instant::now();
+        let deadline = before + Duration::from_millis(1);
         for (first, second) in [
             (Arrival::Placed, Arrival::Subscribed),
             (Arrival::Subscribed, Arrival::Placed),

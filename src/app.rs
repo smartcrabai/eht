@@ -5011,7 +5011,7 @@ mod tests {
                 approval: None,
             },
         );
-        assert!(h.sink.payloads("tool.question").is_empty());
+        assert_eq!(h.sink.payloads("tool.question"), Vec::<Value>::new());
         assert!(h.app.output_question_pending(None));
         assert!(h.app.output_question_pending(Some("q")));
         assert!(!h.app.output_question_pending(Some("different request")));
